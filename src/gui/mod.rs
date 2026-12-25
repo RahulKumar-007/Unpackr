@@ -2187,10 +2187,17 @@ mod gui_impl {
         #[cfg(target_os = "linux")]
         ensure_utf8_xkb_locale();
 
+        let icon = egui::IconData {
+            rgba: include_bytes!("../../assets/icon-64.rgba").to_vec(),
+            width: 64,
+            height: 64,
+        };
+
         let native_options = eframe::NativeOptions {
             follow_system_theme: true,
             viewport: egui::ViewportBuilder::default()
                 .with_title("Unpackr")
+                .with_icon(icon)
                 .with_inner_size([1280.0, 800.0])
                 .with_min_inner_size([1100.0, 700.0])
                 .with_decorations(true)
