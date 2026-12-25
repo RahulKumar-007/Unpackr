@@ -23,7 +23,7 @@ jobs:
             target: x86_64-unknown-linux-musl
             features: headless
             artifact_name: unpackr-cli
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
             features: default
             artifact_name: unpackr
