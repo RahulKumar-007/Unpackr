@@ -4,7 +4,12 @@ use crate::state::tracker::StateTracker;
 use anyhow::{bail, Result};
 use std::time::Instant;
 
-pub fn run_verify(job_id_or_path: &str, json: bool, progress_json: bool, quiet: bool) -> Result<()> {
+pub fn run_verify(
+    job_id_or_path: &str,
+    json: bool,
+    progress_json: bool,
+    quiet: bool,
+) -> Result<()> {
     let manifest_path = match find_manifest_file(job_id_or_path) {
         Some(p) => p,
         None => bail!(

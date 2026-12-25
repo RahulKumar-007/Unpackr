@@ -55,7 +55,8 @@ pub fn get_volume_info(path: &Path) -> Option<VolumeInfo> {
     if root.as_os_str().is_empty() {
         return None;
     }
-    let (free_bytes, total_bytes) = crate::reclamation::win_fs::get_disk_space_totals(&root).ok()?;
+    let (free_bytes, total_bytes) =
+        crate::reclamation::win_fs::get_disk_space_totals(&root).ok()?;
     let (label, fs_name) = crate::reclamation::win_fs::get_volume_label_and_fs(&root);
     let root_str = root.to_string_lossy();
     let short = root_str.trim_end_matches('\\');
@@ -141,7 +142,10 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
             }
         }
     }
-    roots.into_iter().filter_map(|r| get_volume_info(&r)).collect()
+    roots
+        .into_iter()
+        .filter_map(|r| get_volume_info(&r))
+        .collect()
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -335,7 +339,9 @@ pub fn open_sequential_read(path: &Path) -> Result<std::fs::File> {
 /// Checks upfront (with no side effects) whether an archive file can be opened
 /// read/write for in-place reclamation (catches read-only attributes, missing
 /// write permissions, non-file paths, and exclusive locks / sharing violations).
-pub fn check_reclaim_writable(path: &Path) -> std::result::Result<(), crate::reclamation::ReclamationError> {
+pub fn check_reclaim_writable(
+    path: &Path,
+) -> std::result::Result<(), crate::reclamation::ReclamationError> {
     use crate::reclamation::ReclamationError;
     use std::fs::{self, OpenOptions};
     use std::io::{Error, ErrorKind};

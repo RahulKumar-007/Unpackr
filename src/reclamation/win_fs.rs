@@ -10,13 +10,13 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetLogicalDrives, GetVolumeInformationW,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA,
 };
 use windows_sys::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 /// NTFS sparse file deallocation unit size (16 × 4 KiB clusters = 64 KiB).
 ///
@@ -109,7 +109,10 @@ pub fn punch_zero_data(file: &File, offset: u64, length: u64) -> io::Result<()> 
     }
 
     let end = offset.checked_add(length).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "hole punch range overflows u64")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "hole punch range overflows u64",
+        )
     })?;
 
     let file_offset = i64::try_from(offset).map_err(|_| {
@@ -379,13 +382,7 @@ pub fn get_process_rss_bytes() -> Option<u64> {
 
     let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            &mut counters,
-            counters.cb,
-        )
-    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     if ok != 0 {
         Some(counters.WorkingSetSize as u64)
     } else {
@@ -504,7 +501,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("seq_read.bin");
-        let payload: Vec<u8> = (0..131_072usize).map(|i| (i.wrapping_mul(29) % 256) as u8).collect();
+        let payload: Vec<u8> = (0..131_072usize)
+            .map(|i| (i.wrapping_mul(29) % 256) as u8)
+            .collect();
         std::fs::write(&path, &payload).unwrap();
 
         let mut reader = open_sequential_read(&path).expect("open_sequential_read failed");

@@ -82,7 +82,12 @@ pub struct ArchiveHolePuncher {
 
 impl ArchiveHolePuncher {
     pub fn new(file: File, archive_size: u64, central_directory_offset: u64) -> Self {
-        Self::with_block_size(file, archive_size, central_directory_offset, DEFAULT_BLOCK_SIZE)
+        Self::with_block_size(
+            file,
+            archive_size,
+            central_directory_offset,
+            DEFAULT_BLOCK_SIZE,
+        )
     }
 
     pub fn with_block_size(
@@ -113,16 +118,17 @@ impl ArchiveHolePuncher {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
-            let end = offset.checked_add(length).ok_or(ReclamationError::SafetyBoundaryViolation {
-                start: offset,
-                end: u64::MAX,
-            })?;
-            let off_t = libc::off_t::try_from(offset).map_err(|_| {
-                ReclamationError::SafetyBoundaryViolation { start: offset, end }
-            })?;
-            let len_t = libc::off_t::try_from(length).map_err(|_| {
-                ReclamationError::SafetyBoundaryViolation { start: offset, end }
-            })?;
+            let end =
+                offset
+                    .checked_add(length)
+                    .ok_or(ReclamationError::SafetyBoundaryViolation {
+                        start: offset,
+                        end: u64::MAX,
+                    })?;
+            let off_t = libc::off_t::try_from(offset)
+                .map_err(|_| ReclamationError::SafetyBoundaryViolation { start: offset, end })?;
+            let len_t = libc::off_t::try_from(length)
+                .map_err(|_| ReclamationError::SafetyBoundaryViolation { start: offset, end })?;
             let fd = self.file.as_raw_fd();
             let ret = unsafe {
                 libc::fallocate(
@@ -224,12 +230,13 @@ impl ArchiveHolePuncher {
             None => return Ok((0, start)),
         };
 
-        let r_end = r_start
-            .checked_add(length)
-            .ok_or(ReclamationError::SafetyBoundaryViolation {
-                start: r_start,
-                end,
-            })?;
+        let r_end =
+            r_start
+                .checked_add(length)
+                .ok_or(ReclamationError::SafetyBoundaryViolation {
+                    start: r_start,
+                    end,
+                })?;
 
         if r_start < start || r_start < safe_entry_start || r_end > end || r_end > safe_entry_end {
             return Err(ReclamationError::SafetyBoundaryViolation {
@@ -255,13 +262,12 @@ impl ArchiveHolePuncher {
             return Ok(0);
         }
 
-        let entry_end = entry
-            .data_offset
-            .checked_add(entry.compressed_size)
-            .ok_or(ReclamationError::SafetyBoundaryViolation {
+        let entry_end = entry.data_offset.checked_add(entry.compressed_size).ok_or(
+            ReclamationError::SafetyBoundaryViolation {
                 start: entry.data_offset,
                 end: u64::MAX,
-            })?;
+            },
+        )?;
 
         self.punch_range_bounded(entry.data_offset, entry_end, entry.data_offset, entry_end)
             .map(|(reclaimed, _)| reclaimed)

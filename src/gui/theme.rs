@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Rounding, Stroke,
-    TextStyle, Vec2, Visuals,
+    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Rounding, Stroke, TextStyle,
+    Vec2, Visuals,
 };
 use eframe::epaint::Shadow;
 use serde::{Deserialize, Serialize};
@@ -200,11 +200,15 @@ pub fn install_fonts(ctx: &egui::Context) {
     );
     fonts.font_data.insert(
         "JetBrainsMono-Regular".to_owned(),
-        FontData::from_static(include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf")),
+        FontData::from_static(include_bytes!(
+            "../../assets/fonts/JetBrainsMono-Regular.ttf"
+        )),
     );
     fonts.font_data.insert(
         FONT_MONO_MEDIUM.to_owned(),
-        FontData::from_static(include_bytes!("../../assets/fonts/JetBrainsMono-Medium.ttf")),
+        FontData::from_static(include_bytes!(
+            "../../assets/fonts/JetBrainsMono-Medium.ttf"
+        )),
     );
     fonts.font_data.insert(
         FONT_MONO_BOLD.to_owned(),
@@ -311,11 +315,21 @@ pub fn apply_theme(ctx: &egui::Context, t: &Theme) {
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.bar_inner_margin = 2.0;
 
-    style.text_styles.insert(TextStyle::Small, Theme::ui_font(FS_11));
-    style.text_styles.insert(TextStyle::Body, Theme::ui_font(FS_14));
-    style.text_styles.insert(TextStyle::Button, Theme::ui_medium(FS_14));
-    style.text_styles.insert(TextStyle::Monospace, Theme::mono(FS_12));
-    style.text_styles.insert(TextStyle::Heading, Theme::ui_semibold(FS_22));
+    style
+        .text_styles
+        .insert(TextStyle::Small, Theme::ui_font(FS_11));
+    style
+        .text_styles
+        .insert(TextStyle::Body, Theme::ui_font(FS_14));
+    style
+        .text_styles
+        .insert(TextStyle::Button, Theme::ui_medium(FS_14));
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, Theme::mono(FS_12));
+    style
+        .text_styles
+        .insert(TextStyle::Heading, Theme::ui_semibold(FS_22));
 
     ctx.set_style(style);
 }

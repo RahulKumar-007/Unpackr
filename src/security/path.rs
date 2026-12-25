@@ -79,9 +79,10 @@ pub fn sanitize_entry_path(raw_path: &str) -> Result<PathBuf, PathSecurityError>
 
     // Check for colons (Alternate Data Streams or Windows device access e.g. "foo:stream")
     // and characters forbidden in Windows filenames (`<`, `>`, `"`, `|`, `?`, `*`, control chars).
-    if raw_path.chars().any(|c| {
-        matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20
-    }) {
+    if raw_path
+        .chars()
+        .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+    {
         return Err(PathSecurityError::InvalidCharacters(raw_path.to_string()));
     }
 

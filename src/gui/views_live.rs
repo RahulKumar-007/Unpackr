@@ -1,4 +1,6 @@
-use eframe::egui::{self, Align, Layout, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, Vec2};
+use eframe::egui::{
+    self, Align, Layout, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, Vec2,
+};
 use std::collections::VecDeque;
 
 use crate::cli::inspect::format_bytes;
@@ -43,94 +45,117 @@ pub fn render_live_view(
 
     let is_completed = !is_running && summary.is_some();
 
-    let (pct, written, total, reclaimed, free_now, status_line, arch_sz, cd_off, reclaimed_ranges, active_range, crc_fails) =
-        if let Some(p) = progress {
-            let total = p.total_uncompressed_bytes.max(1);
-            let frac = if is_completed {
-                1.0
-            } else {
-                (p.bytes_extracted as f64 / total as f64).clamp(0.0, 1.0)
-            };
-            let eta = if p.throughput_mb_per_sec > 0.1 && !is_paused && is_running {
-                let rem_bytes = total.saturating_sub(p.bytes_extracted) as f64;
-                let rem_secs = rem_bytes / (p.throughput_mb_per_sec * 1_048_576.0);
-                format_eta(rem_secs)
-            } else {
-                "—".to_string()
-            };
-            let line = if is_completed {
-                if let Some(s) = summary {
-                    format!(
-                        "Completed {} files in {:.1}s  ·  {:.0} MiB/s average",
-                        s.extracted_files, s.elapsed_secs, s.throughput_mb_per_sec
-                    )
-                } else {
-                    "Extraction complete".to_string()
-                }
-            } else if is_stopping {
-                "Stopping safely… finishing current checkpoint and saving manifest".to_string()
-            } else if is_paused {
-                format!("Paused at {} · manifest saved", p.current_entry_name)
-            } else {
-                format!(
-                    "Extracting {}  ·  {:.0} MiB/s  ·  about {} left",
-                    p.current_entry_name, p.throughput_mb_per_sec, eta
-                )
-            };
-            (
-                frac,
-                p.bytes_extracted,
-                p.total_uncompressed_bytes,
-                p.reclaimed_archive_bytes,
-                if is_completed {
-                    summary.and_then(|s| s.final_free_bytes).or(p.free_bytes)
-                } else {
-                    p.free_bytes
-                },
-                line,
-                if p.archive_file_size > 0 { p.archive_file_size } else { archive_file_size_fallback },
-                if p.central_directory_offset > 0 { p.central_directory_offset } else { cd_offset_fallback },
-                p.reclaimed_ranges.as_slice(),
-                if is_completed { None } else { p.active_read_range },
-                p.crc_failures.max(crc_failures_total),
-            )
-        } else if let Some(s) = summary {
-            let status = format!(
-                "Completed {} files in {:.1}s  ·  {:.0} MiB/s average",
-                s.extracted_files, s.elapsed_secs, s.throughput_mb_per_sec
-            );
-            (
-                1.0,
-                s.total_uncompressed_bytes,
-                s.total_uncompressed_bytes,
-                s.reclaimed_archive_bytes,
-                s.final_free_bytes,
-                status,
-                archive_file_size_fallback,
-                cd_offset_fallback,
-                &[][..],
-                None,
-                crc_failures_total,
-            )
+    let (
+        pct,
+        written,
+        total,
+        reclaimed,
+        free_now,
+        status_line,
+        arch_sz,
+        cd_off,
+        reclaimed_ranges,
+        active_range,
+        crc_fails,
+    ) = if let Some(p) = progress {
+        let total = p.total_uncompressed_bytes.max(1);
+        let frac = if is_completed {
+            1.0
         } else {
-            (
-                0.0,
-                0,
-                0,
-                0,
-                None,
-                if is_stopping {
-                    "Stopping safely…".to_string()
-                } else {
-                    "Preparing extraction…".to_string()
-                },
-                archive_file_size_fallback,
-                cd_offset_fallback,
-                &[][..],
-                None,
-                crc_failures_total,
+            (p.bytes_extracted as f64 / total as f64).clamp(0.0, 1.0)
+        };
+        let eta = if p.throughput_mb_per_sec > 0.1 && !is_paused && is_running {
+            let rem_bytes = total.saturating_sub(p.bytes_extracted) as f64;
+            let rem_secs = rem_bytes / (p.throughput_mb_per_sec * 1_048_576.0);
+            format_eta(rem_secs)
+        } else {
+            "—".to_string()
+        };
+        let line = if is_completed {
+            if let Some(s) = summary {
+                format!(
+                    "Completed {} files in {:.1}s  ·  {:.0} MiB/s average",
+                    s.extracted_files, s.elapsed_secs, s.throughput_mb_per_sec
+                )
+            } else {
+                "Extraction complete".to_string()
+            }
+        } else if is_stopping {
+            "Stopping safely… finishing current checkpoint and saving manifest".to_string()
+        } else if is_paused {
+            format!("Paused at {} · manifest saved", p.current_entry_name)
+        } else {
+            format!(
+                "Extracting {}  ·  {:.0} MiB/s  ·  about {} left",
+                p.current_entry_name, p.throughput_mb_per_sec, eta
             )
         };
+        (
+            frac,
+            p.bytes_extracted,
+            p.total_uncompressed_bytes,
+            p.reclaimed_archive_bytes,
+            if is_completed {
+                summary.and_then(|s| s.final_free_bytes).or(p.free_bytes)
+            } else {
+                p.free_bytes
+            },
+            line,
+            if p.archive_file_size > 0 {
+                p.archive_file_size
+            } else {
+                archive_file_size_fallback
+            },
+            if p.central_directory_offset > 0 {
+                p.central_directory_offset
+            } else {
+                cd_offset_fallback
+            },
+            p.reclaimed_ranges.as_slice(),
+            if is_completed {
+                None
+            } else {
+                p.active_read_range
+            },
+            p.crc_failures.max(crc_failures_total),
+        )
+    } else if let Some(s) = summary {
+        let status = format!(
+            "Completed {} files in {:.1}s  ·  {:.0} MiB/s average",
+            s.extracted_files, s.elapsed_secs, s.throughput_mb_per_sec
+        );
+        (
+            1.0,
+            s.total_uncompressed_bytes,
+            s.total_uncompressed_bytes,
+            s.reclaimed_archive_bytes,
+            s.final_free_bytes,
+            status,
+            archive_file_size_fallback,
+            cd_offset_fallback,
+            &[][..],
+            None,
+            crc_failures_total,
+        )
+    } else {
+        (
+            0.0,
+            0,
+            0,
+            0,
+            None,
+            if is_stopping {
+                "Stopping safely…".to_string()
+            } else {
+                "Preparing extraction…".to_string()
+            },
+            archive_file_size_fallback,
+            cd_offset_fallback,
+            &[][..],
+            None,
+            crc_failures_total,
+        )
+    };
 
     ScrollArea::vertical()
         .id_source("live_scroll")

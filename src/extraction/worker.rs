@@ -181,6 +181,10 @@ impl AsyncPunchWorker {
     }
 }
 
+/// Callback invoked during streaming extraction with:
+/// `(bytes_written, bytes_punched_this_entry, confirmed_consumed_offset, is_paused, reclaimed_ranges)`.
+pub type StreamProgressCallback<'a> = &'a mut dyn FnMut(u64, u64, u64, bool, &[(u64, u64)]);
+
 /// Optional context for mid-entry progressive hole punching and hard free-space guardrails.
 pub struct StreamReclaimContext<'a> {
     pub puncher: Option<&'a mut ArchiveHolePuncher>,
@@ -199,7 +203,7 @@ pub struct StreamReclaimContext<'a> {
     pub pause_token: Option<&'a Arc<AtomicBool>>,
     pub next_punch_cursor: u64,
     pub punched_this_entry: u64,
-    pub on_stream_progress: Option<&'a mut dyn FnMut(u64, u64, u64, bool, &[ (u64, u64) ])>,
+    pub on_stream_progress: Option<StreamProgressCallback<'a>>,
 }
 
 /// Checks configured hard free-space floor and max net disk growth caps.
@@ -216,39 +220,44 @@ pub fn check_disk_space_guardrails(
         return Ok(());
     }
 
-    let check_one = |path: &Path, initial_free: Option<u64>, label: &str| -> Result<(), ExtractionError> {
-        let avail = get_free_disk_bytes(path).map_err(|e| ExtractionError::InsufficientDiskSpace {
-            available: 0,
-            required: min_free_bytes.unwrap_or(0),
-            reason: format!("Failed to query free disk space on {} ({:?}): {}", label, path, e),
-        })?;
-
-        if let Some(floor) = min_free_bytes {
-            if avail < floor {
-                return Err(ExtractionError::InsufficientDiskSpace {
-                    available: avail,
-                    required: floor,
-                    reason: format!("Free space on {} fell below hard safety floor", label),
-                });
-            }
-        }
-
-        if let (Some(max_overhead), Some(initial)) = (max_disk_overhead, initial_free) {
-            let growth = initial.saturating_sub(avail);
-            if growth > max_overhead {
-                return Err(ExtractionError::InsufficientDiskSpace {
-                    available: avail,
-                    required: max_overhead,
+    let check_one =
+        |path: &Path, initial_free: Option<u64>, label: &str| -> Result<(), ExtractionError> {
+            let avail =
+                get_free_disk_bytes(path).map_err(|e| ExtractionError::InsufficientDiskSpace {
+                    available: 0,
+                    required: min_free_bytes.unwrap_or(0),
                     reason: format!(
-                        "Net disk growth on {} ({} B) exceeded max overhead budget",
-                        label, growth
+                        "Failed to query free disk space on {} ({:?}): {}",
+                        label, path, e
                     ),
-                });
-            }
-        }
+                })?;
 
-        Ok(())
-    };
+            if let Some(floor) = min_free_bytes {
+                if avail < floor {
+                    return Err(ExtractionError::InsufficientDiskSpace {
+                        available: avail,
+                        required: floor,
+                        reason: format!("Free space on {} fell below hard safety floor", label),
+                    });
+                }
+            }
+
+            if let (Some(max_overhead), Some(initial)) = (max_disk_overhead, initial_free) {
+                let growth = initial.saturating_sub(avail);
+                if growth > max_overhead {
+                    return Err(ExtractionError::InsufficientDiskSpace {
+                        available: avail,
+                        required: max_overhead,
+                        reason: format!(
+                            "Net disk growth on {} ({} B) exceeded max overhead budget",
+                            label, growth
+                        ),
+                    });
+                }
+            }
+
+            Ok(())
+        };
 
     check_one(dest_path, initial_dest_free, "destination volume")?;
     if let Some(ap) = archive_path {
@@ -503,13 +512,8 @@ impl EntryWorker {
             ctx.next_punch_cursor = entry.data_offset;
             ctx.punched_this_entry = 0;
         }
-        let extraction_res = Self::stream_decompress(
-            archive_file,
-            entry,
-            temp_file,
-            enable_sparse,
-            stream_ctx,
-        );
+        let extraction_res =
+            Self::stream_decompress(archive_file, entry, temp_file, enable_sparse, stream_ctx);
 
         match extraction_res {
             Ok((bytes_written, sparse_saved)) => {
@@ -567,10 +571,20 @@ impl EntryWorker {
                     .async_puncher
                     .as_deref()
                     .map(|p| p.reclaimed_ranges_snapshot())
-                    .or_else(|| ctx.puncher.as_deref().map(|p| p.reclaimed_ranges().to_vec()))
+                    .or_else(|| {
+                        ctx.puncher
+                            .as_deref()
+                            .map(|p| p.reclaimed_ranges().to_vec())
+                    })
                     .unwrap_or_default();
                 if let Some(cb) = ctx.on_stream_progress.as_deref_mut() {
-                    cb(bytes_written, ctx.punched_this_entry, confirmed_consumed, true, &ranges_snap);
+                    cb(
+                        bytes_written,
+                        ctx.punched_this_entry,
+                        confirmed_consumed,
+                        true,
+                        &ranges_snap,
+                    );
                 }
                 while pause.load(Ordering::Relaxed) {
                     if let Some(cancel) = ctx.cancel_token {
@@ -606,9 +620,11 @@ impl EntryWorker {
                     // Pre-compute inward-aligned range so queued intervals are strictly non-overlapping;
                     // the worker thread re-validates every safety barrier inside `punch_range_bounded`.
                     let len = safe_end - ctx.next_punch_cursor;
-                    if let Some((r_start, r_len)) =
-                        compute_inward_reclaim_range(ctx.next_punch_cursor, len, async_p.block_size())
-                    {
+                    if let Some((r_start, r_len)) = compute_inward_reclaim_range(
+                        ctx.next_punch_cursor,
+                        len,
+                        async_p.block_size(),
+                    ) {
                         let r_end = r_start.saturating_add(r_len);
                         async_p
                             .enqueue(PunchRequest {
@@ -686,10 +702,20 @@ impl EntryWorker {
                 .async_puncher
                 .as_deref()
                 .map(|p| p.reclaimed_ranges_snapshot())
-                .or_else(|| ctx.puncher.as_deref().map(|p| p.reclaimed_ranges().to_vec()))
+                .or_else(|| {
+                    ctx.puncher
+                        .as_deref()
+                        .map(|p| p.reclaimed_ranges().to_vec())
+                })
                 .unwrap_or_default();
             if let Some(cb) = ctx.on_stream_progress.as_deref_mut() {
-                cb(bytes_written, ctx.punched_this_entry, confirmed_consumed, false, &ranges_snap);
+                cb(
+                    bytes_written,
+                    ctx.punched_this_entry,
+                    confirmed_consumed,
+                    false,
+                    &ranges_snap,
+                );
             }
         }
 
@@ -707,10 +733,7 @@ impl EntryWorker {
         let mut hasher = Hasher::new();
         let mut total_uncompressed_bytes = 0u64;
         let entry_end = entry.checked_data_end_offset().ok_or_else(|| {
-            ExtractionError::Archive(format!(
-                "Entry '{}' data range overflows u64",
-                entry.name
-            ))
+            ExtractionError::Archive(format!("Entry '{}' data range overflows u64", entry.name))
         })?;
 
         let mut last_check_consumed = entry.data_offset;
@@ -744,12 +767,13 @@ impl EntryWorker {
         loop {
             if in_pos == in_len && remaining_in_archive > 0 {
                 let to_read = (in_buf.len() as u64).min(remaining_in_archive) as usize;
-                let n = archive_file
-                    .read(&mut in_buf[..to_read])
-                    .map_err(|e| ExtractionError::Io {
-                        entry: entry.name.clone(),
-                        source: e,
-                    })?;
+                let n =
+                    archive_file
+                        .read(&mut in_buf[..to_read])
+                        .map_err(|e| ExtractionError::Io {
+                            entry: entry.name.clone(),
+                            source: e,
+                        })?;
                 if n == 0 {
                     return Err(ExtractionError::Archive(format!(
                         "Unexpected EOF reading {} entry '{}' ({} compressed bytes remaining)",

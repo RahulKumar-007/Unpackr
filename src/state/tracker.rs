@@ -304,7 +304,9 @@ impl StateTracker {
             .manifest
             .entries
             .values()
-            .filter(|r| matches!(r.state, EntryState::Verified | EntryState::Reclaimed) && !r.is_dir)
+            .filter(|r| {
+                matches!(r.state, EntryState::Verified | EntryState::Reclaimed) && !r.is_dir
+            })
             .map(|r| r.uncompressed_size)
             .sum();
 

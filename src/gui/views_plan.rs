@@ -42,56 +42,59 @@ pub fn render_plan_panel(
         reclaim_toggled: false,
     };
 
-    let (verdict_title, verdict_note, verdict_color, is_ok, can_extract, needs_stream_highlight) = match plan {
-        None => (
-            "No plan yet".to_string(),
-            "Open a ZIP archive to calculate exact disk requirements.".to_string(),
-            t.muted,
-            false,
-            false,
-            false,
-        ),
-        Some(p) => {
-            let floor = p.recommended_min_free_bytes;
-            let usable = p.dest_free_bytes.map(|f| f.saturating_sub(floor));
-            let short_std = usable
-                .map(|u| p.peak_standard_overhead_bytes.saturating_sub(u))
-                .unwrap_or(0);
-            let short_entry = usable
-                .map(|u| p.peak_entry_reclaim_overhead_bytes.saturating_sub(u))
-                .unwrap_or(0);
-            let short_stream = usable
-                .map(|u| p.peak_stream_reclaim_overhead_bytes.saturating_sub(u))
-                .unwrap_or(0);
+    let (verdict_title, verdict_note, verdict_color, is_ok, can_extract, needs_stream_highlight) =
+        match plan {
+            None => (
+                "No plan yet".to_string(),
+                "Open a ZIP archive to calculate exact disk requirements.".to_string(),
+                t.muted,
+                false,
+                false,
+                false,
+            ),
+            Some(p) => {
+                let floor = p.recommended_min_free_bytes;
+                let usable = p.dest_free_bytes.map(|f| f.saturating_sub(floor));
+                let short_std = usable
+                    .map(|u| p.peak_standard_overhead_bytes.saturating_sub(u))
+                    .unwrap_or(0);
+                let short_entry = usable
+                    .map(|u| p.peak_entry_reclaim_overhead_bytes.saturating_sub(u))
+                    .unwrap_or(0);
+                let short_stream = usable
+                    .map(|u| p.peak_stream_reclaim_overhead_bytes.saturating_sub(u))
+                    .unwrap_or(0);
 
-            match p.verdict {
-                PlanVerdict::StandardOk => (
-                    "It fits".to_string(),
-                    format!(
-                        "{} free is enough for standard extraction.",
-                        p.dest_free_bytes.map(format_bytes).unwrap_or_else(|| "Available space".into())
+                match p.verdict {
+                    PlanVerdict::StandardOk => (
+                        "It fits".to_string(),
+                        format!(
+                            "{} free is enough for standard extraction.",
+                            p.dest_free_bytes
+                                .map(format_bytes)
+                                .unwrap_or_else(|| "Available space".into())
+                        ),
+                        t.green,
+                        true,
+                        true,
+                        false,
                     ),
-                    t.green,
-                    true,
-                    true,
-                    false,
-                ),
-                PlanVerdict::EntryReclaimOk => {
-                    if *reclaim_archive {
-                        (
-                            "It fits".to_string(),
-                            format!(
+                    PlanVerdict::EntryReclaimOk => {
+                        if *reclaim_archive {
+                            (
+                                "It fits".to_string(),
+                                format!(
                                 "With reclaim on, {} free is enough. Without it, you are {} short.",
                                 p.dest_free_bytes.map(format_bytes).unwrap_or_default(),
                                 format_bytes(short_std),
                             ),
-                            t.green,
-                            true,
-                            true,
-                            false,
-                        )
-                    } else {
-                        (
+                                t.green,
+                                true,
+                                true,
+                                false,
+                            )
+                        } else {
+                            (
                             "Fits only with reclaim".to_string(),
                             format!(
                                 "Standard extraction is {} short. Enable reclaim below to fit in place.",
@@ -102,11 +105,11 @@ pub fn render_plan_panel(
                             false,
                             false,
                         )
+                        }
                     }
-                }
-                PlanVerdict::StreamReclaimRequired => {
-                    if *reclaim_archive && *stream_reclaim {
-                        (
+                    PlanVerdict::StreamReclaimRequired => {
+                        if *reclaim_archive && *stream_reclaim {
+                            (
                             "It fits".to_string(),
                             format!(
                                 "With mid-entry stream reclaim, {} free is enough. Without reclaim, {} short.",
@@ -118,8 +121,8 @@ pub fn render_plan_panel(
                             true,
                             false,
                         )
-                    } else if *reclaim_archive {
-                        (
+                        } else if *reclaim_archive {
+                            (
                             "Fits only with reclaim".to_string(),
                             format!(
                                 "Entry-level reclaim is {} short. Enable mid-entry streaming below to fit safely.",
@@ -130,8 +133,8 @@ pub fn render_plan_panel(
                             false,
                             true,
                         )
-                    } else {
-                        (
+                        } else {
+                            (
                             "Fits only with reclaim".to_string(),
                             format!(
                                 "Needs reclaim + mid-entry streaming (standard {} short; entry-only {} short).",
@@ -143,34 +146,33 @@ pub fn render_plan_panel(
                             false,
                             true,
                         )
+                        }
+                    }
+                    PlanVerdict::Infeasible => {
+                        let note = if short_stream > 0 {
+                            format!(
+                                "Missing {} even with stream reclaim (safety floor {}).",
+                                format_bytes(short_stream),
+                                format_bytes(floor),
+                            )
+                        } else {
+                            p.reasons
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "Does not fit on target volume.".to_string())
+                        };
+                        ("Does not fit".to_string(), note, t.red, false, false, false)
+                    }
+                    PlanVerdict::Blocked => {
+                        let reason =
+                            p.reasons.first().cloned().unwrap_or_else(|| {
+                                "Archive cannot be extracted safely.".to_string()
+                            });
+                        ("Blocked".to_string(), reason, t.red, false, false, false)
                     }
                 }
-                PlanVerdict::Infeasible => {
-                    let note = if short_stream > 0 {
-                        format!(
-                            "Missing {} even with stream reclaim (safety floor {}).",
-                            format_bytes(short_stream),
-                            format_bytes(floor),
-                        )
-                    } else {
-                        p.reasons
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "Does not fit on target volume.".to_string())
-                    };
-                    ("Does not fit".to_string(), note, t.red, false, false, false)
-                }
-                PlanVerdict::Blocked => {
-                    let reason = p
-                        .reasons
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "Archive cannot be extracted safely.".to_string());
-                    ("Blocked".to_string(), reason, t.red, false, false, false)
-                }
             }
-        }
-    };
+        };
 
     // Pin primary & secondary actions at the bottom with Layout::bottom_up so they never clip at 700px
     let footer_h = 90.0_f32;
@@ -366,7 +368,14 @@ pub fn render_plan_panel(
         }
     }
     ui.add_space(SP_8);
-    if widgets::secondary_button(ui, t, "Run plan again", Vec2::new(ui.available_width(), 36.0)).clicked() {
+    if widgets::secondary_button(
+        ui,
+        t,
+        "Run plan again",
+        Vec2::new(ui.available_width(), 36.0),
+    )
+    .clicked()
+    {
         act.rerun_plan = true;
     }
 
@@ -503,7 +512,11 @@ pub fn render_resume_banner(
 
 fn kv_row(ui: &mut egui::Ui, t: &Theme, key: &str, value: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(key).font(Theme::ui_medium(FS_12)).color(t.text));
+        ui.label(
+            RichText::new(key)
+                .font(Theme::ui_medium(FS_12))
+                .color(t.text),
+        );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new(value).font(Theme::mono(FS_12)).color(t.muted));
         });
@@ -519,7 +532,11 @@ fn kv_row_clickable(
     clicked: &mut bool,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(key).font(Theme::ui_medium(FS_12)).color(t.text));
+        ui.label(
+            RichText::new(key)
+                .font(Theme::ui_medium(FS_12))
+                .color(t.text),
+        );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             let resp = ui
                 .add(

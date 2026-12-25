@@ -33,8 +33,12 @@ pub fn run_resume(
     let collision_policy = collision;
 
     if reclaim_archive || stream_reclaim {
-        let confirm_dest = destination.as_deref().unwrap_or_else(|| std::path::Path::new(target));
-        let confirm_arch = archive.as_deref().unwrap_or_else(|| std::path::Path::new(target));
+        let confirm_dest = destination
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(target));
+        let confirm_arch = archive
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(target));
         if !crate::cli::confirm_destructive_reclaim(
             confirm_arch,
             confirm_dest,
@@ -74,11 +78,8 @@ pub fn run_resume(
         entry_order,
     };
 
-    let mut renderer = ProgressRenderer::new(ProgressMode::choose(
-        quiet || verbose,
-        json,
-        progress_json,
-    ));
+    let mut renderer =
+        ProgressRenderer::new(ProgressMode::choose(quiet || verbose, json, progress_json));
     let summary = ExtractionEngine::resume_with_progress(target, &options, |p| {
         renderer.render_extraction(&p);
     })?;

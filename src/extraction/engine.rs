@@ -396,12 +396,10 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
     );
     let baseline_free_bytes = params.initial_dest_free_bytes;
     let min_free_observed_cell = std::cell::Cell::new(baseline_free_bytes);
-    let record_free_sample = |avail: u64| {
-        match min_free_observed_cell.get() {
-            Some(prev) if avail < prev => min_free_observed_cell.set(Some(avail)),
-            None => min_free_observed_cell.set(Some(avail)),
-            _ => {}
-        }
+    let record_free_sample = |avail: u64| match min_free_observed_cell.get() {
+        Some(prev) if avail < prev => min_free_observed_cell.set(Some(avail)),
+        None => min_free_observed_cell.set(Some(avail)),
+        _ => {}
     };
 
     let mut extracted_files = 0;
@@ -428,7 +426,9 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
         if let Some(ref cancel) = params.cancel_token {
             if cancel.load(Ordering::Relaxed) {
                 let _ = tracker.flush();
-                return Err(ExtractionError::Archive("Extraction cancelled by user".to_string()));
+                return Err(ExtractionError::Archive(
+                    "Extraction cancelled by user".to_string(),
+                ));
             }
         }
 
@@ -458,11 +458,14 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
                     bytes_extracted: current_extracted_bytes,
                     total_uncompressed_bytes: params.total_uncompressed_archive_size,
                     sparse_bytes_saved,
-                    reclaimed_archive_bytes: params.already_reclaimed_bytes + current_reclaimed_bytes,
+                    reclaimed_archive_bytes: params.already_reclaimed_bytes
+                        + current_reclaimed_bytes,
                     peak_disk_footprint_bytes: peak_disk_footprint_cell.get(),
                     throughput_mb_per_sec: live_mb_s,
                     total_compressed_bytes: params.total_compressed_archive_size,
-                    archive_physical_bytes: params.initial_archive_phys.saturating_sub(current_reclaimed_bytes),
+                    archive_physical_bytes: params
+                        .initial_archive_phys
+                        .saturating_sub(current_reclaimed_bytes),
                     current_entry_bytes: 0,
                     current_entry_total_bytes: entry.uncompressed_size,
                     free_bytes: free_now,
@@ -482,7 +485,9 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
                     if let Some(ref cancel) = params.cancel_token {
                         if cancel.load(Ordering::Relaxed) {
                             let _ = tracker.flush();
-                            return Err(ExtractionError::Archive("Extraction cancelled by user".to_string()));
+                            return Err(ExtractionError::Archive(
+                                "Extraction cancelled by user".to_string(),
+                            ));
                         }
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -576,73 +581,78 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
         let entry_data_start = entry.data_offset;
         let entry_data_end = entry.data_end_offset();
         let base_ranges_ref = &all_reclaimed_ranges;
-        let mut stream_progress_cb = |entry_written: u64, entry_punched: u64, confirmed_pos: u64, is_paused: bool, live_punched_ranges: &[(u64, u64)]| {
-            let elapsed_secs = start_time_for_cb.elapsed().as_secs_f64();
-            let total_so_far = base_extracted_bytes.saturating_add(entry_written);
-            let total_reclaimed_so_far = base_reclaimed_bytes.saturating_add(entry_punched);
-            let session_reclaimed_so_far = session_reclaimed_base.saturating_add(entry_punched);
-            let arch_phys_live = initial_arch_phys.saturating_sub(session_reclaimed_so_far);
-            let live_footprint = arch_phys_live
-                .saturating_add(total_so_far.saturating_sub(sparse_saved_base));
-            if live_footprint > peak_fp_cell.get() {
-                peak_fp_cell.set(live_footprint);
-            }
-            let free_now = get_free_disk_bytes(dest_for_cb).ok();
-            if let Some(avail) = free_now {
-                match min_free_cell.get() {
-                    Some(prev) if avail < prev => min_free_cell.set(Some(avail)),
-                    None => min_free_cell.set(Some(avail)),
-                    _ => {}
+        let mut stream_progress_cb =
+            |entry_written: u64,
+             entry_punched: u64,
+             confirmed_pos: u64,
+             is_paused: bool,
+             live_punched_ranges: &[(u64, u64)]| {
+                let elapsed_secs = start_time_for_cb.elapsed().as_secs_f64();
+                let total_so_far = base_extracted_bytes.saturating_add(entry_written);
+                let total_reclaimed_so_far = base_reclaimed_bytes.saturating_add(entry_punched);
+                let session_reclaimed_so_far = session_reclaimed_base.saturating_add(entry_punched);
+                let arch_phys_live = initial_arch_phys.saturating_sub(session_reclaimed_so_far);
+                let live_footprint =
+                    arch_phys_live.saturating_add(total_so_far.saturating_sub(sparse_saved_base));
+                if live_footprint > peak_fp_cell.get() {
+                    peak_fp_cell.set(live_footprint);
                 }
-            }
-            let net_overhead = match (baseline_free_bytes, free_now) {
-                (Some(base), Some(avail)) => Some(base.saturating_sub(avail)),
-                _ => None,
+                let free_now = get_free_disk_bytes(dest_for_cb).ok();
+                if let Some(avail) = free_now {
+                    match min_free_cell.get() {
+                        Some(prev) if avail < prev => min_free_cell.set(Some(avail)),
+                        None => min_free_cell.set(Some(avail)),
+                        _ => {}
+                    }
+                }
+                let net_overhead = match (baseline_free_bytes, free_now) {
+                    (Some(base), Some(avail)) => Some(base.saturating_sub(avail)),
+                    _ => None,
+                };
+                let newly = total_so_far.saturating_sub(already_extracted_base);
+                let live_mb_s = if elapsed_secs > 0.0 {
+                    (newly as f64 / 1_048_576.0) / elapsed_secs
+                } else {
+                    0.0
+                };
+                let active_start = confirmed_pos.max(entry_data_start).min(entry_data_end);
+                let active_range = if entry_data_end > entry_data_start {
+                    Some((active_start, entry_data_end))
+                } else {
+                    None
+                };
+                let mut merged_ranges = base_ranges_ref.clone();
+                for &(s, e) in live_punched_ranges {
+                    merge_byte_range(&mut merged_ranges, s, e);
+                }
+                on_progress(ExtractionProgress {
+                    current_entry_index: i + 1,
+                    total_entries: total_entries_count,
+                    current_entry_name: entry_name_for_cb.clone(),
+                    bytes_extracted: total_so_far,
+                    total_uncompressed_bytes: total_uncomp_archive,
+                    sparse_bytes_saved: sparse_saved_base,
+                    reclaimed_archive_bytes: total_reclaimed_so_far,
+                    peak_disk_footprint_bytes: peak_fp_cell.get(),
+                    throughput_mb_per_sec: live_mb_s,
+                    total_compressed_bytes: total_comp_archive,
+                    archive_physical_bytes: arch_phys_live,
+                    current_entry_bytes: entry_written,
+                    current_entry_total_bytes: entry_total_bytes,
+                    free_bytes: free_now,
+                    net_overhead_bytes: net_overhead,
+                    min_free_bytes: min_free_cfg,
+                    max_disk_overhead: max_overhead_cfg,
+                    elapsed_secs,
+                    archive_file_size: archive_file_sz,
+                    central_directory_offset: cd_off,
+                    central_directory_size: cd_sz,
+                    active_read_range: active_range,
+                    reclaimed_ranges: merged_ranges,
+                    crc_failures,
+                    is_paused,
+                });
             };
-            let newly = total_so_far.saturating_sub(already_extracted_base);
-            let live_mb_s = if elapsed_secs > 0.0 {
-                (newly as f64 / 1_048_576.0) / elapsed_secs
-            } else {
-                0.0
-            };
-            let active_start = confirmed_pos.max(entry_data_start).min(entry_data_end);
-            let active_range = if entry_data_end > entry_data_start {
-                Some((active_start, entry_data_end))
-            } else {
-                None
-            };
-            let mut merged_ranges = base_ranges_ref.clone();
-            for &(s, e) in live_punched_ranges {
-                merge_byte_range(&mut merged_ranges, s, e);
-            }
-            on_progress(ExtractionProgress {
-                current_entry_index: i + 1,
-                total_entries: total_entries_count,
-                current_entry_name: entry_name_for_cb.clone(),
-                bytes_extracted: total_so_far,
-                total_uncompressed_bytes: total_uncomp_archive,
-                sparse_bytes_saved: sparse_saved_base,
-                reclaimed_archive_bytes: total_reclaimed_so_far,
-                peak_disk_footprint_bytes: peak_fp_cell.get(),
-                throughput_mb_per_sec: live_mb_s,
-                total_compressed_bytes: total_comp_archive,
-                archive_physical_bytes: arch_phys_live,
-                current_entry_bytes: entry_written,
-                current_entry_total_bytes: entry_total_bytes,
-                free_bytes: free_now,
-                net_overhead_bytes: net_overhead,
-                min_free_bytes: min_free_cfg,
-                max_disk_overhead: max_overhead_cfg,
-                elapsed_secs,
-                archive_file_size: archive_file_sz,
-                central_directory_offset: cd_off,
-                central_directory_size: cd_sz,
-                active_read_range: active_range,
-                reclaimed_ranges: merged_ranges,
-                crc_failures,
-                is_paused,
-            });
-        };
 
         let use_async_punch = params.stream_reclaim
             && puncher.is_some()
@@ -852,11 +862,14 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
                         bytes_extracted: current_extracted_bytes,
                         total_uncompressed_bytes: params.total_uncompressed_archive_size,
                         sparse_bytes_saved,
-                        reclaimed_archive_bytes: params.already_reclaimed_bytes + current_reclaimed_bytes,
+                        reclaimed_archive_bytes: params.already_reclaimed_bytes
+                            + current_reclaimed_bytes,
                         peak_disk_footprint_bytes: peak_disk_footprint_cell.get(),
                         throughput_mb_per_sec: 0.0,
                         total_compressed_bytes: params.total_compressed_archive_size,
-                        archive_physical_bytes: params.initial_archive_phys.saturating_sub(current_reclaimed_bytes),
+                        archive_physical_bytes: params
+                            .initial_archive_phys
+                            .saturating_sub(current_reclaimed_bytes),
                         current_entry_bytes: 0,
                         current_entry_total_bytes: entry.uncompressed_size,
                         free_bytes: get_free_disk_bytes(params.destination).ok(),
@@ -909,7 +922,9 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
             peak_disk_footprint_bytes: peak_disk_footprint_cell.get(),
             throughput_mb_per_sec: live_throughput,
             total_compressed_bytes: params.total_compressed_archive_size,
-            archive_physical_bytes: params.initial_archive_phys.saturating_sub(current_reclaimed_bytes),
+            archive_physical_bytes: params
+                .initial_archive_phys
+                .saturating_sub(current_reclaimed_bytes),
             current_entry_bytes: entry.uncompressed_size,
             current_entry_total_bytes: entry.uncompressed_size,
             free_bytes: free_now,
@@ -1058,7 +1073,13 @@ impl ExtractionEngine {
         on_progress: F,
         cancel_token: Option<Arc<AtomicBool>>,
     ) -> Result<ExtractionSummary, ExtractionError> {
-        Self::extract_with_progress_and_control(archive_path, options, on_progress, cancel_token, None)
+        Self::extract_with_progress_and_control(
+            archive_path,
+            options,
+            on_progress,
+            cancel_token,
+            None,
+        )
     }
 
     /// Extracts an archive with real-time progress callback plus optional cancel and pause tokens.
@@ -1308,7 +1329,13 @@ impl ExtractionEngine {
         on_progress: F,
         cancel_token: Option<Arc<AtomicBool>>,
     ) -> Result<ExtractionSummary, ExtractionError> {
-        Self::resume_with_progress_and_control(job_id_or_path, options, on_progress, cancel_token, None)
+        Self::resume_with_progress_and_control(
+            job_id_or_path,
+            options,
+            on_progress,
+            cancel_token,
+            None,
+        )
     }
 
     /// Resumes an interrupted extraction job with real-time progress callback plus optional cancel and pause tokens.
@@ -1543,7 +1570,11 @@ impl ExtractionEngine {
                     }
                 } else if let Some(last_p) = record.last_punched_offset {
                     if last_p > entry.data_offset {
-                        merge_byte_range(&mut initial_reclaimed_ranges, entry.data_offset, last_p.min(entry.data_end_offset()));
+                        merge_byte_range(
+                            &mut initial_reclaimed_ranges,
+                            entry.data_offset,
+                            last_p.min(entry.data_end_offset()),
+                        );
                     }
                 }
             }
@@ -1752,7 +1783,10 @@ mod tests {
         })
         .unwrap();
 
-        assert!(seen_stream_reclaim_progress, "expected mid-entry reclamation progress during multi.bin");
+        assert!(
+            seen_stream_reclaim_progress,
+            "expected mid-entry reclamation progress during multi.bin"
+        );
         assert_eq!(summary.extracted_files, 2);
         assert!(summary.reclaimed_archive_bytes > 0);
         assert!(summary.reclaimed_archive_bytes <= initial_phys + 65_536);
@@ -1771,16 +1805,25 @@ mod tests {
         );
 
         // Verify manifest persists guardrails and last_punched_offset
-        let manifest = crate::state::manifest::ExtractionManifest::load(&summary.manifest_path).unwrap();
+        let manifest =
+            crate::state::manifest::ExtractionManifest::load(&summary.manifest_path).unwrap();
         assert_eq!(manifest.stream_reclaim, Some(true));
         assert_eq!(manifest.min_free_bytes, Some(1024 * 1024));
         assert_eq!(manifest.max_disk_overhead, Some(512 * 1024 * 1024));
         assert_eq!(manifest.stream_reclaim_interval_bytes, Some(512 * 1024));
-        assert!(manifest.entries["pack/multi.bin"].last_punched_offset.is_some());
+        assert!(manifest.entries["pack/multi.bin"]
+            .last_punched_offset
+            .is_some());
 
         // Verify byte-exact extracted files
-        assert_eq!(std::fs::read(dest_dir.join("pack/multi.bin")).unwrap(), multi_uncomp);
-        assert_eq!(std::fs::read(dest_dir.join("pack/stored.bin")).unwrap(), stored_data);
+        assert_eq!(
+            std::fs::read(dest_dir.join("pack/multi.bin")).unwrap(),
+            multi_uncomp
+        );
+        assert_eq!(
+            std::fs::read(dest_dir.join("pack/stored.bin")).unwrap(),
+            stored_data
+        );
 
         // Verify physical archive size on disk actually shrank dramatically
         let final_phys = get_physical_allocated_bytes(&zip_path).unwrap();
@@ -2015,8 +2058,14 @@ mod tests {
         };
         let summary = ExtractionEngine::extract(&zip_path, &opts).unwrap();
         assert_eq!(summary.extracted_files, 3);
-        assert_eq!(std::fs::read(dest.join("a_large_comp.bin")).unwrap(), large_compressible);
-        assert_eq!(std::fs::read(dest.join("b_stored_med.bin")).unwrap(), stored_med);
+        assert_eq!(
+            std::fs::read(dest.join("a_large_comp.bin")).unwrap(),
+            large_compressible
+        );
+        assert_eq!(
+            std::fs::read(dest.join("b_stored_med.bin")).unwrap(),
+            stored_med
+        );
         assert_eq!(std::fs::read(dest.join("c_tiny.txt")).unwrap(), tiny);
         let re = ZipInspector::inspect(&zip_path).unwrap();
         assert_eq!(re.total_entries, 3);

@@ -225,7 +225,8 @@ pub fn compare_entry_order_peaks(
     let ratio_entries = sort_entries_by_order(&inspection.entries, EntryOrder::BestRatio);
 
     let (offset, _) = simulate_entry_list_peak(&offset_entries, granularity, stream_interval);
-    let (smallest_first, _) = simulate_entry_list_peak(&small_entries, granularity, stream_interval);
+    let (smallest_first, _) =
+        simulate_entry_list_peak(&small_entries, granularity, stream_interval);
     let (best_ratio, _) = simulate_entry_list_peak(&ratio_entries, granularity, stream_interval);
 
     let mut best_order = EntryOrder::Offset;
@@ -340,8 +341,15 @@ pub fn compute_extraction_plan(
     let abs_arch = canonicalize_best_effort(archive_path);
     let same_volume = volume_root(&abs_dest) == volume_root(&abs_arch);
 
-    let (peak_standard_overhead_bytes, peak_entry_reclaim_overhead_bytes, peak_stream_reclaim_overhead_bytes) =
-        simulate_peak_overheads(&inspection, sparse_granularity_bytes, DEFAULT_STREAM_INTERVAL_BYTES);
+    let (
+        peak_standard_overhead_bytes,
+        peak_entry_reclaim_overhead_bytes,
+        peak_stream_reclaim_overhead_bytes,
+    ) = simulate_peak_overheads(
+        &inspection,
+        sparse_granularity_bytes,
+        DEFAULT_STREAM_INTERVAL_BYTES,
+    );
     let entry_order_peaks = compare_entry_order_peaks(
         &inspection,
         sparse_granularity_bytes,
@@ -361,7 +369,10 @@ pub fn compute_extraction_plan(
     }
     if encrypted_entries > 0 {
         verdict = PlanVerdict::Blocked;
-        reasons.push(format!("{} entries are encrypted (unsupported)", encrypted_entries));
+        reasons.push(format!(
+            "{} entries are encrypted (unsupported)",
+            encrypted_entries
+        ));
     }
 
     if verdict != PlanVerdict::Blocked {
@@ -371,7 +382,10 @@ pub fn compute_extraction_plan(
 
         if peak_standard_overhead_bytes <= usable_dest {
             verdict = PlanVerdict::StandardOk;
-            reasons.push("Destination has enough free space for non-destructive standard extraction".to_string());
+            reasons.push(
+                "Destination has enough free space for non-destructive standard extraction"
+                    .to_string(),
+            );
         } else if inspection.has_overlapping_entries {
             verdict = PlanVerdict::Blocked;
             reasons.push("Insufficient free space for standard extraction, and overlapping entries forbid in-place reclamation".to_string());
@@ -405,7 +419,10 @@ pub fn compute_extraction_plan(
     }
 
     if entry_order_peaks.best_order != EntryOrder::Offset
-        && matches!(verdict, PlanVerdict::EntryReclaimOk | PlanVerdict::StreamReclaimRequired)
+        && matches!(
+            verdict,
+            PlanVerdict::EntryReclaimOk | PlanVerdict::StreamReclaimRequired
+        )
     {
         let (order_flag, best_peak) = match entry_order_peaks.best_order {
             EntryOrder::BestRatio => ("best-ratio", entry_order_peaks.best_ratio),
@@ -531,7 +548,11 @@ pub fn run_plan(
         "Flags / Risks:        encrypted={}, data_desc={}, overlaps={}",
         plan.encrypted_entries,
         plan.data_descriptor_entries,
-        if plan.has_overlapping_entries { "YES" } else { "No" }
+        if plan.has_overlapping_entries {
+            "YES"
+        } else {
+            "No"
+        }
     );
     println!(
         "Reclaim Writable:     {}",
@@ -540,7 +561,9 @@ pub fn run_plan(
         } else {
             format!(
                 "No ({})",
-                plan.archive_writable_error.as_deref().unwrap_or("locked/read-only")
+                plan.archive_writable_error
+                    .as_deref()
+                    .unwrap_or("locked/read-only")
             )
         }
     );
@@ -688,7 +711,11 @@ mod tests {
     fn test_canonicalize_best_effort_nonexistent_relative() {
         let rel = Path::new("definitely_nonexistent_unpackr_dir_xyz/sub");
         let resolved = canonicalize_best_effort(rel);
-        assert!(resolved.is_absolute(), "expected absolute path, got {:?}", resolved);
+        assert!(
+            resolved.is_absolute(),
+            "expected absolute path, got {:?}",
+            resolved
+        );
         assert!(!volume_root(&resolved).as_os_str().is_empty());
     }
 
@@ -724,7 +751,12 @@ mod tests {
         let mut cd = Vec::new();
         let mut off = 0u64;
         for (name, method, comp, uncomp) in [
-            ("big_comp.bin", 8u16, big_comp.as_slice(), big_uncomp.as_slice()),
+            (
+                "big_comp.bin",
+                8u16,
+                big_comp.as_slice(),
+                big_uncomp.as_slice(),
+            ),
             ("stored.bin", 0u16, stored.as_slice(), stored.as_slice()),
         ] {
             let mut h = crc32fast::Hasher::new();

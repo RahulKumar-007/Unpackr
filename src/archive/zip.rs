@@ -228,9 +228,9 @@ impl ZipInspector {
                         loc_buf[15],
                     ]);
 
-                    let rec_end = zip64_eocd_offset.checked_add(56).ok_or_else(|| {
-                        anyhow!("Corrupt Zip64 EOCD offset overflows u64")
-                    })?;
+                    let rec_end = zip64_eocd_offset
+                        .checked_add(56)
+                        .ok_or_else(|| anyhow!("Corrupt Zip64 EOCD offset overflows u64"))?;
                     if rec_end > file_size {
                         bail!(
                             "Corrupt Zip64 EOCD record range [{}..{}) exceeds file size {}",
@@ -248,9 +248,8 @@ impl ZipInspector {
                             zip64_eocd_offset
                         )
                     })?;
-                    let rec_sig = u32::from_le_bytes([
-                        rec_buf[0], rec_buf[1], rec_buf[2], rec_buf[3],
-                    ]);
+                    let rec_sig =
+                        u32::from_le_bytes([rec_buf[0], rec_buf[1], rec_buf[2], rec_buf[3]]);
                     if rec_sig != SIGNATURE_ZIP64_EOCD_RECORD {
                         bail!(
                             "Invalid Zip64 EOCD record signature at offset {}: 0x{:08X}",
@@ -568,7 +567,8 @@ mod tests {
         let mut uncomp = 0xFFFF_FFFFu64;
         let mut comp = 0xFFFF_FFFFu64;
         let mut off = 0u64;
-        let (got_u, got_c, got_o) = ZipInspector::parse_zip64_extra(&[], &mut uncomp, &mut comp, &mut off);
+        let (got_u, got_c, got_o) =
+            ZipInspector::parse_zip64_extra(&[], &mut uncomp, &mut comp, &mut off);
         assert!(!got_u && !got_c && !got_o);
         assert_eq!(uncomp, 0xFFFF_FFFF);
         assert_eq!(comp, 0xFFFF_FFFF);
@@ -579,7 +579,8 @@ mod tests {
         extra.extend_from_slice(&16u16.to_le_bytes());
         extra.extend_from_slice(&(5_000_000_000u64).to_le_bytes());
         extra.extend_from_slice(&(4_000_000_000u64).to_le_bytes());
-        let (got_u, got_c, got_o) = ZipInspector::parse_zip64_extra(&extra, &mut uncomp, &mut comp, &mut off);
+        let (got_u, got_c, got_o) =
+            ZipInspector::parse_zip64_extra(&extra, &mut uncomp, &mut comp, &mut off);
         assert!(got_u && got_c && !got_o);
         assert_eq!(uncomp, 5_000_000_000);
         assert_eq!(comp, 4_000_000_000);

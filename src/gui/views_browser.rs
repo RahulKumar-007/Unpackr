@@ -60,7 +60,11 @@ pub fn build_archive_rows(
                 is_dir: e.is_dir,
                 size: e.uncompressed_size,
                 packed: e.compressed_size,
-                codec: if e.is_dir { "Folder".into() } else { e.compression_method.as_str().into() },
+                codec: if e.is_dir {
+                    "Folder".into()
+                } else {
+                    e.compression_method.as_str().into()
+                },
                 is_expanded: false,
             })
             .collect();
@@ -237,7 +241,15 @@ fn append_expanded_children(
         let sub_path = child.path.clone();
         out.push(child);
         if is_dir && is_exp {
-            append_expanded_children(entries, &sub_path, depth + 1, expanded_folders, sort_col, sort_asc, out);
+            append_expanded_children(
+                entries,
+                &sub_path,
+                depth + 1,
+                expanded_folders,
+                sort_col,
+                sort_asc,
+                out,
+            );
         }
     }
 }
@@ -249,7 +261,10 @@ fn codec_label(m: CompressionMethod) -> &'static str {
 fn sort_rows(rows: &mut [DisplayRow], col: SortCol, asc: bool) {
     rows.sort_by(|a, b| {
         let ord = match col {
-            SortCol::Name => a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()),
+            SortCol::Name => a
+                .display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase()),
             SortCol::Size => a.size.cmp(&b.size),
             SortCol::Packed => a.packed.cmp(&b.packed),
             SortCol::Codec => a.codec.cmp(&b.codec),
@@ -300,7 +315,11 @@ pub fn render_archive_list_view(
                 } else {
                     format!("No entries match \"{}\".", search_query.trim())
                 };
-                ui.label(RichText::new(msg).font(Theme::ui_font(FS_12)).color(t.muted));
+                ui.label(
+                    RichText::new(msg)
+                        .font(Theme::ui_font(FS_12))
+                        .color(t.muted),
+                );
             });
         return act;
     }
@@ -328,14 +347,23 @@ pub fn render_archive_list_view(
                 .header(32.0, |mut header| {
                     header.col(|ui| {
                         ui.add_space(SP_12);
-                        if header_sort_btn(ui, t, "NAME", SortCol::Name, sort_col, sort_asc, false) {
+                        if header_sort_btn(ui, t, "NAME", SortCol::Name, sort_col, sort_asc, false)
+                        {
                             act.sort_click = Some(SortCol::Name);
                         }
                     });
                     header.col(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(SP_8);
-                            if header_sort_btn(ui, t, "SIZE", SortCol::Size, sort_col, sort_asc, true) {
+                            if header_sort_btn(
+                                ui,
+                                t,
+                                "SIZE",
+                                SortCol::Size,
+                                sort_col,
+                                sort_asc,
+                                true,
+                            ) {
                                 act.sort_click = Some(SortCol::Size);
                             }
                         });
@@ -343,7 +371,15 @@ pub fn render_archive_list_view(
                     header.col(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(SP_8);
-                            if header_sort_btn(ui, t, "PACKED", SortCol::Packed, sort_col, sort_asc, true) {
+                            if header_sort_btn(
+                                ui,
+                                t,
+                                "PACKED",
+                                SortCol::Packed,
+                                sort_col,
+                                sort_asc,
+                                true,
+                            ) {
                                 act.sort_click = Some(SortCol::Packed);
                             }
                         });
@@ -351,7 +387,15 @@ pub fn render_archive_list_view(
                     header.col(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(SP_12);
-                            if header_sort_btn(ui, t, "CODEC", SortCol::Codec, sort_col, sort_asc, true) {
+                            if header_sort_btn(
+                                ui,
+                                t,
+                                "CODEC",
+                                SortCol::Codec,
+                                sort_col,
+                                sort_asc,
+                                true,
+                            ) {
                                 act.sort_click = Some(SortCol::Codec);
                             }
                         });
@@ -379,8 +423,14 @@ pub fn render_archive_list_view(
                             ui.add_space(SP_12 + item.depth as f32 * SP_16);
 
                             // Dedicated disclosure triangle slot (blank for files so names align cleanly)
-                            let (tri_rect, tri_resp) =
-                                ui.allocate_exact_size(Vec2::splat(16.0), if item.is_dir { Sense::click() } else { Sense::hover() });
+                            let (tri_rect, tri_resp) = ui.allocate_exact_size(
+                                Vec2::splat(16.0),
+                                if item.is_dir {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                },
+                            );
                             if item.is_dir {
                                 icons::paint_disclosure_triangle(
                                     ui.painter(),
@@ -438,7 +488,11 @@ pub fn render_archive_list_view(
                         row.col(|ui| {
                             let full_rect = ui.max_rect();
                             ui.painter().rect_filled(full_rect, Rounding::ZERO, row_bg);
-                            let resp = ui.interact(full_rect, egui::Id::new(("row_sz", idx)), Sense::click());
+                            let resp = ui.interact(
+                                full_rect,
+                                egui::Id::new(("row_sz", idx)),
+                                Sense::click(),
+                            );
                             if resp.clicked() {
                                 act.select_path = Some(item.path.clone());
                             }
@@ -458,7 +512,11 @@ pub fn render_archive_list_view(
                         row.col(|ui| {
                             let full_rect = ui.max_rect();
                             ui.painter().rect_filled(full_rect, Rounding::ZERO, row_bg);
-                            let resp = ui.interact(full_rect, egui::Id::new(("row_pk", idx)), Sense::click());
+                            let resp = ui.interact(
+                                full_rect,
+                                egui::Id::new(("row_pk", idx)),
+                                Sense::click(),
+                            );
                             if resp.clicked() {
                                 act.select_path = Some(item.path.clone());
                             }
@@ -478,7 +536,11 @@ pub fn render_archive_list_view(
                         row.col(|ui| {
                             let full_rect = ui.max_rect();
                             ui.painter().rect_filled(full_rect, Rounding::ZERO, row_bg);
-                            let resp = ui.interact(full_rect, egui::Id::new(("row_cd", idx)), Sense::click());
+                            let resp = ui.interact(
+                                full_rect,
+                                egui::Id::new(("row_cd", idx)),
+                                Sense::click(),
+                            );
                             if resp.clicked() {
                                 act.select_path = Some(item.path.clone());
                             }
@@ -520,9 +582,14 @@ fn header_sort_btn(
             icons::paint_sort_triangle(ui.painter(), ar.center(), 8.0, asc, color);
             clicked |= r.clicked();
         }
-        let resp = ui.add(egui::Label::new(
-            RichText::new(label).font(Theme::ui_semibold(FS_11)).color(color),
-        ).sense(Sense::click()));
+        let resp = ui.add(
+            egui::Label::new(
+                RichText::new(label)
+                    .font(Theme::ui_semibold(FS_11))
+                    .color(color),
+            )
+            .sense(Sense::click()),
+        );
         clicked |= resp.clicked();
         if !right_aligned && active {
             let (ar, r) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::click());
@@ -561,14 +628,20 @@ pub fn render_archive_icon_view(
                 } else {
                     format!("No entries match \"{}\".", search_query.trim())
                 };
-                ui.label(RichText::new(msg).font(Theme::ui_font(FS_12)).color(t.muted));
+                ui.label(
+                    RichText::new(msg)
+                        .font(Theme::ui_font(FS_12))
+                        .color(t.muted),
+                );
             });
         return act;
     }
 
     let tile_w = 136.0_f32;
     let tile_h = 104.0_f32;
-    let cols = ((ui.available_width() + SP_12) / (tile_w + SP_12)).floor().max(2.0) as usize;
+    let cols = ((ui.available_width() + SP_12) / (tile_w + SP_12))
+        .floor()
+        .max(2.0) as usize;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         for chunk in rows.chunks(cols) {
@@ -576,7 +649,8 @@ pub fn render_archive_icon_view(
                 ui.spacing_mut().item_spacing.x = SP_12;
                 for item in chunk {
                     let is_sel = selected_path == Some(item.path.as_str());
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
                     let bg = if is_sel {
                         t.blue
                     } else if resp.hovered() {
@@ -586,8 +660,13 @@ pub fn render_archive_icon_view(
                     };
                     let fg = if is_sel { t.on_blue } else { t.text };
                     let muted = if is_sel { t.on_blue } else { t.muted };
-                    let border = if is_sel { Stroke::NONE } else { Stroke::new(1.0_f32, t.line) };
-                    ui.painter().rect(rect, Rounding::same(RADIUS_CARD), bg, border);
+                    let border = if is_sel {
+                        Stroke::NONE
+                    } else {
+                        Stroke::new(1.0_f32, t.line)
+                    };
+                    ui.painter()
+                        .rect(rect, Rounding::same(RADIUS_CARD), bg, border);
                     if resp.has_focus() {
                         icons::paint_focus_ring(ui.painter(), rect, RADIUS_CARD, t.blue);
                     }
@@ -616,7 +695,7 @@ pub fn render_archive_icon_view(
                     ui.painter().text(
                         egui::pos2(rect.center().x, rect.top() + 86.0),
                         egui::Align2::CENTER_CENTER,
-                        &format_bytes(item.size),
+                        format_bytes(item.size),
                         Theme::mono(FS_11),
                         muted,
                     );
@@ -627,7 +706,12 @@ pub fn render_archive_icon_view(
                     if resp.double_clicked() && item.is_dir {
                         act.open_folder = Some(item.path.clone());
                     }
-                    resp.on_hover_text(format!("{}\n{} ({})", item.path, format_bytes(item.size), item.codec));
+                    resp.on_hover_text(format!(
+                        "{}\n{} ({})",
+                        item.path,
+                        format_bytes(item.size),
+                        item.codec
+                    ));
                 }
             });
             ui.add_space(SP_12);
@@ -678,9 +762,11 @@ pub fn list_directory_items(dir: &Path, search: &str) -> Vec<FsBrowserItem> {
         }
     }
     items.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     items
 }
@@ -755,13 +841,20 @@ pub fn render_fs_browser(
         );
         ui.add_space(SP_4);
         for p in recent_archives {
-            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+            let name = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.display().to_string());
             let btn = ui.add(
-                egui::Button::new(RichText::new(format!("{}  ·  {}", name, p.display())).font(Theme::mono(FS_12)).color(t.text))
-                    .fill(t.surface)
-                    .stroke(Stroke::new(1.0_f32, t.line))
-                    .rounding(Rounding::same(RADIUS_BTN))
-                    .min_size(Vec2::new(ui.available_width(), LIST_ROW_HEIGHT)),
+                egui::Button::new(
+                    RichText::new(format!("{}  ·  {}", name, p.display()))
+                        .font(Theme::mono(FS_12))
+                        .color(t.text),
+                )
+                .fill(t.surface)
+                .stroke(Stroke::new(1.0_f32, t.line))
+                .rounding(Rounding::same(RADIUS_BTN))
+                .min_size(Vec2::new(ui.available_width(), LIST_ROW_HEIGHT)),
             );
             if btn.clicked() {
                 act.open_zip = Some(p.clone());
@@ -805,18 +898,30 @@ pub fn render_fs_browser(
                 .header(30.0, |mut h| {
                     h.col(|ui| {
                         ui.add_space(SP_12);
-                        ui.label(RichText::new("NAME").font(Theme::ui_semibold(FS_11)).color(t.muted));
+                        ui.label(
+                            RichText::new("NAME")
+                                .font(Theme::ui_semibold(FS_11))
+                                .color(t.muted),
+                        );
                     });
                     h.col(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(SP_8);
-                            ui.label(RichText::new("SIZE").font(Theme::ui_semibold(FS_11)).color(t.muted));
+                            ui.label(
+                                RichText::new("SIZE")
+                                    .font(Theme::ui_semibold(FS_11))
+                                    .color(t.muted),
+                            );
                         });
                     });
                     h.col(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(SP_12);
-                            ui.label(RichText::new("KIND").font(Theme::ui_semibold(FS_11)).color(t.muted));
+                            ui.label(
+                                RichText::new("KIND")
+                                    .font(Theme::ui_semibold(FS_11))
+                                    .color(t.muted),
+                            );
                         });
                     });
                 })
@@ -874,7 +979,9 @@ pub fn render_fs_browser(
                             ui.add_space(SP_8);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&item.name).font(Theme::ui_medium(FS_12)).color(fg),
+                                    RichText::new(&item.name)
+                                        .font(Theme::ui_medium(FS_12))
+                                        .color(fg),
                                 )
                                 .truncate(true),
                             );
@@ -887,9 +994,13 @@ pub fn render_fs_browser(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(SP_8);
                                 ui.label(
-                                    RichText::new(if item.is_dir { "—".into() } else { format_bytes(item.size) })
-                                        .font(Theme::mono(FS_12))
-                                        .color(muted),
+                                    RichText::new(if item.is_dir {
+                                        "—".into()
+                                    } else {
+                                        format_bytes(item.size)
+                                    })
+                                    .font(Theme::mono(FS_12))
+                                    .color(muted),
                                 );
                             });
                         });

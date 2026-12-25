@@ -164,7 +164,11 @@ impl ProgressRenderer {
             ProgressMode::Jsonl => self.throttle_jsonl,
             ProgressMode::Quiet => return false,
         };
-        if elapsed >= interval || (self.mode == ProgressMode::Plain && entry_index != self.last_entry_index && elapsed >= Duration::from_secs(1)) {
+        if elapsed >= interval
+            || (self.mode == ProgressMode::Plain
+                && entry_index != self.last_entry_index
+                && elapsed >= Duration::from_secs(1))
+        {
             self.last_render = Some(Instant::now());
             self.last_entry_index = entry_index;
             true
@@ -186,9 +190,9 @@ impl ProgressRenderer {
         let bar = format_bar(ext_pct, 16);
 
         let rec_part = if p.total_compressed_bytes > 0 && p.reclaimed_archive_bytes > 0 {
-            let rec_pct =
-                (p.reclaimed_archive_bytes as f64 / p.total_compressed_bytes as f64 * 100.0)
-                    .min(100.0);
+            let rec_pct = (p.reclaimed_archive_bytes as f64 / p.total_compressed_bytes as f64
+                * 100.0)
+                .min(100.0);
             format!(
                 " | Rec {:>5.1}% (zip {})",
                 rec_pct,

@@ -138,12 +138,13 @@ impl StreamingDecoder for RawDeflateDecoder {
         let before_in = self.inner.total_in();
         let before_out = self.inner.total_out();
         let flush = flate2::FlushDecompress::None;
-        let status = self.inner.decompress(input, output, flush).map_err(|e| {
-            ExtractionError::Io {
-                entry: self.entry_name.clone(),
-                source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
-            }
-        })?;
+        let status =
+            self.inner
+                .decompress(input, output, flush)
+                .map_err(|e| ExtractionError::Io {
+                    entry: self.entry_name.clone(),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+                })?;
         let consumed = (self.inner.total_in() - before_in) as usize;
         let produced = (self.inner.total_out() - before_out) as usize;
         let finished = matches!(status, flate2::Status::StreamEnd);
@@ -374,7 +375,9 @@ mod tests {
             }
             if step.consumed == 0 && step.produced == 0 {
                 if eof {
-                    return Err(ExtractionError::Archive("unexpected EOF / stall".to_string()));
+                    return Err(ExtractionError::Archive(
+                        "unexpected EOF / stall".to_string(),
+                    ));
                 }
                 // Compact and read more input
                 let rem = window[win_pos..].to_vec();
@@ -392,19 +395,25 @@ mod tests {
     fn test_stored_and_deflate_streaming_decoder() {
         let payload = b"hello unpackr streaming decoder! ".repeat(512);
 
-        let (out_s, cons_s) = decode_all_chunked(CompressionMethod::Stored, &payload, 37, 29).unwrap();
+        let (out_s, cons_s) =
+            decode_all_chunked(CompressionMethod::Stored, &payload, 37, 29).unwrap();
         assert_eq!(out_s, payload);
         assert_eq!(cons_s, payload.len());
 
-        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut enc =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(&payload).unwrap();
         let comp = enc.finish().unwrap();
-        let (out_d, cons_d) = decode_all_chunked(CompressionMethod::Deflated, &comp, 37, 29).unwrap();
+        let (out_d, cons_d) =
+            decode_all_chunked(CompressionMethod::Deflated, &comp, 37, 29).unwrap();
         assert_eq!(out_d, payload);
         assert_eq!(cons_d, comp.len());
 
         // Truncated deflate fails cleanly
-        assert!(decode_all_chunked(CompressionMethod::Deflated, &comp[..comp.len() / 2], 16, 64).is_err());
+        assert!(
+            decode_all_chunked(CompressionMethod::Deflated, &comp[..comp.len() / 2], 16, 64)
+                .is_err()
+        );
     }
 
     #[cfg(feature = "zstd")]
@@ -422,7 +431,9 @@ mod tests {
         assert_eq!(out, expected);
         assert_eq!(cons, comp.len());
         // Truncate inside the second frame (not right on the frame-1 boundary!)
-        assert!(decode_all_chunked(CompressionMethod::Zstd, &comp[..comp.len() - 5], 32, 64).is_err());
+        assert!(
+            decode_all_chunked(CompressionMethod::Zstd, &comp[..comp.len() - 5], 32, 64).is_err()
+        );
     }
 
     #[cfg(feature = "bzip2")]
@@ -436,7 +447,9 @@ mod tests {
         let (out, cons) = decode_all_chunked(CompressionMethod::BZip2, &comp, 53, 61).unwrap();
         assert_eq!(out, payload);
         assert_eq!(cons, comp.len());
-        assert!(decode_all_chunked(CompressionMethod::BZip2, &comp[..comp.len() / 2], 32, 64).is_err());
+        assert!(
+            decode_all_chunked(CompressionMethod::BZip2, &comp[..comp.len() / 2], 32, 64).is_err()
+        );
     }
 
     #[cfg(feature = "deflate64")]
@@ -463,6 +476,12 @@ mod tests {
         let (out, cons) = decode_all_chunked(CompressionMethod::Deflate64, &comp, 31, 47).unwrap();
         assert_eq!(out, payload);
         assert_eq!(cons, comp.len());
-        assert!(decode_all_chunked(CompressionMethod::Deflate64, &comp[..comp.len() - 5], 32, 64).is_err());
+        assert!(decode_all_chunked(
+            CompressionMethod::Deflate64,
+            &comp[..comp.len() - 5],
+            32,
+            64
+        )
+        .is_err());
     }
 }

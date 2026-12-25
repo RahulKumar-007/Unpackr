@@ -64,7 +64,11 @@ pub fn render_queue_view(
 
     let active_jobs: Vec<&JobRecord> = jobs
         .iter()
-        .filter(|j| j.manifest.pending_count() > 0 || j.manifest.failed_count() > 0 || j.manifest.extracting_count() > 0)
+        .filter(|j| {
+            j.manifest.pending_count() > 0
+                || j.manifest.failed_count() > 0
+                || j.manifest.extracting_count() > 0
+        })
         .collect();
 
     if active_jobs.is_empty() {
@@ -108,7 +112,11 @@ pub fn render_queue_view(
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&arch_name).font(Theme::ui_semibold(FS_14)).color(t.text));
+                            ui.label(
+                                RichText::new(&arch_name)
+                                    .font(Theme::ui_semibold(FS_14))
+                                    .color(t.text),
+                            );
                             ui.add_space(SP_8);
                             Frame::none()
                                 .fill(mode_badge.1.gamma_multiply(0.14))
@@ -116,7 +124,11 @@ pub fn render_queue_view(
                                 .rounding(Rounding::same(RADIUS_BTN))
                                 .inner_margin(Margin::symmetric(SP_8, 2.0))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(mode_badge.0).font(Theme::mono(FS_11)).color(mode_badge.1));
+                                    ui.label(
+                                        RichText::new(mode_badge.0)
+                                            .font(Theme::mono(FS_11))
+                                            .color(mode_badge.1),
+                                    );
                                 });
                         });
                         ui.label(
@@ -150,11 +162,15 @@ pub fn render_queue_view(
                         if ui
                             .add_enabled(
                                 !is_busy,
-                                egui::Button::new(RichText::new("Verify").font(Theme::ui_medium(FS_12)).color(t.text))
-                                    .fill(t.raised)
-                                    .stroke(Stroke::new(1.0_f32, t.line))
-                                    .rounding(Rounding::same(RADIUS_BTN))
-                                    .min_size(Vec2::new(72.0, 30.0)),
+                                egui::Button::new(
+                                    RichText::new("Verify")
+                                        .font(Theme::ui_medium(FS_12))
+                                        .color(t.text),
+                                )
+                                .fill(t.raised)
+                                .stroke(Stroke::new(1.0_f32, t.line))
+                                .rounding(Rounding::same(RADIUS_BTN))
+                                .min_size(Vec2::new(72.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -162,11 +178,15 @@ pub fn render_queue_view(
                         }
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Folder").font(Theme::ui_medium(FS_12)).color(t.muted))
-                                    .fill(t.raised)
-                                    .stroke(Stroke::new(1.0_f32, t.line))
-                                    .rounding(Rounding::same(RADIUS_BTN))
-                                    .min_size(Vec2::new(68.0, 30.0)),
+                                egui::Button::new(
+                                    RichText::new("Folder")
+                                        .font(Theme::ui_medium(FS_12))
+                                        .color(t.muted),
+                                )
+                                .fill(t.raised)
+                                .stroke(Stroke::new(1.0_f32, t.line))
+                                .rounding(Rounding::same(RADIUS_BTN))
+                                .min_size(Vec2::new(68.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -175,8 +195,12 @@ pub fn render_queue_view(
                     });
                 });
                 ui.add_space(SP_8);
-                let (bar_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), egui::Sense::hover());
-                ui.painter().rect_filled(bar_r, Rounding::same(3.0), t.track_bg);
+                let (bar_r, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 6.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(bar_r, Rounding::same(3.0), t.track_bg);
                 let fw = (bar_r.width() * (pct as f32 / 100.0)).clamp(0.0, bar_r.width());
                 if fw > 0.0 {
                     ui.painter().rect_filled(
@@ -202,12 +226,19 @@ pub fn render_queue_view(
                     if jid == &m.job_id {
                         ui.add_space(SP_4);
                         if failures.is_empty() {
-                            ui.label(RichText::new("CRC-32 verification passed (0 failures).").font(Theme::ui_font(FS_12)).color(t.green));
+                            ui.label(
+                                RichText::new("CRC-32 verification passed (0 failures).")
+                                    .font(Theme::ui_font(FS_12))
+                                    .color(t.green),
+                            );
                         } else {
                             ui.label(
-                                RichText::new(format!("Verification failed: {} entries.", failures.len()))
-                                    .font(Theme::ui_font(FS_12))
-                                    .color(t.red),
+                                RichText::new(format!(
+                                    "Verification failed: {} entries.",
+                                    failures.len()
+                                ))
+                                .font(Theme::ui_font(FS_12))
+                                .color(t.red),
                             );
                         }
                     }
@@ -257,11 +288,15 @@ pub fn render_history_view(
             if ui
                 .add_enabled(
                     !is_busy,
-                    egui::Button::new(RichText::new(bench_label).font(Theme::ui_medium(FS_12)).color(t.text))
-                        .fill(t.raised)
-                        .stroke(Stroke::new(1.0_f32, t.line))
-                        .rounding(Rounding::same(RADIUS_BTN))
-                        .min_size(Vec2::new(124.0, 32.0)),
+                    egui::Button::new(
+                        RichText::new(bench_label)
+                            .font(Theme::ui_medium(FS_12))
+                            .color(t.text),
+                    )
+                    .fill(t.raised)
+                    .stroke(Stroke::new(1.0_f32, t.line))
+                    .rounding(Rounding::same(RADIUS_BTN))
+                    .min_size(Vec2::new(124.0, 32.0)),
                 )
                 .clicked()
             {
@@ -297,7 +332,11 @@ pub fn render_history_view(
 
         let completed: Vec<&JobRecord> = jobs
             .iter()
-            .filter(|j| j.manifest.pending_count() == 0 && j.manifest.failed_count() == 0 && j.manifest.extracting_count() == 0)
+            .filter(|j| {
+                j.manifest.pending_count() == 0
+                    && j.manifest.failed_count() == 0
+                    && j.manifest.extracting_count() == 0
+            })
             .collect();
 
         ui.label(
@@ -308,16 +347,29 @@ pub fn render_history_view(
         ui.add_space(SP_4);
         if completed.is_empty() {
             widgets::card_frame(t).show(ui, |ui| {
-                ui.label(RichText::new("No completed jobs recorded yet.").font(Theme::ui_font(FS_12)).color(t.muted));
+                ui.label(
+                    RichText::new("No completed jobs recorded yet.")
+                        .font(Theme::ui_font(FS_12))
+                        .color(t.muted),
+                );
             });
         } else {
             for job in completed {
                 let m = &job.manifest;
-                let name = m.archive.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| m.archive.path.display().to_string());
+                let name = m
+                    .archive
+                    .path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| m.archive.path.display().to_string());
                 widgets::card_frame(t).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&name).font(Theme::ui_semibold(FS_12)).color(t.text));
+                            ui.label(
+                                RichText::new(&name)
+                                    .font(Theme::ui_semibold(FS_12))
+                                    .color(t.text),
+                            );
                             ui.label(
                                 RichText::new(format!(
                                     "{} entries  ·  {}  ·  {}",
@@ -330,21 +382,33 @@ pub fn render_history_view(
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::secondary_button(ui, t, "Open folder", Vec2::new(96.0, 28.0)).clicked() {
+                            if widgets::secondary_button(
+                                ui,
+                                t,
+                                "Open folder",
+                                Vec2::new(96.0, 28.0),
+                            )
+                            .clicked()
+                            {
                                 act.open_folder = Some(m.destination.clone());
                             }
                             if ui
                                 .add_enabled(
                                     !is_busy,
-                                    egui::Button::new(RichText::new("Verify").font(Theme::ui_medium(FS_12)).color(t.text))
-                                        .fill(t.raised)
-                                        .stroke(Stroke::new(1.0_f32, t.line))
-                                        .rounding(Rounding::same(RADIUS_BTN))
-                                        .min_size(Vec2::new(70.0, 28.0)),
+                                    egui::Button::new(
+                                        RichText::new("Verify")
+                                            .font(Theme::ui_medium(FS_12))
+                                            .color(t.text),
+                                    )
+                                    .fill(t.raised)
+                                    .stroke(Stroke::new(1.0_f32, t.line))
+                                    .rounding(Rounding::same(RADIUS_BTN))
+                                    .min_size(Vec2::new(70.0, 28.0)),
                                 )
                                 .clicked()
                             {
-                                act.verify_job = Some((job.manifest_path.clone(), m.job_id.clone()));
+                                act.verify_job =
+                                    Some((job.manifest_path.clone(), m.job_id.clone()));
                             }
                         });
                     });
@@ -362,17 +426,28 @@ pub fn render_history_view(
         ui.add_space(SP_4);
         if recent_archives.is_empty() {
             widgets::card_frame(t).show(ui, |ui| {
-                ui.label(RichText::new("No recently opened archives.").font(Theme::ui_font(FS_12)).color(t.muted));
+                ui.label(
+                    RichText::new("No recently opened archives.")
+                        .font(Theme::ui_font(FS_12))
+                        .color(t.muted),
+                );
             });
         } else {
             for p in recent_archives {
-                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
+                let name = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.display().to_string());
                 let resp = ui.add(
-                    egui::Button::new(RichText::new(format!("{}  ·  {}", name, p.display())).font(Theme::mono(FS_12)).color(t.text))
-                        .fill(t.surface)
-                        .stroke(Stroke::new(1.0_f32, t.line))
-                        .rounding(Rounding::same(RADIUS_BTN))
-                        .min_size(Vec2::new(ui.available_width(), 34.0)),
+                    egui::Button::new(
+                        RichText::new(format!("{}  ·  {}", name, p.display()))
+                            .font(Theme::mono(FS_12))
+                            .color(t.text),
+                    )
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0_f32, t.line))
+                    .rounding(Rounding::same(RADIUS_BTN))
+                    .min_size(Vec2::new(ui.available_width(), 34.0)),
                 );
                 if resp.clicked() {
                     act.open_recent = Some(p.clone());

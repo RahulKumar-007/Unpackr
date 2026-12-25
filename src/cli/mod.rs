@@ -16,7 +16,11 @@ use std::path::{Path, PathBuf};
 /// Supports raw integers (`5368709120`), SI (`KB`, `MB`, `GB`, `TB`), and IEC (`KiB`, `MiB`, `GiB`, `TiB`),
 /// case-insensitive, optional fractional decimals (`2.5GiB`, `0.5GB`), and optional underscores.
 pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
-    let cleaned: String = raw.trim().chars().filter(|c| *c != '_' && !c.is_whitespace()).collect();
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| *c != '_' && !c.is_whitespace())
+        .collect();
     if cleaned.is_empty() {
         return Err("Size value cannot be empty".to_string());
     }
@@ -40,7 +44,12 @@ pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
         "mi" | "mib" => 1_024 * 1_024,
         "gi" | "gib" => 1_024 * 1_024 * 1_024,
         "ti" | "tib" => 1_024u128 * 1_024 * 1_024 * 1_024,
-        other => return Err(format!("Unknown size unit '{}' in '{}' (use B, KB/MB/GB/TB, KiB/MiB/GiB/TiB)", other, raw)),
+        other => {
+            return Err(format!(
+                "Unknown size unit '{}' in '{}' (use B, KB/MB/GB/TB, KiB/MiB/GiB/TiB)",
+                other, raw
+            ))
+        }
     };
 
     if num_str.contains('.') {
@@ -48,7 +57,10 @@ pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
             .parse()
             .map_err(|_| format!("Invalid decimal size '{}' in '{}'", num_str, raw))?;
         if !val.is_finite() || val < 0.0 {
-            return Err(format!("Size must be non-negative finite number in '{}'", raw));
+            return Err(format!(
+                "Size must be non-negative finite number in '{}'",
+                raw
+            ));
         }
         let bytes = val * (multiplier as f64);
         if bytes > u64::MAX as f64 {
