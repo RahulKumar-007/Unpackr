@@ -12,7 +12,7 @@ use crate::extraction::collision::CollisionPolicy;
 use crate::extraction::decoder::create_decoder;
 use crate::extraction::error::ExtractionError;
 use crate::extraction::sparse_writer::SparseWriter;
-use crate::reclamation::puncher::compute_inward_reclaim_range;
+use crate::reclamation::puncher::{compute_inward_reclaim_range, merge_byte_range};
 use crate::reclamation::{get_free_disk_bytes, ArchiveHolePuncher, ReclamationError};
 use crate::security::{
     apply_safe_permissions, check_forbidden_device_type, check_symlink_traversal,
@@ -46,6 +46,7 @@ pub struct AsyncPunchWorker {
     block_size: u64,
     punched_bytes: Arc<AtomicU64>,
     last_confirmed_cursor: Arc<AtomicU64>,
+    reclaimed_ranges: Arc<Mutex<Vec<(u64, u64)>>>,
     unsupported_fs: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
 }
@@ -56,11 +57,13 @@ impl AsyncPunchWorker {
         let (tx, rx) = mpsc::sync_channel::<PunchRequest>(4);
         let punched_bytes = Arc::new(AtomicU64::new(0));
         let last_confirmed_cursor = Arc::new(AtomicU64::new(initial_cursor));
+        let reclaimed_ranges = Arc::new(Mutex::new(Vec::new()));
         let unsupported_fs = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
 
         let punched_bg = Arc::clone(&punched_bytes);
         let cursor_bg = Arc::clone(&last_confirmed_cursor);
+        let ranges_bg = Arc::clone(&reclaimed_ranges);
         let unsupported_bg = Arc::clone(&unsupported_fs);
         let error_bg = Arc::clone(&error);
 
@@ -86,6 +89,13 @@ impl AsyncPunchWorker {
                             if punched > 0 {
                                 punched_bg.fetch_add(punched, Ordering::Relaxed);
                                 cursor_bg.store(next_cursor, Ordering::Relaxed);
+                                if let Ok(mut rg) = ranges_bg.lock() {
+                                    merge_byte_range(
+                                        &mut rg,
+                                        next_cursor.saturating_sub(punched),
+                                        next_cursor,
+                                    );
+                                }
                             }
                         }
                         Err(ReclamationError::UnsupportedFilesystem) => {
@@ -110,6 +120,7 @@ impl AsyncPunchWorker {
             block_size,
             punched_bytes,
             last_confirmed_cursor,
+            reclaimed_ranges,
             unsupported_fs,
             error,
         }
@@ -125,6 +136,13 @@ impl AsyncPunchWorker {
 
     pub fn last_confirmed_cursor(&self) -> u64 {
         self.last_confirmed_cursor.load(Ordering::Relaxed)
+    }
+
+    pub fn reclaimed_ranges_snapshot(&self) -> Vec<(u64, u64)> {
+        self.reclaimed_ranges
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn unsupported_fs(&self) -> bool {
@@ -178,9 +196,10 @@ pub struct StreamReclaimContext<'a> {
     pub initial_free_bytes: Option<u64>,
     pub initial_archive_free_bytes: Option<u64>,
     pub cancel_token: Option<&'a Arc<AtomicBool>>,
+    pub pause_token: Option<&'a Arc<AtomicBool>>,
     pub next_punch_cursor: u64,
     pub punched_this_entry: u64,
-    pub on_stream_progress: Option<&'a mut dyn FnMut(u64, u64)>,
+    pub on_stream_progress: Option<&'a mut dyn FnMut(u64, u64, u64, bool, &[ (u64, u64) ])>,
 }
 
 /// Checks configured hard free-space floor and max net disk growth caps.
@@ -542,6 +561,30 @@ impl EntryWorker {
             }
         }
 
+        if let Some(pause) = ctx.pause_token {
+            if pause.load(Ordering::Relaxed) {
+                let ranges_snap = ctx
+                    .async_puncher
+                    .as_deref()
+                    .map(|p| p.reclaimed_ranges_snapshot())
+                    .or_else(|| ctx.puncher.as_deref().map(|p| p.reclaimed_ranges().to_vec()))
+                    .unwrap_or_default();
+                if let Some(cb) = ctx.on_stream_progress.as_deref_mut() {
+                    cb(bytes_written, ctx.punched_this_entry, confirmed_consumed, true, &ranges_snap);
+                }
+                while pause.load(Ordering::Relaxed) {
+                    if let Some(cancel) = ctx.cancel_token {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(ExtractionError::Archive(
+                                "Extraction cancelled by user".to_string(),
+                            ));
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+
         let interval = ctx.punch_interval_bytes.max(65_536);
         let consumed_delta = confirmed_consumed.saturating_sub(*last_check_consumed);
         let written_delta = bytes_written.saturating_sub(*last_check_written);
@@ -639,8 +682,14 @@ impl EntryWorker {
                 ctx.initial_archive_free_bytes,
             )?;
             *last_check_written = bytes_written;
+            let ranges_snap = ctx
+                .async_puncher
+                .as_deref()
+                .map(|p| p.reclaimed_ranges_snapshot())
+                .or_else(|| ctx.puncher.as_deref().map(|p| p.reclaimed_ranges().to_vec()))
+                .unwrap_or_default();
             if let Some(cb) = ctx.on_stream_progress.as_deref_mut() {
-                cb(bytes_written, ctx.punched_this_entry);
+                cb(bytes_written, ctx.punched_this_entry, confirmed_consumed, false, &ranges_snap);
             }
         }
 

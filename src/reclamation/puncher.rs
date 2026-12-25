@@ -4,6 +4,35 @@ use std::fs::File;
 
 pub const DEFAULT_BLOCK_SIZE: u64 = 4096;
 
+/// Inserts `[start, end)` into a sorted, disjoint, coalesced list of byte intervals.
+pub fn merge_byte_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let mut new_start = start;
+    let mut new_end = end;
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    let mut inserted = false;
+    for &(s, e) in ranges.iter() {
+        if e < new_start {
+            out.push((s, e));
+        } else if s > new_end {
+            if !inserted {
+                out.push((new_start, new_end));
+                inserted = true;
+            }
+            out.push((s, e));
+        } else {
+            new_start = new_start.min(s);
+            new_end = new_end.max(e);
+        }
+    }
+    if !inserted {
+        out.push((new_start, new_end));
+    }
+    *ranges = out;
+}
+
 /// Calculates the safe, inward-aligned block range for hole punching.
 ///
 /// Given an entry's compressed data interval [D_start, D_end), the range is rounded:
@@ -46,6 +75,7 @@ pub struct ArchiveHolePuncher {
     central_directory_offset: u64,
     block_size: u64,
     total_reclaimed_bytes: u64,
+    reclaimed_ranges: Vec<(u64, u64)>,
     #[cfg(windows)]
     sparse_initialized: bool,
 }
@@ -67,6 +97,7 @@ impl ArchiveHolePuncher {
             central_directory_offset,
             block_size: block_size.max(1),
             total_reclaimed_bytes: 0,
+            reclaimed_ranges: Vec::new(),
             #[cfg(windows)]
             sparse_initialized: false,
         }
@@ -213,6 +244,7 @@ impl ArchiveHolePuncher {
 
         self.execute_hole_punch(r_start, length)?;
         self.total_reclaimed_bytes = self.total_reclaimed_bytes.saturating_add(length);
+        merge_byte_range(&mut self.reclaimed_ranges, r_start, r_end);
         Ok((length, r_end))
     }
 
@@ -237,6 +269,10 @@ impl ArchiveHolePuncher {
 
     pub fn total_reclaimed_bytes(&self) -> u64 {
         self.total_reclaimed_bytes
+    }
+
+    pub fn reclaimed_ranges(&self) -> &[(u64, u64)] {
+        &self.reclaimed_ranges
     }
 
     pub fn archive_size(&self) -> u64 {

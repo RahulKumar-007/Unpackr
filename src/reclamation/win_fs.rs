@@ -8,7 +8,7 @@ use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, NO_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetVolumeInformationW,
+    GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetLogicalDrives, GetVolumeInformationW,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -290,6 +290,106 @@ impl Drop for SleepGuard {
             }
             self.active = false;
         }
+    }
+}
+
+/// Queries free and total disk bytes on the volume containing `path` via `GetDiskFreeSpaceExW`.
+pub fn get_disk_space_totals(path: &Path) -> io::Result<(u64, u64)> {
+    let query_dir = existing_directory_for_query(path);
+    let wide = to_wide_null(&query_dir);
+
+    let mut free_available: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_available,
+            &mut total_bytes,
+            &mut total_free,
+        )
+    };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code != NO_ERROR {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok((free_available, total_bytes))
+}
+
+/// Returns `(volume_label, filesystem_name)` for the volume containing `path`.
+pub fn get_volume_label_and_fs(path: &Path) -> (String, String) {
+    let root = match volume_root(path).or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .and_then(|cwd| volume_root(&cwd))
+    }) {
+        Some(r) => r,
+        None => return (String::new(), String::new()),
+    };
+    let wide = to_wide_null(&root);
+    let mut label_buf = [0u16; 256];
+    let mut fs_buf = [0u16; 64];
+    let mut flags: u32 = 0;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            label_buf.as_mut_ptr(),
+            label_buf.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            fs_buf.as_mut_ptr(),
+            fs_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return (String::new(), String::new());
+    }
+    let from_wide = |buf: &[u16]| -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len]).trim().to_string()
+    };
+    (from_wide(&label_buf), from_wide(&fs_buf))
+}
+
+/// Returns existing logical drive roots on Windows (e.g. `C:\`, `D:\`).
+pub fn list_logical_drive_roots() -> Vec<PathBuf> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut roots = Vec::new();
+    for i in 0..26u32 {
+        if (mask & (1u32 << i)) != 0 {
+            let letter = (b'A' + i as u8) as char;
+            roots.push(PathBuf::from(format!("{}:\\", letter)));
+        }
+    }
+    roots
+}
+
+/// Queries the current process working set (RSS) in bytes on Windows.
+pub fn get_process_rss_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters,
+            counters.cb,
+        )
+    };
+    if ok != 0 {
+        Some(counters.WorkingSetSize as u64)
+    } else {
+        None
     }
 }
 

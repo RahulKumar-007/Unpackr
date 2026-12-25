@@ -1,34 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="boxGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#1e293b"/>
-      <stop offset="100%" stop-color="#0f172a"/>
-    </linearGradient>
-    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#10b981"/>
-    </linearGradient>
-    <linearGradient id="lidGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#334155"/>
-      <stop offset="100%" stop-color="#1e293b"/>
-    </linearGradient>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Unpackr Logo Variant 4: Stream-Reclaim U
+       Uses Unpackr's exact 3 live semantic states in a flowing U:
+       Green (#3DDC97) = written/safe, Blue (#5AA9FF) = streaming/decompressing,
+       Outlined (#23684C / #3DDC97) = reclaimed holes, Amber (#F5B83D) = kept index. -->
 
-  <!-- Background rounded card -->
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#boxGrad)" stroke="#384458" stroke-width="2"/>
+  <!-- Rounded flat tile -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="#0E1116" stroke="#2A333F" stroke-width="4"/>
 
-  <!-- Archive Box Body -->
-  <path d="M28 54 L64 36 L100 54 L64 72 Z" fill="url(#lidGrad)" stroke="#64748b" stroke-width="2" stroke-linejoin="round"/>
-  <path d="M28 54 L28 88 L64 104 L64 72 Z" fill="#1e293b" stroke="#475569" stroke-width="2" stroke-linejoin="round"/>
-  <path d="M100 54 L100 88 L64 104 L64 72 Z" fill="#0f172a" stroke="#475569" stroke-width="2" stroke-linejoin="round"/>
+  <!-- Left stem: solid green extracted pillar (x: 54..98) -->
+  <rect x="54" y="48" width="44" height="90" rx="8" fill="#3DDC97"/>
 
-  <!-- Zip Teeth down the center seam -->
-  <line x1="64" y1="36" x2="64" y2="72" stroke="#94a3b8" stroke-width="2" stroke-dasharray="3,3"/>
+  <!-- Bottom active streaming bend: solid blue (#5AA9FF) bridge (outer x: 54..202) -->
+  <path d="M 54 146
+           L 98 146
+           C 98 163, 111 172, 128 172
+           C 145 172, 158 163, 158 146
+           L 202 146
+           C 202 187, 170 212, 128 212
+           C 86 212, 54 187, 54 146
+           Z"
+        fill="#5AA9FF"/>
 
-  <!-- Dynamic Upward Extraction & Reclamation Arrow -->
-  <path d="M64 22 L76 36 L68 36 L68 62 L60 62 L60 36 L52 36 Z" fill="url(#accentGrad)"/>
+  <!-- Right stem: 3 reclaimed block bars + top amber ZIP index bar, outer stroke flush with x: 158..202 -->
+  <rect x="159.75" y="121.75" width="40.5" height="14.5" rx="4.5" fill="#23684C" fill-opacity="0.32" stroke="#3DDC97" stroke-width="3.5"/>
+  <rect x="159.75" y="97.75" width="40.5" height="14.5" rx="4.5" fill="none" stroke="#3DDC97" stroke-width="3.5"/>
+  <rect x="159.75" y="73.75" width="40.5" height="14.5" rx="4.5" fill="none" stroke="#23684C" stroke-width="3.5"/>
+  <rect x="158" y="48" width="44" height="17" rx="5.5" fill="#F5B83D"/>
 
-  <!-- Emerald Storage Saved Spark -->
-  <circle cx="88" cy="40" r="4" fill="#10b981"/>
-  <circle cx="98" cy="50" r="2.5" fill="#06b6d4"/>
+  <!-- Center subtle direction chevron inside the blue stream bend -->
+  <path d="M 122 182 L 136 192 L 122 202"
+        fill="none"
+        stroke="#081C33"
+        stroke-width="4.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
 </svg>

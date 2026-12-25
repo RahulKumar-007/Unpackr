@@ -494,6 +494,13 @@ mod tests {
             min_free_bytes: Some(5 * 1024 * 1024 * 1024),
             max_disk_overhead: Some(20 * 1024 * 1024 * 1024),
             elapsed_secs: 2.0,
+            archive_file_size: 200 * 1024 * 1024,
+            central_directory_offset: 199 * 1024 * 1024,
+            central_directory_size: 1024 * 1024,
+            active_read_range: None,
+            reclaimed_ranges: Vec::new(),
+            crc_failures: 0,
+            is_paused: false,
         };
 
         let line = ProgressRenderer::format_extraction_line(&p, 50.0);

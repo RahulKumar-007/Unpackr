@@ -1,5 +1,187 @@
 use std::io::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Live filesystem metadata for a mounted volume or Windows drive.
+#[derive(Debug, Clone)]
+pub struct VolumeInfo {
+    pub root: PathBuf,
+    pub display_name: String,
+    pub label: String,
+    pub fs_name: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl VolumeInfo {
+    pub fn used_fraction(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            let used = self.total_bytes.saturating_sub(self.free_bytes);
+            (used as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+/// Queries volume metadata (free, total, label, filesystem name) for the volume containing `path`.
+#[cfg(windows)]
+pub fn get_volume_info(path: &Path) -> Option<VolumeInfo> {
+    use std::path::Component;
+    let mut root = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => root.push(p.as_os_str()),
+            Component::RootDir => {
+                root.push(c.as_os_str());
+                break;
+            }
+            _ => break,
+        }
+    }
+    if root.as_os_str().is_empty() {
+        if let Ok(cwd) = std::env::current_dir() {
+            for c in cwd.components() {
+                match c {
+                    Component::Prefix(p) => root.push(p.as_os_str()),
+                    Component::RootDir => {
+                        root.push(c.as_os_str());
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    let (free_bytes, total_bytes) = crate::reclamation::win_fs::get_disk_space_totals(&root).ok()?;
+    let (label, fs_name) = crate::reclamation::win_fs::get_volume_label_and_fs(&root);
+    let root_str = root.to_string_lossy();
+    let short = root_str.trim_end_matches('\\');
+    let display_name = format!("Drive {}", short);
+    Some(VolumeInfo {
+        root,
+        display_name,
+        label,
+        fs_name,
+        free_bytes,
+        total_bytes,
+    })
+}
+
+#[cfg(unix)]
+pub fn get_volume_info(path: &Path) -> Option<VolumeInfo> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let query_path = path
+        .ancestors()
+        .find(|a| !a.as_os_str().is_empty() && a.exists())
+        .unwrap_or(Path::new("/"));
+    let c_path = CString::new(query_path.as_os_str().as_bytes()).ok()?;
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    let ret = unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) };
+    if ret != 0 {
+        return None;
+    }
+    let block_size = if vfs.f_frsize > 0 {
+        vfs.f_frsize as u64
+    } else {
+        vfs.f_bsize as u64
+    };
+    let free_bytes = (vfs.f_bavail as u64).saturating_mul(block_size);
+    let total_bytes = (vfs.f_blocks as u64).saturating_mul(block_size);
+    let root = query_path.to_path_buf();
+    let display_name = if root == Path::new("/") {
+        "Root /".to_string()
+    } else {
+        root.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| root.display().to_string())
+    };
+    Some(VolumeInfo {
+        root,
+        display_name,
+        label: String::new(),
+        fs_name: String::new(),
+        free_bytes,
+        total_bytes,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn get_volume_info(_path: &Path) -> Option<VolumeInfo> {
+    None
+}
+
+/// Enumerates accessible local drives/volumes with real free and total space.
+#[cfg(windows)]
+pub fn list_volumes() -> Vec<VolumeInfo> {
+    crate::reclamation::win_fs::list_logical_drive_roots()
+        .into_iter()
+        .filter_map(|r| get_volume_info(&r))
+        .collect()
+}
+
+#[cfg(unix)]
+pub fn list_volumes() -> Vec<VolumeInfo> {
+    let mut roots: Vec<PathBuf> = vec![PathBuf::from("/")];
+    if let Some(home) = crate::state::job::unpackr_home_dir() {
+        if home.is_dir() && home != Path::new("/") {
+            roots.push(home);
+        }
+    }
+    if Path::new("/mnt").is_dir() {
+        if let Ok(entries) = std::fs::read_dir("/mnt") {
+            for e in entries.flatten().take(4) {
+                if e.path().is_dir() {
+                    roots.push(e.path());
+                }
+            }
+        }
+    }
+    roots.into_iter().filter_map(|r| get_volume_info(&r)).collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn list_volumes() -> Vec<VolumeInfo> {
+    Vec::new()
+}
+
+/// Returns the user's Downloads directory if present on disk.
+pub fn user_downloads_dir() -> Option<PathBuf> {
+    let home = crate::state::job::unpackr_home_dir()?;
+    let dl = home.join("Downloads");
+    if dl.is_dir() {
+        Some(dl)
+    } else {
+        Some(home)
+    }
+}
+
+/// Returns the current process resident set size (working set) in bytes.
+#[cfg(windows)]
+pub fn get_process_rss_bytes() -> Option<u64> {
+    crate::reclamation::win_fs::get_process_rss_bytes()
+}
+
+#[cfg(target_os = "linux")]
+pub fn get_process_rss_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    if page_size > 0 {
+        Some(rss_pages.saturating_mul(page_size))
+    } else {
+        Some(rss_pages.saturating_mul(4096))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn get_process_rss_bytes() -> Option<u64> {
+    None
+}
 
 /// Returns the actual physical disk space allocated to a file in bytes,
 /// querying filesystem allocation blocks (`st_blocks * 512`) to accurately
