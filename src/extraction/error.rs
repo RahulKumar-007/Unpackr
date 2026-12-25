@@ -50,6 +50,16 @@ pub enum ExtractionError {
     #[error("Resource limit exceeded: {0}")]
     ResourceLimitExceeded(String),
 
+    #[error("Insufficient disk space: {reason} (available: {available} B, required/limit: {required} B)")]
+    InsufficientDiskSpace {
+        available: u64,
+        required: u64,
+        reason: String,
+    },
+
+    #[error("Encrypted entry '{entry}' is not supported")]
+    EncryptedEntry { entry: String },
+
     #[error("Archive error: {0}")]
     Archive(String),
 }

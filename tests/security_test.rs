@@ -2,7 +2,9 @@ use std::fs::{self, File};
 use std::io::Write;
 use tempfile::tempdir;
 use unpackr::archive::ZipInspector;
-use unpackr::extraction::{CollisionPolicy, ExtractionEngine, ExtractionError, ExtractionOptions};
+#[cfg(unix)]
+use unpackr::extraction::CollisionPolicy;
+use unpackr::extraction::{ExtractionEngine, ExtractionError, ExtractionOptions};
 use unpackr::security::PathSecurityError;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -17,9 +19,11 @@ fn test_symlink_traversal_poisoning_attack() {
     fs::create_dir_all(&outside_dir).unwrap();
 
     // Create symlink: dest/evil_dir -> outside_dir
-    let symlink_path = dest_dir.join("evil_dir");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside_dir, &symlink_path).unwrap();
+    {
+        let symlink_path = dest_dir.join("evil_dir");
+        std::os::unix::fs::symlink(&outside_dir, &symlink_path).unwrap();
+    }
 
     // Create archive containing entry: evil_dir/target.txt
     let archive_path = base_dir.path().join("poison.zip");

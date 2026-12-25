@@ -1,4 +1,5 @@
 use crate::cli::inspect::format_bytes;
+use crate::cli::progress::{ProgressMode, ProgressRenderer};
 use crate::extraction::{CollisionPolicy, ExtractionEngine, ResumeOptions};
 use anyhow::Result;
 use std::path::PathBuf;
@@ -12,14 +13,39 @@ pub fn run_resume(
     verify_existing: bool,
     collision: Option<CollisionPolicy>,
     reclaim_archive: bool,
+    stream_reclaim: bool,
+    min_free_bytes: Option<u64>,
+    max_disk_overhead: Option<u64>,
+    stream_reclaim_interval: Option<u64>,
+    io_buffer_size: Option<u64>,
+    entry_order: crate::extraction::EntryOrder,
+    allow_sleep: bool,
+    delete_archive_after_verify: bool,
+    yes: bool,
     max_total_size: Option<u64>,
     max_file_size: Option<u64>,
     max_entries: Option<usize>,
     json: bool,
+    progress_json: bool,
     verbose: bool,
     quiet: bool,
 ) -> Result<()> {
     let collision_policy = collision;
+
+    if reclaim_archive || stream_reclaim {
+        let confirm_dest = destination.as_deref().unwrap_or_else(|| std::path::Path::new(target));
+        let confirm_arch = archive.as_deref().unwrap_or_else(|| std::path::Path::new(target));
+        if !crate::cli::confirm_destructive_reclaim(
+            confirm_arch,
+            confirm_dest,
+            stream_reclaim,
+            min_free_bytes,
+            max_disk_overhead,
+            yes,
+        )? {
+            anyhow::bail!("Aborted by user before modifying archive.");
+        }
+    }
 
     let options = ResumeOptions {
         destination_override: destination,
@@ -31,13 +57,36 @@ pub fn run_resume(
         max_compression_ratio: 100.0,
         reclaim_archive,
         verbose,
-        quiet: quiet || json,
+        quiet: quiet || json || progress_json,
         max_total_size,
         max_file_size,
         max_entries: max_entries.or(Some(crate::extraction::DEFAULT_MAX_ENTRIES)),
+        stream_reclaim,
+        min_free_bytes,
+        max_disk_overhead,
+        stream_reclaim_interval_bytes: stream_reclaim_interval
+            .unwrap_or(crate::extraction::worker::DEFAULT_STREAM_RECLAIM_INTERVAL_BYTES),
+        io_buffer_bytes: io_buffer_size
+            .map(|v| v as usize)
+            .unwrap_or(crate::extraction::worker::DEFAULT_IO_BUFFER_BYTES),
+        allow_sleep,
+        delete_archive_after_verify,
+        entry_order,
     };
 
-    let summary = ExtractionEngine::resume(target, &options)?;
+    let mut renderer = ProgressRenderer::new(ProgressMode::choose(
+        quiet || verbose,
+        json,
+        progress_json,
+    ));
+    let summary = ExtractionEngine::resume_with_progress(target, &options, |p| {
+        renderer.render_extraction(&p);
+    })?;
+    renderer.render_extraction_done(&summary);
+
+    if progress_json {
+        return Ok(());
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -75,11 +124,35 @@ pub fn run_resume(
         "Peak Disk Footprint:  {}",
         format_bytes(summary.peak_disk_footprint_bytes)
     );
+    if let Some(base) = summary.baseline_free_bytes {
+        println!("Baseline Free Space:  {}", format_bytes(base));
+    }
+    if let Some(min_f) = summary.min_free_bytes_observed {
+        println!("Min Free Observed:    {}", format_bytes(min_f));
+    }
+    if let Some(final_f) = summary.final_free_bytes {
+        println!("Final Free Space:     {}", format_bytes(final_f));
+    }
+    if let Some(peak_ov) = summary.peak_net_overhead_bytes {
+        println!("Peak Net Overhead:    {}", format_bytes(peak_ov));
+    }
+    if let Some(arch_phys) = summary.final_archive_physical_bytes {
+        println!("Final Archive Phys:   {}", format_bytes(arch_phys));
+    }
     println!(
         "Throughput:           {:.1} MB/s",
         summary.throughput_mb_per_sec
     );
-    println!("Duration:             {:.2?}", summary.duration);
+    if summary.archive_deleted {
+        println!("Source Archive:       DELETED (verified 0 failures)");
+    }
+    if let Some(ref hint) = summary.diagnostic_hint {
+        println!("Hint:                 {}", hint);
+    }
+    println!(
+        "Duration:             {:.2?} ({:.2}s)",
+        summary.duration, summary.elapsed_secs
+    );
     println!("================================================================================");
 
     Ok(())

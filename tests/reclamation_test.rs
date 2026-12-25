@@ -145,11 +145,17 @@ fn test_default_mode_does_not_modify_read_only_archive() {
     let initial_data = fs::read(&archive_path).unwrap();
     let initial_physical = get_physical_allocated_bytes(&archive_path).unwrap();
 
-    // Set file permissions to read-only (0o444 on Unix)
+    // Set file permissions to read-only (0o444 on Unix, read-only attribute on Windows)
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&archive_path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let mut perms = fs::metadata(&archive_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&archive_path, perms).unwrap();
     }
 
     let options = ExtractionOptions {
@@ -183,6 +189,15 @@ fn test_default_mode_does_not_modify_read_only_archive() {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&archive_path, fs::Permissions::from_mode(0o644));
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = fs::metadata(&archive_path) {
+            let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(&archive_path, perms);
+        }
     }
 }
 

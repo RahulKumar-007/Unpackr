@@ -34,6 +34,18 @@ pub struct VerificationFailure {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyProgress {
+    pub entry_index: usize,
+    pub total_entries: usize,
+    pub current_entry_name: String,
+    pub bytes_verified: u64,
+    pub total_bytes: u64,
+    pub passed_count: usize,
+    pub failed_count: usize,
+    pub elapsed_secs: f64,
+}
+
 impl StateTracker {
     pub fn new(manifest: ExtractionManifest, manifest_path: PathBuf) -> Self {
         Self {
@@ -137,6 +149,14 @@ impl StateTracker {
         if let Some(record) = self.manifest.entries.get_mut(name) {
             record.state = EntryState::Extracting;
             self.touch();
+        }
+    }
+
+    pub fn set_entry_last_punched_offset(&mut self, name: &str, offset: u64) {
+        if let Some(record) = self.manifest.entries.get_mut(name) {
+            record.last_punched_offset = Some(offset);
+            self.touch();
+            self.manifest_needs_save = true;
         }
     }
 
@@ -264,12 +284,39 @@ impl StateTracker {
 
     /// Verifies all previously extracted files on disk against their manifest CRC-32 and sizes.
     pub fn verify_extracted_output(&self) -> Vec<VerificationFailure> {
+        self.verify_extracted_output_with_progress(|_| {})
+    }
+
+    /// Verifies all previously extracted files with streaming progress callbacks.
+    pub fn verify_extracted_output_with_progress<F: FnMut(VerifyProgress)>(
+        &self,
+        mut on_progress: F,
+    ) -> Vec<VerificationFailure> {
         let mut failures = Vec::new();
+        let start = std::time::Instant::now();
+        let total_entries = self
+            .manifest
+            .entries
+            .values()
+            .filter(|r| matches!(r.state, EntryState::Verified | EntryState::Reclaimed))
+            .count();
+        let total_bytes: u64 = self
+            .manifest
+            .entries
+            .values()
+            .filter(|r| matches!(r.state, EntryState::Verified | EntryState::Reclaimed) && !r.is_dir)
+            .map(|r| r.uncompressed_size)
+            .sum();
+
+        let mut entry_index = 0usize;
+        let mut passed_count = 0usize;
+        let mut bytes_verified = 0u64;
 
         for (name, record) in &self.manifest.entries {
             if !matches!(record.state, EntryState::Verified | EntryState::Reclaimed) {
                 continue;
             }
+            entry_index += 1;
 
             let output_path = match &record.output_path {
                 Some(p) => p,
@@ -279,6 +326,16 @@ impl StateTracker {
                         path: PathBuf::new(),
                         reason: "Manifest marked entry as verified but output_path is missing"
                             .to_string(),
+                    });
+                    on_progress(VerifyProgress {
+                        entry_index,
+                        total_entries,
+                        current_entry_name: name.clone(),
+                        bytes_verified,
+                        total_bytes,
+                        passed_count,
+                        failed_count: failures.len(),
+                        elapsed_secs: start.elapsed().as_secs_f64(),
                     });
                     continue;
                 }
@@ -291,7 +348,19 @@ impl StateTracker {
                         path: output_path.clone(),
                         reason: "Directory does not exist on disk".to_string(),
                     });
+                } else {
+                    passed_count += 1;
                 }
+                on_progress(VerifyProgress {
+                    entry_index,
+                    total_entries,
+                    current_entry_name: name.clone(),
+                    bytes_verified,
+                    total_bytes,
+                    passed_count,
+                    failed_count: failures.len(),
+                    elapsed_secs: start.elapsed().as_secs_f64(),
+                });
                 continue;
             }
 
@@ -300,6 +369,16 @@ impl StateTracker {
                     entry_name: name.clone(),
                     path: output_path.clone(),
                     reason: "File does not exist on disk".to_string(),
+                });
+                on_progress(VerifyProgress {
+                    entry_index,
+                    total_entries,
+                    current_entry_name: name.clone(),
+                    bytes_verified,
+                    total_bytes,
+                    passed_count,
+                    failed_count: failures.len(),
+                    elapsed_secs: start.elapsed().as_secs_f64(),
                 });
                 continue;
             }
@@ -314,10 +393,11 @@ impl StateTracker {
                     });
                 }
                 Ok(file) => {
-                    let mut reader = BufReader::with_capacity(65536, file);
+                    let mut reader = BufReader::with_capacity(256 * 1024, file);
                     let mut hasher = Hasher::new();
-                    let mut total_bytes = 0u64;
-                    let mut buf = [0u8; 65536];
+                    let mut total_file_bytes = 0u64;
+                    let mut since_emit = 0u64;
+                    let mut buf = vec![0u8; 256 * 1024];
 
                     let mut io_error = false;
                     loop {
@@ -325,7 +405,22 @@ impl StateTracker {
                             Ok(0) => break,
                             Ok(n) => {
                                 hasher.update(&buf[..n]);
-                                total_bytes += n as u64;
+                                total_file_bytes += n as u64;
+                                bytes_verified = bytes_verified.saturating_add(n as u64);
+                                since_emit += n as u64;
+                                if since_emit >= 4 * 1024 * 1024 {
+                                    since_emit = 0;
+                                    on_progress(VerifyProgress {
+                                        entry_index,
+                                        total_entries,
+                                        current_entry_name: name.clone(),
+                                        bytes_verified,
+                                        total_bytes,
+                                        passed_count,
+                                        failed_count: failures.len(),
+                                        elapsed_secs: start.elapsed().as_secs_f64(),
+                                    });
+                                }
                             }
                             Err(e) => {
                                 failures.push(VerificationFailure {
@@ -339,35 +434,45 @@ impl StateTracker {
                         }
                     }
 
-                    if io_error {
-                        continue;
-                    }
-
-                    if total_bytes != record.uncompressed_size {
-                        failures.push(VerificationFailure {
-                            entry_name: name.clone(),
-                            path: output_path.clone(),
-                            reason: format!(
-                                "File size mismatch (disk: {} B, expected: {} B)",
-                                total_bytes, record.uncompressed_size
-                            ),
-                        });
-                        continue;
-                    }
-
-                    let computed_crc = hasher.finalize();
-                    if computed_crc != record.crc32 {
-                        failures.push(VerificationFailure {
-                            entry_name: name.clone(),
-                            path: output_path.clone(),
-                            reason: format!(
-                                "CRC-32 mismatch (disk: 0x{:08X}, expected: 0x{:08X})",
-                                computed_crc, record.crc32
-                            ),
-                        });
+                    if !io_error {
+                        if total_file_bytes != record.uncompressed_size {
+                            failures.push(VerificationFailure {
+                                entry_name: name.clone(),
+                                path: output_path.clone(),
+                                reason: format!(
+                                    "File size mismatch (disk: {} B, expected: {} B)",
+                                    total_file_bytes, record.uncompressed_size
+                                ),
+                            });
+                        } else {
+                            let computed_crc = hasher.finalize();
+                            if computed_crc != record.crc32 {
+                                failures.push(VerificationFailure {
+                                    entry_name: name.clone(),
+                                    path: output_path.clone(),
+                                    reason: format!(
+                                        "CRC-32 mismatch (disk: 0x{:08X}, expected: 0x{:08X})",
+                                        computed_crc, record.crc32
+                                    ),
+                                });
+                            } else {
+                                passed_count += 1;
+                            }
+                        }
                     }
                 }
             }
+
+            on_progress(VerifyProgress {
+                entry_index,
+                total_entries,
+                current_entry_name: name.clone(),
+                bytes_verified,
+                total_bytes,
+                passed_count,
+                failed_count: failures.len(),
+                elapsed_secs: start.elapsed().as_secs_f64(),
+            });
         }
 
         failures

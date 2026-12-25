@@ -29,6 +29,8 @@ pub struct EntryManifestRecord {
     pub data_offset: u64,
     pub is_dir: bool,
     pub output_path: Option<PathBuf>,
+    #[serde(default)]
+    pub last_punched_offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +41,14 @@ pub struct ExtractionManifest {
     pub updated_at_unix: u64,
     pub archive: ArchiveManifestInfo,
     pub destination: PathBuf,
+    #[serde(default)]
+    pub stream_reclaim: Option<bool>,
+    #[serde(default)]
+    pub min_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_disk_overhead: Option<u64>,
+    #[serde(default)]
+    pub stream_reclaim_interval_bytes: Option<u64>,
     pub entries: BTreeMap<String, EntryManifestRecord>,
 }
 
@@ -74,6 +84,7 @@ impl ExtractionManifest {
                     data_offset: entry.data_offset,
                     is_dir: entry.is_dir,
                     output_path: None,
+                    last_punched_offset: None,
                 },
             );
         }
@@ -90,6 +101,10 @@ impl ExtractionManifest {
                 identity: inspection.identity.clone(),
             },
             destination: destination.to_path_buf(),
+            stream_reclaim: None,
+            min_free_bytes: None,
+            max_disk_overhead: None,
+            stream_reclaim_interval_bytes: None,
             entries,
         })
     }
@@ -142,6 +157,7 @@ impl ExtractionManifest {
             inner_file.sync_all()?;
         }
 
+        #[cfg(not(windows))]
         fs::rename(&temp_path, path).with_context(|| {
             format!(
                 "Failed to atomically rename manifest from {:?} to {:?}",
@@ -149,6 +165,42 @@ impl ExtractionManifest {
             )
         })?;
 
+        #[cfg(windows)]
+        {
+            const MAX_ATTEMPTS: usize = 5;
+            let mut last_err = None;
+            for attempt in 0..MAX_ATTEMPTS {
+                match fs::rename(&temp_path, path) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e)
+                        if attempt + 1 < MAX_ATTEMPTS
+                            && e.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            10 * (attempt as u64 + 1),
+                        ));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = last_err {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to atomically rename manifest from {:?} to {:?}",
+                        temp_path, path
+                    )
+                });
+            }
+        }
+
+        #[cfg(unix)]
         if let Some(parent) = parent_dir {
             if let Ok(dir_file) = File::open(parent) {
                 let _ = dir_file.sync_all();

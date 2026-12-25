@@ -19,6 +19,14 @@ fn run(cli: Cli) -> Result<()> {
             let limit_opt = if limit == 0 { None } else { Some(limit) };
             unpackr::cli::inspect::run_inspect(&archive, json, limit_opt)?;
         }
+        Some(Commands::Plan {
+            archive,
+            destination,
+            min_free_bytes,
+            json,
+        }) => {
+            unpackr::cli::plan::run_plan(&archive, destination, min_free_bytes, json)?;
+        }
         Some(Commands::Extract {
             archive,
             destination,
@@ -26,12 +34,35 @@ fn run(cli: Cli) -> Result<()> {
             no_sparse,
             max_ratio,
             reclaim_archive,
+            stream_reclaim,
+            min_free_bytes,
+            max_disk_overhead,
+            stream_reclaim_interval,
+            io_buffer_size,
+            entry_order,
+            allow_sleep,
+            delete_archive_after_verify,
+            yes,
             max_total_size,
             max_file_size,
             max_entries,
             state_dir,
             json,
+            progress_json,
         }) => {
+            if (reclaim_archive || stream_reclaim)
+                && !unpackr::cli::confirm_destructive_reclaim(
+                    &archive,
+                    &destination,
+                    stream_reclaim,
+                    min_free_bytes,
+                    max_disk_overhead,
+                    yes,
+                )?
+            {
+                anyhow::bail!("Aborted by user before modifying archive.");
+            }
+
             let collision_policy = collision;
             let options = unpackr::extraction::ExtractionOptions {
                 destination: destination.clone(),
@@ -41,15 +72,40 @@ fn run(cli: Cli) -> Result<()> {
                 reclaim_archive,
                 state_dir,
                 verbose: cli.verbose,
-                quiet: cli.quiet || json,
+                quiet: cli.quiet || json || progress_json,
                 max_total_size,
                 max_file_size,
                 max_entries: max_entries.or(Some(unpackr::extraction::DEFAULT_MAX_ENTRIES)),
+                stream_reclaim,
+                min_free_bytes,
+                max_disk_overhead,
+                stream_reclaim_interval_bytes: stream_reclaim_interval
+                    .unwrap_or(unpackr::extraction::worker::DEFAULT_STREAM_RECLAIM_INTERVAL_BYTES),
+                io_buffer_bytes: io_buffer_size
+                    .map(|v| v as usize)
+                    .unwrap_or(unpackr::extraction::worker::DEFAULT_IO_BUFFER_BYTES),
+                allow_sleep,
+                delete_archive_after_verify,
+                entry_order,
             };
 
-            let summary = unpackr::extraction::ExtractionEngine::extract(&archive, &options)?;
+            let mut renderer = unpackr::cli::progress::ProgressRenderer::new(
+                unpackr::cli::progress::ProgressMode::choose(
+                    cli.quiet || cli.verbose,
+                    json,
+                    progress_json,
+                ),
+            );
+            let summary = unpackr::extraction::ExtractionEngine::extract_with_progress(
+                &archive,
+                &options,
+                |p| renderer.render_extraction(&p),
+            )?;
+            renderer.render_extraction_done(&summary);
 
-            if json {
+            if progress_json {
+                // stdout already contains clean JSONL stream + final complete event
+            } else if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
                 println!("================================================================================");
@@ -82,11 +138,50 @@ fn run(cli: Cli) -> Result<()> {
                     "Peak Disk Footprint:  {}",
                     unpackr::cli::inspect::format_bytes(summary.peak_disk_footprint_bytes)
                 );
+                if let Some(base) = summary.baseline_free_bytes {
+                    println!(
+                        "Baseline Free Space:  {}",
+                        unpackr::cli::inspect::format_bytes(base)
+                    );
+                }
+                if let Some(min_f) = summary.min_free_bytes_observed {
+                    println!(
+                        "Min Free Observed:    {}",
+                        unpackr::cli::inspect::format_bytes(min_f)
+                    );
+                }
+                if let Some(final_f) = summary.final_free_bytes {
+                    println!(
+                        "Final Free Space:     {}",
+                        unpackr::cli::inspect::format_bytes(final_f)
+                    );
+                }
+                if let Some(peak_ov) = summary.peak_net_overhead_bytes {
+                    println!(
+                        "Peak Net Overhead:    {}",
+                        unpackr::cli::inspect::format_bytes(peak_ov)
+                    );
+                }
+                if let Some(arch_phys) = summary.final_archive_physical_bytes {
+                    println!(
+                        "Final Archive Phys:   {}",
+                        unpackr::cli::inspect::format_bytes(arch_phys)
+                    );
+                }
                 println!(
                     "Throughput:           {:.1} MB/s",
                     summary.throughput_mb_per_sec
                 );
-                println!("Duration:             {:.2?}", summary.duration);
+                if summary.archive_deleted {
+                    println!("Source Archive:       DELETED (verified 0 failures)");
+                }
+                if let Some(ref hint) = summary.diagnostic_hint {
+                    println!("Hint:                 {}", hint);
+                }
+                println!(
+                    "Duration:             {:.2?} ({:.2}s)",
+                    summary.duration, summary.elapsed_secs
+                );
                 println!("================================================================================");
             }
         }
@@ -98,10 +193,20 @@ fn run(cli: Cli) -> Result<()> {
             verify,
             collision,
             reclaim_archive,
+            stream_reclaim,
+            min_free_bytes,
+            max_disk_overhead,
+            stream_reclaim_interval,
+            io_buffer_size,
+            entry_order,
+            allow_sleep,
+            delete_archive_after_verify,
+            yes,
             max_total_size,
             max_file_size,
             max_entries,
             json,
+            progress_json,
         }) => {
             unpackr::cli::resume::run_resume(
                 &target,
@@ -111,10 +216,20 @@ fn run(cli: Cli) -> Result<()> {
                 verify,
                 collision,
                 reclaim_archive,
+                stream_reclaim,
+                min_free_bytes,
+                max_disk_overhead,
+                stream_reclaim_interval,
+                io_buffer_size,
+                entry_order,
+                allow_sleep,
+                delete_archive_after_verify,
+                yes,
                 max_total_size,
                 max_file_size,
                 max_entries,
                 json,
+                progress_json,
                 cli.verbose,
                 cli.quiet,
             )?;
@@ -122,8 +237,12 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Status { job_id, json }) => {
             unpackr::cli::status::run_status(&job_id, json)?;
         }
-        Some(Commands::Verify { job_id, json }) => {
-            unpackr::cli::verify::run_verify(&job_id, json)?;
+        Some(Commands::Verify {
+            job_id,
+            json,
+            progress_json,
+        }) => {
+            unpackr::cli::verify::run_verify(&job_id, json, progress_json, cli.quiet)?;
         }
         Some(Commands::Cancel {
             job_id,

@@ -1,8 +1,10 @@
+use crate::cli::progress::{ProgressMode, ProgressRenderer};
 use crate::state::job::find_manifest_file;
 use crate::state::tracker::StateTracker;
 use anyhow::{bail, Result};
+use std::time::Instant;
 
-pub fn run_verify(job_id_or_path: &str, json: bool) -> Result<()> {
+pub fn run_verify(job_id_or_path: &str, json: bool, progress_json: bool, quiet: bool) -> Result<()> {
     let manifest_path = match find_manifest_file(job_id_or_path) {
         Some(p) => p,
         None => bail!(
@@ -23,8 +25,31 @@ pub fn run_verify(job_id_or_path: &str, json: bool) -> Result<()> {
         "Source Archive: NOT PRESENT (Already moved or deleted)"
     };
 
-    let failures = tracker.verify_extracted_output();
+    let start = Instant::now();
+    let mut renderer = ProgressRenderer::new(ProgressMode::choose(quiet, json, progress_json));
+    let failures = tracker.verify_extracted_output_with_progress(|p| {
+        renderer.render_verify(&p);
+    });
+    let elapsed_secs = start.elapsed().as_secs_f64();
     let verified_entries_count = tracker.manifest.verified_count();
+    let total_bytes = tracker.manifest.verified_uncompressed_bytes();
+    renderer.render_verify_done(
+        &tracker.manifest.job_id,
+        verified_entries_count,
+        total_bytes,
+        failures.len(),
+        elapsed_secs,
+    );
+
+    if progress_json {
+        if !failures.is_empty() {
+            bail!(
+                "Integrity check failed with {} mismatch(es)",
+                failures.len()
+            );
+        }
+        return Ok(());
+    }
 
     if json {
         let res = serde_json::json!({

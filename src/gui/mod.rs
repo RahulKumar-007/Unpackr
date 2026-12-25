@@ -13,6 +13,7 @@ pub fn run_gui(initial_archive: Option<PathBuf>) -> Result<()> {
 
 #[cfg(feature = "gui")]
 mod gui_impl {
+    use std::collections::VecDeque;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,13 +30,15 @@ mod gui_impl {
     use crate::archive::{CompressionMethod, EntryState, ZipArchiveInspection, ZipInspector};
     use crate::cli::bench::{compute_benchmark_report, BenchmarkReport};
     use crate::cli::inspect::format_bytes;
+    use crate::cli::parse_byte_size;
+    use crate::cli::plan::{compute_extraction_plan, ExtractionPlan, PlanVerdict};
     use crate::extraction::{
-        CollisionPolicy, ExtractionEngine, ExtractionOptions, ExtractionProgress,
+        CollisionPolicy, EntryOrder, ExtractionEngine, ExtractionOptions, ExtractionProgress,
         ExtractionSummary, ResumeOptions, DEFAULT_MAX_ENTRIES,
     };
     use crate::state::job::{find_manifest_file, global_jobs_dir};
     use crate::state::manifest::ExtractionManifest;
-    use crate::state::tracker::{StateTracker, VerificationFailure};
+    use crate::state::tracker::{StateTracker, VerificationFailure, VerifyProgress};
 
     // Design System Spacing Scale
     const SPACE_XS: f32 = 4.0;
@@ -102,9 +105,7 @@ mod gui_impl {
     }
 
     fn recent_archives_path() -> Option<PathBuf> {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|h| h.join(".unpackr").join("recent.json"))
+        crate::state::job::unpackr_home_dir().map(|h| h.join(".unpackr").join("recent.json"))
     }
 
     fn load_recent_archives() -> Vec<PathBuf> {
@@ -153,9 +154,9 @@ mod gui_impl {
         Method,
         Compressed,
         Uncompressed,
+        Expansion,
         Ratio,
         Crc32,
-        Offset,
     }
 
     #[derive(Debug, Clone)]
@@ -165,7 +166,7 @@ mod gui_impl {
         ExtractDone(Result<ExtractionSummary, String>),
         Benchmarking,
         BenchmarkDone(Result<BenchmarkReport, String>),
-        Verifying,
+        Verifying(Option<VerifyProgress>),
         VerifyDone {
             job_id: String,
             failures: Vec<VerificationFailure>,
@@ -186,9 +187,20 @@ mod gui_impl {
         dest_path_input: String,
         inspection: Option<ZipArchiveInspection>,
         inspection_error: Option<String>,
+        plan_report: Option<ExtractionPlan>,
+        last_dest_planned: String,
+        last_min_free_planned: Option<u64>,
 
         // Extraction Options
         reclaim_archive: bool,
+        stream_reclaim: bool,
+        stream_reclaim_interval_mb: u64,
+        min_free_space_input: String,
+        max_disk_overhead_input: String,
+        io_buffer_mb: u64,
+        entry_order: EntryOrder,
+        allow_sleep: bool,
+        delete_archive_after_verify: bool,
         enable_sparse: bool,
         collision_policy: CollisionPolicy,
         max_compression_ratio: f64,
@@ -205,6 +217,8 @@ mod gui_impl {
         // Background task state
         bg_state: Arc<Mutex<BackgroundEvent>>,
         last_summary: Option<ExtractionSummary>,
+        throughput_history: VecDeque<(f64, f64)>,
+        confirm_delete_skeleton: Option<PathBuf>,
         status_banner: Option<(String, Color32)>,
         cancel_token: Option<Arc<AtomicBool>>,
 
@@ -217,6 +231,7 @@ mod gui_impl {
         resume_retry_failed: bool,
         resume_verify_existing: bool,
         resume_reclaim: bool,
+        resume_stream_reclaim: bool,
         last_verification: Option<(String, Vec<VerificationFailure>)>,
 
         // Benchmark tab state
@@ -237,7 +252,18 @@ mod gui_impl {
                 dest_path_input: String::new(),
                 inspection: None,
                 inspection_error: None,
+                plan_report: None,
+                last_dest_planned: String::new(),
+                last_min_free_planned: None,
                 reclaim_archive: false,
+                stream_reclaim: false,
+                stream_reclaim_interval_mb: 32,
+                min_free_space_input: "5GiB".to_string(),
+                max_disk_overhead_input: String::new(),
+                io_buffer_mb: 4,
+                entry_order: EntryOrder::Offset,
+                allow_sleep: false,
+                delete_archive_after_verify: false,
                 enable_sparse: true,
                 collision_policy: CollisionPolicy::Fail,
                 max_compression_ratio: 100.0,
@@ -250,6 +276,8 @@ mod gui_impl {
                 sort_ascending: true,
                 bg_state: Arc::new(Mutex::new(BackgroundEvent::Idle)),
                 last_summary: None,
+                throughput_history: VecDeque::with_capacity(120),
+                confirm_delete_skeleton: None,
                 status_banner: None,
                 cancel_token: None,
                 recent_archives: load_recent_archives(),
@@ -258,6 +286,7 @@ mod gui_impl {
                 resume_retry_failed: true,
                 resume_verify_existing: false,
                 resume_reclaim: false,
+                resume_stream_reclaim: false,
                 last_verification: None,
                 bench_custom_archive: String::new(),
                 bench_entries: 6,
@@ -321,7 +350,7 @@ mod gui_impl {
                     *guard,
                     BackgroundEvent::Extracting(_)
                         | BackgroundEvent::Benchmarking
-                        | BackgroundEvent::Verifying
+                        | BackgroundEvent::Verifying(_)
                 )
             } else {
                 false
@@ -349,12 +378,43 @@ mod gui_impl {
                     self.inspection = Some(insp);
                     self.inspection_error = None;
                     self.status_banner = None;
+                    self.recompute_plan();
                 }
                 Err(e) => {
                     self.inspection = None;
+                    self.plan_report = None;
                     self.inspection_error = Some(format!("Failed to inspect archive: {}", e));
                 }
             }
+        }
+
+        fn parse_optional_size(raw: &str) -> Result<Option<u64>, String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                parse_byte_size(trimmed).map(Some)
+            }
+        }
+
+        fn recompute_plan(&mut self) {
+            let arch_s = self.archive_path_input.trim();
+            if arch_s.is_empty() || self.inspection.is_none() {
+                self.plan_report = None;
+                return;
+            }
+            let dest_s = self.dest_path_input.trim();
+            let dest = if dest_s.is_empty() {
+                PathBuf::from(".")
+            } else {
+                PathBuf::from(dest_s)
+            };
+            let min_free = Self::parse_optional_size(&self.min_free_space_input)
+                .ok()
+                .flatten();
+            self.last_dest_planned = dest_s.to_string();
+            self.last_min_free_planned = min_free;
+            self.plan_report = compute_extraction_plan(Path::new(arch_s), &dest, min_free).ok();
         }
 
         fn refresh_jobs(&mut self) {
@@ -441,6 +501,22 @@ mod gui_impl {
                 return;
             }
 
+            let min_free_bytes = match Self::parse_optional_size(&self.min_free_space_input) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.status_banner = Some((format!("Invalid Min Free Space: {}", e), ACCENT_ROSE));
+                    return;
+                }
+            };
+            let max_disk_overhead = match Self::parse_optional_size(&self.max_disk_overhead_input) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.status_banner = Some((format!("Invalid Max Disk Overhead: {}", e), ACCENT_ROSE));
+                    return;
+                }
+            };
+            let stream_reclaim = self.reclaim_archive && self.stream_reclaim;
+
             let options = ExtractionOptions {
                 destination,
                 collision_policy: self.collision_policy,
@@ -461,6 +537,14 @@ mod gui_impl {
                     None
                 },
                 max_entries: Some(self.max_entries_limit.max(1)),
+                stream_reclaim,
+                min_free_bytes,
+                max_disk_overhead,
+                stream_reclaim_interval_bytes: self.stream_reclaim_interval_mb.max(1) * 1024 * 1024,
+                io_buffer_bytes: (self.io_buffer_mb.clamp(1, 64) as usize) * 1024 * 1024,
+                allow_sleep: self.allow_sleep,
+                delete_archive_after_verify: self.delete_archive_after_verify,
+                entry_order: self.entry_order,
             };
 
             let cancel_token = Arc::new(AtomicBool::new(false));
@@ -471,6 +555,7 @@ mod gui_impl {
                 *guard = BackgroundEvent::Extracting(None);
             }
             self.last_summary = None;
+            self.throughput_history.clear();
             self.status_banner = None;
 
             thread::spawn(move || {
@@ -492,6 +577,20 @@ mod gui_impl {
             if self.is_busy() {
                 return;
             }
+            let min_free_bytes = match Self::parse_optional_size(&self.min_free_space_input) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.status_banner = Some((format!("Invalid Min Free Space: {}", e), ACCENT_ROSE));
+                    return;
+                }
+            };
+            let max_disk_overhead = match Self::parse_optional_size(&self.max_disk_overhead_input) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.status_banner = Some((format!("Invalid Max Disk Overhead: {}", e), ACCENT_ROSE));
+                    return;
+                }
+            };
             let options = ResumeOptions {
                 destination_override: None,
                 archive_override: None,
@@ -506,6 +605,14 @@ mod gui_impl {
                 max_total_size: None,
                 max_file_size: None,
                 max_entries: Some(self.max_entries_limit.max(1)),
+                stream_reclaim: self.resume_reclaim && self.resume_stream_reclaim,
+                min_free_bytes,
+                max_disk_overhead,
+                stream_reclaim_interval_bytes: self.stream_reclaim_interval_mb.max(1) * 1024 * 1024,
+                io_buffer_bytes: (self.io_buffer_mb.clamp(1, 64) as usize) * 1024 * 1024,
+                allow_sleep: self.allow_sleep,
+                delete_archive_after_verify: self.delete_archive_after_verify,
+                entry_order: self.entry_order,
             };
 
             let cancel_token = Arc::new(AtomicBool::new(false));
@@ -515,6 +622,7 @@ mod gui_impl {
             if let Ok(mut guard) = bg_state.lock() {
                 *guard = BackgroundEvent::Extracting(None);
             }
+            self.throughput_history.clear();
             self.status_banner = None;
 
             thread::spawn(move || {
@@ -538,12 +646,17 @@ mod gui_impl {
             }
             let bg_state = Arc::clone(&self.bg_state);
             if let Ok(mut guard) = bg_state.lock() {
-                *guard = BackgroundEvent::Verifying;
+                *guard = BackgroundEvent::Verifying(None);
             }
 
             thread::spawn(move || {
+                let progress_ref = Arc::clone(&bg_state);
                 let failures = match StateTracker::load_from_file(&manifest_path) {
-                    Ok(tracker) => tracker.verify_extracted_output(),
+                    Ok(tracker) => tracker.verify_extracted_output_with_progress(move |vp| {
+                        if let Ok(mut guard) = progress_ref.lock() {
+                            *guard = BackgroundEvent::Verifying(Some(vp));
+                        }
+                    }),
                     Err(e) => vec![VerificationFailure {
                         entry_name: "manifest.json".to_string(),
                         path: manifest_path,
@@ -586,10 +699,24 @@ mod gui_impl {
             let mut next_state = None;
             if let Ok(guard) = self.bg_state.lock() {
                 match &*guard {
-                    BackgroundEvent::Extracting(_)
-                    | BackgroundEvent::Benchmarking
-                    | BackgroundEvent::Verifying => {
-                        ctx.request_repaint_after(Duration::from_millis(30));
+                    BackgroundEvent::Extracting(maybe_prog) => {
+                        if let Some(p) = maybe_prog {
+                            let should_push = self
+                                .throughput_history
+                                .back()
+                                .map(|(t, _)| p.elapsed_secs - *t >= 0.25)
+                                .unwrap_or(true);
+                            if should_push && p.elapsed_secs > 0.0 {
+                                self.throughput_history.push_back((p.elapsed_secs, p.throughput_mb_per_sec));
+                                while self.throughput_history.len() > 120 {
+                                    self.throughput_history.pop_front();
+                                }
+                            }
+                        }
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                    }
+                    BackgroundEvent::Benchmarking | BackgroundEvent::Verifying(_) => {
+                        ctx.request_repaint_after(Duration::from_millis(50));
                     }
                     BackgroundEvent::ExtractDone(res) => {
                         self.cancel_token = None;
@@ -930,14 +1057,71 @@ mod gui_impl {
 
     impl UnpackrApp {
         fn render_live_progress_card(&self, ui: &mut egui::Ui) {
-            let maybe_progress = if let Ok(guard) = self.bg_state.lock() {
+            let (maybe_progress, maybe_verify) = if let Ok(guard) = self.bg_state.lock() {
                 match &*guard {
-                    BackgroundEvent::Extracting(prog) => Some(prog.clone()),
-                    _ => None,
+                    BackgroundEvent::Extracting(prog) => (Some(prog.clone()), None),
+                    BackgroundEvent::Verifying(vp) => (None, Some(vp.clone())),
+                    _ => (None, None),
                 }
             } else {
-                None
+                (None, None)
             };
+
+            if let Some(opt_vp) = maybe_verify {
+                self.card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Verifying Extracted Output (CRC-32)...")
+                                .size(FONT_TITLE)
+                                .strong()
+                                .color(self.theme().text_primary),
+                        );
+                    });
+                    if let Some(vp) = opt_vp {
+                        ui.add_space(SPACE_XS);
+                        let frac = if vp.total_bytes > 0 {
+                            (vp.bytes_verified as f32 / vp.total_bytes as f32).clamp(0.0, 1.0)
+                        } else if vp.total_entries > 0 {
+                            (vp.entry_index as f32 / vp.total_entries as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(format!(
+                                    "[{}/{}] {:.1}%  •  {}/{}",
+                                    vp.entry_index,
+                                    vp.total_entries,
+                                    frac * 100.0,
+                                    format_bytes(vp.bytes_verified),
+                                    format_bytes(vp.total_bytes),
+                                ))
+                                .fill(ACCENT_CYAN),
+                        );
+                        ui.add_space(SPACE_XS);
+                        ui.horizontal(|ui| {
+                            let speed = if vp.elapsed_secs > 0.0 {
+                                (vp.bytes_verified as f64 / 1_048_576.0) / vp.elapsed_secs
+                            } else {
+                                0.0
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "pass={}  fail={}  •  {:.1} MB/s  •  {}",
+                                    vp.passed_count,
+                                    vp.failed_count,
+                                    speed,
+                                    truncate_name_safe(&vp.current_entry_name, 56),
+                                ))
+                                .size(FONT_LABEL)
+                                .color(if vp.failed_count > 0 { ACCENT_ROSE } else { self.theme().text_muted }),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(SPACE_MD);
+            }
 
             if let Some(opt_prog) = maybe_progress {
                 self.card_frame().show(ui, |ui| {
@@ -983,12 +1167,7 @@ mod gui_impl {
                     if let Some(prog) = opt_prog {
                         ui.add_space(SPACE_SM);
 
-                        // Current active entry name row
-                        let display_name = if prog.current_entry_name.len() > 64 {
-                            format!("…{}", &prog.current_entry_name[prog.current_entry_name.len() - 60..])
-                        } else {
-                            prog.current_entry_name.clone()
-                        };
+                        let display_name = truncate_name_safe(&prog.current_entry_name, 64);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("📄 Current Entry:").size(FONT_LABEL).color(self.theme().text_muted));
                             ui.label(RichText::new(display_name).size(FONT_LABEL).color(self.theme().text_primary).monospace());
@@ -1004,11 +1183,10 @@ mod gui_impl {
                         } else {
                             0.0
                         };
-
                         ui.add(
                             egui::ProgressBar::new(fraction)
                                 .text(format!(
-                                    "[{}/{}] {:.1}%",
+                                    "Overall [{}/{}] {:.1}%",
                                     prog.current_entry_index,
                                     prog.total_entries,
                                     fraction * 100.0,
@@ -1016,26 +1194,71 @@ mod gui_impl {
                                 .fill(ACCENT_INDIGO),
                         );
 
+                        if prog.current_entry_total_bytes > 0 {
+                            ui.add_space(SPACE_XS);
+                            let entry_frac = (prog.current_entry_bytes as f32
+                                / prog.current_entry_total_bytes as f32)
+                                .clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(entry_frac)
+                                    .text(format!(
+                                        "Entry {:.1}% ({}/{})",
+                                        entry_frac * 100.0,
+                                        short_bytes(prog.current_entry_bytes),
+                                        short_bytes(prog.current_entry_total_bytes),
+                                    ))
+                                    .fill(ACCENT_CYAN),
+                            );
+                        }
+
+                        if prog.total_compressed_bytes > 0 && prog.reclaimed_archive_bytes > 0 {
+                            ui.add_space(SPACE_XS);
+                            let rec_frac = (prog.reclaimed_archive_bytes as f32
+                                / prog.total_compressed_bytes as f32)
+                                .clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(rec_frac)
+                                    .text(format!(
+                                        "Reclaimed {:.1}% (zip on disk: {})",
+                                        rec_frac * 100.0,
+                                        short_bytes(prog.archive_physical_bytes),
+                                    ))
+                                    .fill(ACCENT_EMERALD),
+                            );
+                        }
+
                         ui.add_space(SPACE_SM);
                         ui.columns(4, |cols| {
                             self.metric_tile(
                                 &mut cols[0],
                                 "Extracted Data",
-                                &format!("{}/{}", format_bytes(prog.bytes_extracted), format_bytes(prog.total_uncompressed_bytes)),
+                                &format!("{}/{}", short_bytes(prog.bytes_extracted), short_bytes(prog.total_uncompressed_bytes)),
                                 self.theme().text_primary,
                             );
-                            self.metric_tile(
-                                &mut cols[1],
-                                "Archive Reclaimed",
-                                &format_bytes(prog.reclaimed_archive_bytes),
-                                if prog.reclaimed_archive_bytes > 0 { ACCENT_EMERALD } else { self.theme().text_muted },
-                            );
-                            self.metric_tile(
-                                &mut cols[2],
-                                "Sparse Zero-Blocks",
-                                &format_bytes(prog.sparse_bytes_saved),
-                                if prog.sparse_bytes_saved > 0 { ACCENT_CYAN } else { self.theme().text_muted },
-                            );
+                            let ov_text = match (prog.net_overhead_bytes, prog.max_disk_overhead) {
+                                (Some(ov), Some(cap)) => format!("{} / {}", short_bytes(ov), short_bytes(cap)),
+                                (Some(ov), None) => short_bytes(ov),
+                                _ => "--".to_string(),
+                            };
+                            let ov_color = match (prog.net_overhead_bytes, prog.max_disk_overhead) {
+                                (Some(ov), Some(cap)) if cap > 0 && ov * 10 >= cap * 8 => ACCENT_ROSE,
+                                (Some(ov), Some(cap)) if cap > 0 && ov * 10 >= cap * 6 => ACCENT_AMBER,
+                                _ => ACCENT_EMERALD,
+                            };
+                            self.metric_tile(&mut cols[1], "Net Overhead", &ov_text, ov_color);
+
+                            let free_text = match (prog.free_bytes, prog.min_free_bytes) {
+                                (Some(f), Some(floor)) => format!("{} (floor {})", short_bytes(f), short_bytes(floor)),
+                                (Some(f), None) => short_bytes(f),
+                                _ => "--".to_string(),
+                            };
+                            let free_color = match (prog.free_bytes, prog.min_free_bytes) {
+                                (Some(f), Some(floor)) if f < floor.saturating_add(2 * 1024 * 1024 * 1024) => ACCENT_ROSE,
+                                (Some(f), Some(floor)) if f < floor.saturating_add(5 * 1024 * 1024 * 1024) => ACCENT_AMBER,
+                                _ => ACCENT_CYAN,
+                            };
+                            self.metric_tile(&mut cols[2], "Free Space", &free_text, free_color);
+
                             self.metric_tile(
                                 &mut cols[3],
                                 "Entries Remaining",
@@ -1043,6 +1266,33 @@ mod gui_impl {
                                 self.theme().text_muted,
                             );
                         });
+
+                        // Zero-dependency rolling throughput sparkline
+                        if self.throughput_history.len() >= 2 {
+                            ui.add_space(SPACE_SM);
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 38.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, Rounding::same(4.0), BG_DARK);
+                            let max_speed = self
+                                .throughput_history
+                                .iter()
+                                .map(|(_, s)| *s)
+                                .fold(1.0_f64, f64::max);
+                            let n = self.throughput_history.len() as f32;
+                            let pts: Vec<egui::Pos2> = self
+                                .throughput_history
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, (_, s))| {
+                                    let x = rect.left() + 4.0 + (idx as f32 / (n - 1.0).max(1.0)) * (rect.width() - 8.0);
+                                    let y = rect.bottom() - 4.0 - ((*s / max_speed) as f32) * (rect.height() - 8.0);
+                                    egui::pos2(x, y)
+                                })
+                                .collect();
+                            ui.painter().add(egui::Shape::line(pts, Stroke::new(1.5_f32, ACCENT_CYAN)));
+                        }
                     }
                 });
                 ui.add_space(SPACE_MD);
@@ -1201,15 +1451,31 @@ mod gui_impl {
                             .strong(),
                     )
                     .on_hover_text(
-                        "Punches 4KB-aligned holes (FALLOC_FL_PUNCH_HOLE) in the source ZIP as each entry is verified, freeing disk space immediately.",
+                        "Punches sparse holes (64 KiB-aligned FSCTL_SET_ZERO_DATA on NTFS, 4 KiB FALLOC_FL_PUNCH_HOLE on Linux) in the source ZIP as each entry is verified, freeing disk space immediately.",
                     );
+
+                    ui.add_space(SPACE_SM);
+                    let stream_active = self.reclaim_archive && self.stream_reclaim;
+                    ui.add_enabled_ui(self.reclaim_archive, |ui| {
+                        ui.checkbox(
+                            &mut self.stream_reclaim,
+                            RichText::new("Mid-Entry Stream Reclaim").color(if stream_active {
+                                ACCENT_AMBER
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        )
+                        .on_hover_text(
+                            "Punches already-consumed bytes INSIDE huge files while streaming. Required when a single entry exceeds free disk space. Destructive before entry CRC-32 completes.",
+                        );
+                    });
 
                     ui.add_space(SPACE_MD);
                     ui.checkbox(
                         &mut self.enable_sparse,
-                        RichText::new("Sparse Zero-Block Optimization").color(TEXT_PRIMARY),
+                        RichText::new("Sparse Zero-Blocks").color(TEXT_PRIMARY),
                     )
-                    .on_hover_text("Skips allocating physical disk blocks for 4KB runs of zeroes.");
+                    .on_hover_text("Skips allocating physical disk blocks for zeroed runs.");
 
                     ui.add_space(SPACE_MD);
                     ui.label(RichText::new("On Collision:").color(TEXT_MUTED));
@@ -1271,10 +1537,26 @@ mod gui_impl {
                     });
                 });
 
+                if self.reclaim_archive && self.stream_reclaim {
+                    ui.add_space(SPACE_XS);
+                    Frame::none()
+                        .fill(ACCENT_AMBER.gamma_multiply(0.12))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.gamma_multiply(0.6)))
+                        .rounding(Rounding::same(5.0))
+                        .inner_margin(Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("⚠ Destructive Mid-Entry Mode: compressed bytes are hole-punched before each entry's CRC-32 finishes. Aborted entries cannot be re-extracted from the archive.")
+                                    .size(FONT_LABEL)
+                                    .color(ACCENT_AMBER),
+                            );
+                        });
+                }
+
                 // Collapsible Security & Resource Guardrails
                 ui.add_space(SPACE_SM);
                 ui.collapsing(
-                    RichText::new("🔒 Security & Resource Guardrails").size(FONT_LABEL).color(TEXT_MUTED),
+                    RichText::new("🔒 Low-Space, I/O & Security Guardrails").size(FONT_LABEL).color(TEXT_MUTED),
                     |ui| {
                         Frame::none()
                             .fill(BG_DARK)
@@ -1283,6 +1565,64 @@ mod gui_impl {
                             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Min Free Floor:").size(FONT_LABEL).color(TEXT_MUTED));
+                                    ui.add_sized(
+                                        [88.0, 22.0],
+                                        TextEdit::singleline(&mut self.min_free_space_input).hint_text("e.g. 5GiB"),
+                                    );
+                                    if let Err(e) = Self::parse_optional_size(&self.min_free_space_input) {
+                                        ui.label(RichText::new(format!("⚠ {}", e)).size(FONT_LABEL).color(ACCENT_ROSE));
+                                    }
+
+                                    ui.add_space(SPACE_SM);
+                                    ui.label(RichText::new("Max Overhead:").size(FONT_LABEL).color(TEXT_MUTED));
+                                    ui.add_sized(
+                                        [88.0, 22.0],
+                                        TextEdit::singleline(&mut self.max_disk_overhead_input).hint_text("e.g. 20GiB"),
+                                    );
+                                    if let Err(e) = Self::parse_optional_size(&self.max_disk_overhead_input) {
+                                        ui.label(RichText::new(format!("⚠ {}", e)).size(FONT_LABEL).color(ACCENT_ROSE));
+                                    }
+
+                                    ui.add_space(SPACE_SM);
+                                    ui.label(RichText::new("Punch Interval:").size(FONT_LABEL).color(TEXT_MUTED));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.stream_reclaim_interval_mb)
+                                            .speed(4.0)
+                                            .clamp_range(1..=512)
+                                            .suffix(" MiB"),
+                                    );
+
+                                    ui.add_space(SPACE_SM);
+                                    ui.label(RichText::new("I/O Buffer:").size(FONT_LABEL).color(TEXT_MUTED));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.io_buffer_mb)
+                                            .speed(1.0)
+                                            .clamp_range(1..=64)
+                                            .suffix(" MiB"),
+                                    );
+
+                                    ui.add_space(SPACE_SM);
+                                    ui.label(RichText::new("Order:").size(FONT_LABEL).color(TEXT_MUTED));
+                                    egui::ComboBox::from_id_source("entry_order_combo")
+                                        .selected_text(match self.entry_order {
+                                            EntryOrder::Offset => "Offset",
+                                            EntryOrder::SmallestFirst => "Smallest First",
+                                            EntryOrder::BestRatio => "Best Ratio",
+                                        })
+                                        .width(105.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.entry_order, EntryOrder::Offset, "Offset (Sequential)");
+                                            ui.selectable_value(&mut self.entry_order, EntryOrder::SmallestFirst, "Smallest First");
+                                            ui.selectable_value(&mut self.entry_order, EntryOrder::BestRatio, "Best Ratio");
+                                        });
+                                });
+                                ui.add_space(SPACE_XS);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut self.allow_sleep, "Allow OS Sleep");
+                                    ui.add_space(SPACE_SM);
+                                    ui.checkbox(&mut self.delete_archive_after_verify, "Delete Archive After Verify (0 failures only)");
+                                    ui.add_space(SPACE_MD);
                                     ui.label(RichText::new("Max Ratio:").size(FONT_LABEL).color(TEXT_MUTED));
                                     ui.add(
                                         egui::DragValue::new(&mut self.max_compression_ratio)
@@ -1347,7 +1687,20 @@ mod gui_impl {
                     });
             }
 
-            // 2. Last Extraction Summary Card (if just completed)
+            // Refresh cached pre-flight plan when destination or floor input changes
+            let cur_min_free = Self::parse_optional_size(&self.min_free_space_input)
+                .ok()
+                .flatten();
+            if self.inspection.is_some()
+                && (self.dest_path_input.trim() != self.last_dest_planned
+                    || cur_min_free != self.last_min_free_planned)
+            {
+                self.recompute_plan();
+            }
+
+            // 2. Last Extraction Summary Card & Post-Extraction Action Bar
+            let mut verify_req: Option<(PathBuf, String)> = None;
+            let mut delete_req: Option<PathBuf> = None;
             if let Some(summary) = &self.last_summary {
                 ui.add_space(SPACE_MD);
                 self.card_frame().show(ui, |ui| {
@@ -1387,60 +1740,180 @@ mod gui_impl {
                         self.metric_tile(
                             &mut cols[1],
                             "Data Written",
-                            &format_bytes(summary.total_uncompressed_bytes),
+                            &short_bytes(summary.total_uncompressed_bytes),
                             self.theme().text_primary,
                         );
                         self.metric_tile(
                             &mut cols[2],
                             "Archive Reclaimed",
-                            &format_bytes(summary.reclaimed_archive_bytes),
+                            &short_bytes(summary.reclaimed_archive_bytes),
                             if summary.reclaimed_archive_bytes > 0 { ACCENT_EMERALD } else { self.theme().text_muted },
                         );
+                        let ov_val = summary
+                            .peak_net_overhead_bytes
+                            .map(short_bytes)
+                            .unwrap_or_else(|| short_bytes(summary.peak_disk_footprint_bytes));
                         self.metric_tile(
                             &mut cols[3],
-                            "Peak Disk Footprint",
-                            &format_bytes(summary.peak_disk_footprint_bytes),
+                            "Peak Net Overhead",
+                            &ov_val,
                             ACCENT_CYAN,
                         );
                         self.metric_tile(
                             &mut cols[4],
                             "Throughput",
                             &format!(
-                                "{:.1} MB/s ({:.2?})",
-                                summary.throughput_mb_per_sec, summary.duration
+                                "{:.1} MB/s ({:.1}s)",
+                                summary.throughput_mb_per_sec, summary.elapsed_secs
                             ),
                             self.theme().text_primary,
                         );
                     });
+
+                    if summary.baseline_free_bytes.is_some() || summary.final_archive_physical_bytes.is_some() {
+                        ui.add_space(SPACE_XS);
+                        let base_s = summary.baseline_free_bytes.map(short_bytes).unwrap_or_else(|| "--".into());
+                        let min_s = summary.min_free_bytes_observed.map(short_bytes).unwrap_or_else(|| "--".into());
+                        let fin_s = summary.final_free_bytes.map(short_bytes).unwrap_or_else(|| "--".into());
+                        let arch_s = if summary.archive_deleted {
+                            "DELETED".to_string()
+                        } else {
+                            summary.final_archive_physical_bytes.map(short_bytes).unwrap_or_else(|| "--".into())
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "OS Free Space: baseline {} → min {} → final {}  •  Skeleton Zip: {}",
+                                base_s, min_s, fin_s, arch_s
+                            ))
+                            .size(FONT_LABEL)
+                            .color(self.theme().text_muted),
+                        );
+                    }
+
+                    if let Some(ref hint) = summary.diagnostic_hint {
+                        ui.add_space(SPACE_XS);
+                        ui.label(RichText::new(format!("💡 {}", hint)).size(FONT_LABEL).color(ACCENT_AMBER));
+                    }
+
+                    ui.add_space(SPACE_SM);
+                    ui.horizontal(|ui| {
+                        if ui.button("↗ Open Folder").clicked() {
+                            open_in_file_manager(&summary.destination);
+                        }
+                        if ui
+                            .add_enabled(!self.is_busy(), egui::Button::new("✓ Verify All (CRC-32)"))
+                            .clicked()
+                        {
+                            verify_req = Some((summary.manifest_path.clone(), summary.job_id.clone()));
+                        }
+                        let verified_ok = self
+                            .last_verification
+                            .as_ref()
+                            .map(|(jid, fails)| jid == &summary.job_id && fails.is_empty())
+                            .unwrap_or(false);
+                        let can_delete = !self.is_busy()
+                            && !summary.archive_deleted
+                            && verified_ok
+                            && summary.archive_path.exists();
+                        let del_btn = egui::Button::new(
+                            RichText::new("🗑 Delete Sparse Skeleton")
+                                .color(if can_delete { ACCENT_ROSE } else { TEXT_DIM }),
+                        );
+                        if ui
+                            .add_enabled(can_delete, del_btn)
+                            .on_hover_text("Enabled only after CRC-32 verification passes with 0 failures for this job.")
+                            .clicked()
+                        {
+                            delete_req = Some(summary.archive_path.clone());
+                        }
+                    });
                 });
             }
+            if let Some((mp, jid)) = verify_req {
+                self.start_verify(mp, jid);
+            }
+            if let Some(path) = delete_req {
+                self.confirm_delete_skeleton = Some(path);
+            }
 
-            // 3. Archive Inspection & Peak Footprint Simulator
+            // Modal confirmation dialog for deleting sparse skeleton zip
+            if let Some(target_path) = self.confirm_delete_skeleton.clone() {
+                let mut open = true;
+                let mut confirmed = false;
+                let mut cancelled = false;
+                egui::Window::new("Confirm Skeleton Deletion")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .open(&mut open)
+                    .show(ui.ctx(), |ui| {
+                        ui.label("Verification passed with 0 failures. Permanently delete source archive skeleton?");
+                        ui.add_space(SPACE_XS);
+                        ui.label(RichText::new(target_path.display().to_string()).monospace().size(FONT_LABEL));
+                        ui.add_space(SPACE_SM);
+                        ui.horizontal(|ui| {
+                            if ui.button(RichText::new("Delete Permanently").color(ACCENT_ROSE).strong()).clicked() {
+                                confirmed = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancelled = true;
+                            }
+                        });
+                    });
+                if confirmed {
+                    match fs::remove_file(&target_path) {
+                        Ok(()) => {
+                            if let Some(ref mut s) = self.last_summary {
+                                s.archive_deleted = true;
+                                s.final_archive_physical_bytes = Some(0);
+                            }
+                            self.status_banner = Some((
+                                format!("Deleted verified archive skeleton: {}", target_path.display()),
+                                ACCENT_EMERALD,
+                            ));
+                        }
+                        Err(e) => {
+                            self.status_banner = Some((format!("Failed to delete archive: {}", e), ACCENT_ROSE));
+                        }
+                    }
+                    self.confirm_delete_skeleton = None;
+                } else if cancelled || !open {
+                    self.confirm_delete_skeleton = None;
+                }
+            }
+
+            // 3. Space Budget Visualization Card (backed by real pre-flight `ExtractionPlan`)
             if let Some(insp) = &self.inspection {
                 ui.add_space(14.0);
                 self.card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("ARCHIVE TELEMETRY & FOOTPRINT PROJECTION")
+                            RichText::new("SPACE BUDGET & PRE-FLIGHT PLAN")
                                 .size(11.5)
                                 .strong()
                                 .color(TEXT_MUTED),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if insp.has_overlapping_entries {
-                                badge_pill(
-                                    ui,
-                                    "⚠ Overlapping Streams (Reclaim Blocked)",
-                                    ACCENT_ROSE.gamma_multiply(0.2),
-                                    ACCENT_ROSE,
+                            if let Some(ref plan) = self.plan_report {
+                                let (verdict_txt, v_bg, v_fg) = match plan.verdict {
+                                    PlanVerdict::StandardOk => ("✓ Standard OK", ACCENT_EMERALD.gamma_multiply(0.18), ACCENT_EMERALD),
+                                    PlanVerdict::EntryReclaimOk => ("● Entry-Reclaim OK", ACCENT_CYAN.gamma_multiply(0.18), ACCENT_CYAN),
+                                    PlanVerdict::StreamReclaimRequired => ("⚡ Stream-Reclaim Required", ACCENT_AMBER.gamma_multiply(0.2), ACCENT_AMBER),
+                                    PlanVerdict::Infeasible => ("✖ Infeasible", ACCENT_ROSE.gamma_multiply(0.2), ACCENT_ROSE),
+                                    PlanVerdict::Blocked => ("⛔ Blocked", ACCENT_ROSE.gamma_multiply(0.22), ACCENT_ROSE),
+                                };
+                                badge_pill(ui, verdict_txt, v_bg, v_fg);
+                                ui.add_space(6.0);
+                                let fs_label = format!(
+                                    "{} {}",
+                                    match plan.archive_sparse_supported {
+                                        Some(true) => "Sparse OK",
+                                        Some(false) => "No Sparse",
+                                        None => "Sparse ?",
+                                    },
+                                    short_bytes(plan.sparse_granularity_bytes)
                                 );
-                            } else {
-                                badge_pill(
-                                    ui,
-                                    "✓ Safe for In-Place Reclamation",
-                                    ACCENT_EMERALD.gamma_multiply(0.18),
-                                    ACCENT_EMERALD,
-                                );
+                                badge_pill(ui, &fs_label, CARD_ELEVATED, TEXT_MUTED);
                             }
                             if insp.is_zip64 {
                                 ui.add_space(6.0);
@@ -1451,87 +1924,77 @@ mod gui_impl {
 
                     ui.add_space(10.0);
 
-                    // 4 Key Metric Tiles
-                    let max_entry_uncompressed = insp
-                        .entries
-                        .iter()
-                        .map(|e| e.uncompressed_size)
-                        .max()
-                        .unwrap_or(0);
-                    let classic_peak = insp.file_size.saturating_add(insp.total_uncompressed_size);
-                    // With progressive reclamation, peak is roughly initial archive + largest single entry (plus non-reclaimable sub-4KB overhead)
-                    let estimated_reclaim_peak = insp
-                        .file_size
-                        .max(insp.total_uncompressed_size)
-                        .saturating_add(max_entry_uncompressed);
-                    let estimated_reclaim_peak = estimated_reclaim_peak.min(classic_peak);
-
-                    ui.columns(4, |cols| {
-                        self.metric_tile(
-                            &mut cols[0],
-                            "Archive File Size",
-                            &format_bytes(insp.file_size),
-                            self.theme().text_primary,
-                        );
-                        self.metric_tile(
-                            &mut cols[1],
-                            "Uncompressed Total",
-                            &format_bytes(insp.total_uncompressed_size),
-                            self.theme().text_primary,
-                        );
-                        self.metric_tile(
-                            &mut cols[2],
-                            "Standard Peak Needed",
-                            &format_bytes(classic_peak),
-                            ACCENT_AMBER,
-                        );
-                        self.metric_tile(
-                            &mut cols[3],
-                            "Reclaim Peak Needed",
-                            &format_bytes(estimated_reclaim_peak),
-                            ACCENT_EMERALD,
-                        );
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Visual Footprint Comparison Bar
-                    if classic_peak > 0 {
-                        let reclaim_ratio =
-                            (estimated_reclaim_peak as f32 / classic_peak as f32).clamp(0.05, 1.0);
-                        let saved_bytes = classic_peak.saturating_sub(estimated_reclaim_peak);
-                        let saved_pct = (1.0 - reclaim_ratio) * 100.0;
-
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Projected Peak Disk Savings with Reclamation: {:.1}% ({} less disk space required)",
-                                    saved_pct,
-                                    format_bytes(saved_bytes)
-                                ))
-                                .size(FONT_LABEL)
-                                .color(ACCENT_EMERALD),
+                    if let Some(ref plan) = self.plan_report {
+                        ui.columns(4, |cols| {
+                            self.metric_tile(
+                                &mut cols[0],
+                                "Archive (Logical / Phys)",
+                                &format!("{} / {}", short_bytes(plan.archive_logical_bytes), short_bytes(plan.archive_physical_bytes)),
+                                self.theme().text_primary,
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let short_hash = format!("Identity: {}…", &insp.identity[..insp.identity.len().min(14)]);
-                                if ui
-                                    .button(
-                                        RichText::new(short_hash)
-                                            .size(FONT_LABEL)
-                                            .monospace()
-                                            .color(ACCENT_CYAN),
-                                    )
-                                    .on_hover_text(format!(
-                                        "BLAKE3 Identity: {}\nClick to copy full hash to clipboard",
-                                        insp.identity
-                                    ))
-                                    .clicked()
-                                {
-                                    ui.output_mut(|o| o.copied_text = insp.identity.clone());
-                                }
-                            });
+                            self.metric_tile(
+                                &mut cols[1],
+                                "Uncompressed / Expansion",
+                                &format!("{} (+{})", short_bytes(plan.total_uncompressed_bytes), short_bytes(plan.net_expansion_bytes)),
+                                self.theme().text_primary,
+                            );
+                            self.metric_tile(
+                                &mut cols[2],
+                                "Dest Free Space",
+                                &plan.dest_free_bytes.map(short_bytes).unwrap_or_else(|| "--".into()),
+                                ACCENT_CYAN,
+                            );
+                            self.metric_tile(
+                                &mut cols[3],
+                                "Stream-Reclaim Peak",
+                                &short_bytes(plan.peak_stream_reclaim_overhead_bytes),
+                                ACCENT_EMERALD,
+                            );
                         });
+
+                        ui.add_space(8.0);
+                        let max_bar = plan
+                            .peak_standard_overhead_bytes
+                            .max(plan.dest_free_bytes.unwrap_or(1))
+                            .max(1) as f32;
+                        let usable = plan
+                            .dest_free_bytes
+                            .map(|f| f.saturating_sub(plan.recommended_min_free_bytes))
+                            .unwrap_or(u64::MAX);
+                        let draw_budget_bar = |ui: &mut egui::Ui, label: &str, bytes: u64, ok: bool| {
+                            let frac = (bytes as f32 / max_bar).clamp(0.01, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(format!("{}: {}", label, short_bytes(bytes)))
+                                    .fill(if ok { ACCENT_EMERALD } else { ACCENT_AMBER }),
+                            );
+                            ui.add_space(3.0);
+                        };
+                        draw_budget_bar(ui, "Standard Overhead", plan.peak_standard_overhead_bytes, plan.peak_standard_overhead_bytes <= usable);
+                        let entry_best = plan
+                            .entry_order_peaks
+                            .as_ref()
+                            .map(|p| p.offset.min(p.smallest_first).min(p.best_ratio))
+                            .unwrap_or(plan.peak_entry_reclaim_overhead_bytes);
+                        draw_budget_bar(ui, "Entry-Reclaim Peak (best order)", entry_best, entry_best <= usable && plan.same_volume);
+                        draw_budget_bar(ui, "Stream-Reclaim Peak", plan.peak_stream_reclaim_overhead_bytes, plan.peak_stream_reclaim_overhead_bytes <= usable && plan.same_volume);
+
+                        for reason in &plan.reasons {
+                            ui.label(RichText::new(format!("• {}", reason)).size(FONT_LABEL).color(TEXT_MUTED));
+                        }
                     }
+
+                    ui.add_space(6.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let short_hash = format!("Identity: {}…", &insp.identity[..insp.identity.len().min(14)]);
+                        if ui
+                            .button(RichText::new(short_hash).size(FONT_LABEL).monospace().color(ACCENT_CYAN))
+                            .on_hover_text(format!("BLAKE3 Identity: {}\nClick to copy", insp.identity))
+                            .clicked()
+                        {
+                            ui.output_mut(|o| o.copied_text = insp.identity.clone());
+                        }
+                    });
                 });
 
                 // 4. Entry Explorer Table
@@ -1577,10 +2040,10 @@ mod gui_impl {
                                     .set_file_name("entries.csv")
                                     .save_file()
                                 {
-                                    let mut csv = String::from("index,name,is_dir,is_symlink,method,compressed_bytes,uncompressed_bytes,ratio,crc32,offset\n");
+                                    let mut csv = String::from("index,name,is_dir,is_symlink,method,compressed_bytes,uncompressed_bytes,net_expansion,ratio,encrypted,data_descriptor,crc32,offset\n");
                                     for e in &insp.entries {
                                         csv.push_str(&format!(
-                                            "{},\"{}\",{},{},{},{},{},{:.1},0x{:08X},0x{:08X}\n",
+                                            "{},\"{}\",{},{},{},{},{},{},{:.1},{},{},0x{:08X},0x{:08X}\n",
                                             e.index,
                                             e.name.replace('"', "\"\""),
                                             e.is_dir,
@@ -1588,7 +2051,10 @@ mod gui_impl {
                                             e.compression_method.as_str(),
                                             e.compressed_size,
                                             e.uncompressed_size,
+                                            e.uncompressed_size.saturating_sub(e.compressed_size),
                                             e.savings_ratio(),
+                                            e.is_encrypted(),
+                                            e.has_data_descriptor(),
                                             e.crc32,
                                             e.data_offset,
                                         ));
@@ -1608,18 +2074,19 @@ mod gui_impl {
                     ui.add_space(SPACE_XS);
 
                     let avail_width = ui.available_width();
-                    let path_col_width = (avail_width - 530.0).max(200.0);
+                    let path_col_width = (avail_width - 620.0).max(180.0);
 
                     // Table Header with Interactive Sort Buttons
                     ui.horizontal(|ui| {
-                        sort_header_btn(ui, 45.0, "#", EntrySortKey::Index, &mut self.sort_key, &mut self.sort_ascending);
+                        sort_header_btn(ui, 40.0, "#", EntrySortKey::Index, &mut self.sort_key, &mut self.sort_ascending);
                         sort_header_btn(ui, path_col_width, "PATH", EntrySortKey::Path, &mut self.sort_key, &mut self.sort_ascending);
                         sort_header_btn(ui, 75.0, "METHOD", EntrySortKey::Method, &mut self.sort_key, &mut self.sort_ascending);
-                        sort_header_btn(ui, 100.0, "COMPRESSED", EntrySortKey::Compressed, &mut self.sort_key, &mut self.sort_ascending);
-                        sort_header_btn(ui, 105.0, "UNCOMPRESSED", EntrySortKey::Uncompressed, &mut self.sort_key, &mut self.sort_ascending);
-                        sort_header_btn(ui, 65.0, "RATIO", EntrySortKey::Ratio, &mut self.sort_key, &mut self.sort_ascending);
-                        sort_header_btn(ui, 80.0, "CRC-32", EntrySortKey::Crc32, &mut self.sort_key, &mut self.sort_ascending);
-                        sort_header_btn(ui, 60.0, "OFFSET", EntrySortKey::Offset, &mut self.sort_key, &mut self.sort_ascending);
+                        sort_header_btn(ui, 90.0, "COMP", EntrySortKey::Compressed, &mut self.sort_key, &mut self.sort_ascending);
+                        sort_header_btn(ui, 95.0, "UNCOMP", EntrySortKey::Uncompressed, &mut self.sort_key, &mut self.sort_ascending);
+                        sort_header_btn(ui, 85.0, "EXPAND", EntrySortKey::Expansion, &mut self.sort_key, &mut self.sort_ascending);
+                        sort_header_btn(ui, 52.0, "RATIO", EntrySortKey::Ratio, &mut self.sort_key, &mut self.sort_ascending);
+                        ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new("FLAGS").size(FONT_LABEL).strong().color(TEXT_DIM)));
+                        sort_header_btn(ui, 78.0, "CRC-32", EntrySortKey::Crc32, &mut self.sort_key, &mut self.sort_ascending);
                     });
                     ui.separator();
 
@@ -1644,18 +2111,19 @@ mod gui_impl {
 
                     match self.sort_key {
                         EntrySortKey::Index => filtered.sort_by_key(|e| e.index),
-                        EntrySortKey::Path => filtered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                        EntrySortKey::Path => filtered.sort_by_key(|a| a.name.to_lowercase()),
                         EntrySortKey::Method => filtered.sort_by_key(|e| e.compression_method.as_str()),
                         EntrySortKey::Compressed => filtered.sort_by_key(|e| e.compressed_size),
                         EntrySortKey::Uncompressed => filtered.sort_by_key(|e| e.uncompressed_size),
+                        EntrySortKey::Expansion => filtered.sort_by_key(|e| e.uncompressed_size.saturating_sub(e.compressed_size)),
                         EntrySortKey::Ratio => filtered.sort_by(|a, b| a.savings_ratio().partial_cmp(&b.savings_ratio()).unwrap_or(std::cmp::Ordering::Equal)),
                         EntrySortKey::Crc32 => filtered.sort_by_key(|e| e.crc32),
-                        EntrySortKey::Offset => filtered.sort_by_key(|e| e.data_offset),
                     }
                     if !self.sort_ascending {
                         filtered.reverse();
                     }
 
+                    let dest_free_opt = self.plan_report.as_ref().and_then(|p| p.dest_free_bytes);
                     let row_height = 22.0;
                     ScrollArea::vertical()
                         .id_source("entries_scroll")
@@ -1664,17 +2132,22 @@ mod gui_impl {
                             for idx in row_range {
                                 let entry = filtered[idx];
                                 let icon = get_entry_icon(&entry.name, entry.is_dir, entry.is_symlink);
+                                let exceeds_free = dest_free_opt
+                                    .map(|f| !entry.is_dir && entry.uncompressed_size > f)
+                                    .unwrap_or(false);
                                 ui.horizontal(|ui| {
                                     let row_rect = egui::Rect::from_min_size(
                                         ui.cursor().min,
                                         Vec2::new(ui.available_width(), row_height),
                                     );
-                                    if ui.rect_contains_pointer(row_rect) {
+                                    if exceeds_free {
+                                        ui.painter().rect_filled(row_rect, Rounding::same(3.0), ACCENT_ROSE.gamma_multiply(0.12));
+                                    } else if ui.rect_contains_pointer(row_rect) {
                                         ui.painter().rect_filled(row_rect, Rounding::same(3.0), CARD_ELEVATED);
                                     }
 
                                     ui.add_sized(
-                                        [45.0, row_height],
+                                        [40.0, row_height],
                                         egui::Label::new(
                                             RichText::new(format!("{}", entry.index))
                                                 .size(FONT_LABEL)
@@ -1683,17 +2156,15 @@ mod gui_impl {
                                         ),
                                     );
                                     let max_chars = ((path_col_width / 7.2) as usize).max(18);
-                                    let display_name = if entry.name.len() > max_chars {
-                                        format!("{} …{}", icon, &entry.name[entry.name.len().saturating_sub(max_chars - 3)..])
-                                    } else {
-                                        format!("{} {}", icon, entry.name)
-                                    };
+                                    let display_name = format!("{} {}", icon, truncate_name_safe(&entry.name, max_chars.saturating_sub(2)));
                                     ui.add_sized(
                                         [path_col_width, row_height],
                                         egui::Label::new(
                                             RichText::new(display_name).size(FONT_LABEL).color(
                                                 if entry.is_dir {
                                                     ACCENT_CYAN
+                                                } else if exceeds_free {
+                                                    ACCENT_AMBER
                                                 } else {
                                                     TEXT_PRIMARY
                                                 },
@@ -1704,7 +2175,9 @@ mod gui_impl {
 
                                     let method_color = match entry.compression_method {
                                         CompressionMethod::Stored => ACCENT_EMERALD,
-                                        CompressionMethod::Deflated => ACCENT_INDIGO,
+                                        CompressionMethod::Deflated | CompressionMethod::Deflate64 => ACCENT_INDIGO,
+                                        CompressionMethod::BZip2 => ACCENT_AMBER,
+                                        CompressionMethod::Zstd => ACCENT_CYAN,
                                         CompressionMethod::Unsupported(_) => ACCENT_ROSE,
                                     };
                                     ui.add_sized(
@@ -1716,7 +2189,7 @@ mod gui_impl {
                                         ),
                                     );
                                     ui.add_sized(
-                                        [100.0, row_height],
+                                        [90.0, row_height],
                                         egui::Label::new(
                                             RichText::new(short_bytes(entry.compressed_size))
                                                 .size(FONT_LABEL)
@@ -1725,16 +2198,26 @@ mod gui_impl {
                                         ),
                                     );
                                     ui.add_sized(
-                                        [105.0, row_height],
+                                        [95.0, row_height],
                                         egui::Label::new(
                                             RichText::new(short_bytes(entry.uncompressed_size))
                                                 .size(FONT_LABEL)
                                                 .monospace()
-                                                .color(TEXT_PRIMARY),
+                                                .color(if exceeds_free { ACCENT_AMBER } else { TEXT_PRIMARY }),
+                                        ),
+                                    );
+                                    let exp = entry.uncompressed_size.saturating_sub(entry.compressed_size);
+                                    ui.add_sized(
+                                        [85.0, row_height],
+                                        egui::Label::new(
+                                            RichText::new(short_bytes(exp))
+                                                .size(FONT_LABEL)
+                                                .monospace()
+                                                .color(if exp > 0 { TEXT_MUTED } else { TEXT_DIM }),
                                         ),
                                     );
                                     ui.add_sized(
-                                        [65.0, row_height],
+                                        [52.0, row_height],
                                         egui::Label::new(
                                             RichText::new(format!("{:.0}%", entry.savings_ratio()))
                                                 .size(FONT_LABEL)
@@ -1742,19 +2225,29 @@ mod gui_impl {
                                                 .color(TEXT_MUTED),
                                         ),
                                     );
+                                    let mut flags = Vec::new();
+                                    if entry.is_encrypted() {
+                                        flags.push("ENC");
+                                    }
+                                    if entry.has_data_descriptor() {
+                                        flags.push("DD");
+                                    }
+                                    if !entry.compression_method.is_supported_in_build() {
+                                        flags.push("!UNSUPP");
+                                    }
+                                    let flags_s = if flags.is_empty() { "-".to_string() } else { flags.join(" ") };
                                     ui.add_sized(
-                                        [80.0, row_height],
+                                        [70.0, row_height],
                                         egui::Label::new(
-                                            RichText::new(format!("0x{:08X}", entry.crc32))
-                                                .size(FONT_LABEL)
-                                                .monospace()
-                                                .color(TEXT_DIM),
+                                            RichText::new(flags_s)
+                                                .size(10.5)
+                                                .color(if flags.is_empty() { TEXT_DIM } else { ACCENT_ROSE }),
                                         ),
                                     );
                                     ui.add_sized(
-                                        [60.0, row_height],
+                                        [78.0, row_height],
                                         egui::Label::new(
-                                            RichText::new(format!("0x{:08X}", entry.data_offset))
+                                            RichText::new(format!("0x{:08X}", entry.crc32))
                                                 .size(FONT_LABEL)
                                                 .monospace()
                                                 .color(TEXT_DIM),
@@ -1912,6 +2405,15 @@ mod gui_impl {
                         &mut self.resume_reclaim,
                         RichText::new("Reclaim Archive on Resume").color(ACCENT_EMERALD),
                     );
+                    ui.add_space(12.0);
+                    ui.add_enabled_ui(self.resume_reclaim, |ui| {
+                        ui.checkbox(
+                            &mut self.resume_stream_reclaim,
+                            RichText::new("Mid-Entry Stream Reclaim").color(ACCENT_AMBER),
+                        );
+                    });
+                    ui.add_space(12.0);
+                    ui.checkbox(&mut self.allow_sleep, "Allow OS Sleep");
                 });
             });
 
@@ -2616,6 +3118,19 @@ mod gui_impl {
         }
     }
 
+    fn truncate_name_safe(name: &str, max_chars: usize) -> String {
+        let count = name.chars().count();
+        if count <= max_chars {
+            return name.to_string();
+        }
+        if max_chars <= 1 {
+            return name.chars().take(max_chars).collect();
+        }
+        let keep = max_chars - 1;
+        let tail: String = name.chars().skip(count - keep).collect();
+        format!("…{}", tail)
+    }
+
     fn short_bytes(bytes: u64) -> String {
         const KB: u64 = 1024;
         const MB: u64 = KB * 1024;
@@ -2633,6 +3148,7 @@ mod gui_impl {
 
     /// Ensures X11 / xkbcommon uses a UTF-8 locale when the OS sets a bare locale like `en_IN`
     /// (which `/usr/share/X11/locale/locale.alias` maps to `iso8859-1/Compose`).
+    #[cfg(target_os = "linux")]
     fn ensure_utf8_xkb_locale() {
         for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
             if let Ok(val) = std::env::var(var) {
@@ -2651,6 +3167,7 @@ mod gui_impl {
     }
 
     pub fn launch(initial_archive: Option<PathBuf>) -> Result<()> {
+        #[cfg(target_os = "linux")]
         ensure_utf8_xkb_locale();
 
         let native_options = eframe::NativeOptions {

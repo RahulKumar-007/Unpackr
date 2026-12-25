@@ -29,11 +29,28 @@ impl JobId {
     }
 }
 
+/// Returns the user's home directory, checking `HOME` first and falling back
+/// to `USERPROFILE` on Windows.
+pub fn unpackr_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            if !profile.is_empty() {
+                return Some(PathBuf::from(profile));
+            }
+        }
+    }
+    None
+}
+
 /// Returns the default global directory for storing Unpackr job state: `~/.unpackr/jobs`
 pub fn global_jobs_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join(".unpackr").join("jobs"))
+    unpackr_home_dir().map(|home| home.join(".unpackr").join("jobs"))
 }
 
 use crate::state::manifest::ExtractionManifest;

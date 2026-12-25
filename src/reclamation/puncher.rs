@@ -46,72 +46,59 @@ pub struct ArchiveHolePuncher {
     central_directory_offset: u64,
     block_size: u64,
     total_reclaimed_bytes: u64,
+    #[cfg(windows)]
+    sparse_initialized: bool,
 }
 
 impl ArchiveHolePuncher {
     pub fn new(file: File, archive_size: u64, central_directory_offset: u64) -> Self {
+        Self::with_block_size(file, archive_size, central_directory_offset, DEFAULT_BLOCK_SIZE)
+    }
+
+    pub fn with_block_size(
+        file: File,
+        archive_size: u64,
+        central_directory_offset: u64,
+        block_size: u64,
+    ) -> Self {
         Self {
             file,
             archive_size,
             central_directory_offset,
-            block_size: DEFAULT_BLOCK_SIZE,
+            block_size: block_size.max(1),
             total_reclaimed_bytes: 0,
+            #[cfg(windows)]
+            sparse_initialized: false,
         }
     }
 
-    /// Punches an inward block-aligned hole in the archive for the given entry's compressed data.
-    /// Returns the number of bytes reclaimed (0 if entry fits within a sub-block boundary).
-    pub fn punch_entry(&mut self, entry: &ZipEntryMetadata) -> Result<u64, ReclamationError> {
-        if entry.is_dir || entry.compressed_size == 0 {
-            return Ok(0);
-        }
+    pub fn block_size(&self) -> u64 {
+        self.block_size
+    }
 
-        let range = match compute_inward_reclaim_range(
-            entry.data_offset,
-            entry.compressed_size,
-            self.block_size,
-        ) {
-            Some(r) => r,
-            None => return Ok(0),
-        };
-
-        let (offset, length) = range;
-
-        // Safety Barrier 1: Must never punch before entry's data offset
-        if offset < entry.data_offset {
-            return Err(ReclamationError::SafetyBoundaryViolation {
-                start: offset,
-                end: offset + length,
-            });
-        }
-
-        // Safety Barrier 2: Must never punch past entry's compressed data
-        let entry_end = entry.data_offset + entry.compressed_size;
-        if offset + length > entry_end {
-            return Err(ReclamationError::SafetyBoundaryViolation {
-                start: offset,
-                end: offset + length,
-            });
-        }
-
-        // Safety Barrier 3: Must never punch into Central Directory or EOCD
-        if offset + length > self.central_directory_offset {
-            return Err(ReclamationError::CentralDirectoryViolation {
-                offset: offset + length,
-            });
-        }
-
+    /// Executes the platform hole-punch operation on an already-validated range `[offset, offset + length)`.
+    fn execute_hole_punch(&mut self, offset: u64, length: u64) -> Result<(), ReclamationError> {
         // Execute fallocate punch hole syscall on Linux
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
+            let end = offset.checked_add(length).ok_or(ReclamationError::SafetyBoundaryViolation {
+                start: offset,
+                end: u64::MAX,
+            })?;
+            let off_t = libc::off_t::try_from(offset).map_err(|_| {
+                ReclamationError::SafetyBoundaryViolation { start: offset, end }
+            })?;
+            let len_t = libc::off_t::try_from(length).map_err(|_| {
+                ReclamationError::SafetyBoundaryViolation { start: offset, end }
+            })?;
             let fd = self.file.as_raw_fd();
             let ret = unsafe {
                 libc::fallocate(
                     fd,
                     libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                    offset as libc::off_t,
-                    length as libc::off_t,
+                    off_t,
+                    len_t,
                 )
             };
 
@@ -126,13 +113,126 @@ impl ArchiveHolePuncher {
             }
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         {
+            use crate::reclamation::win_fs;
+            if !self.sparse_initialized {
+                if let Err(err) = win_fs::set_sparse(&self.file) {
+                    if win_fs::is_unsupported_sparse_error(&err) {
+                        return Err(ReclamationError::UnsupportedFilesystem);
+                    }
+                    return Err(ReclamationError::Io(err));
+                }
+                self.sparse_initialized = true;
+            }
+
+            if let Err(err) = win_fs::punch_zero_data(&self.file, offset, length) {
+                if win_fs::is_unsupported_sparse_error(&err) {
+                    return Err(ReclamationError::UnsupportedFilesystem);
+                }
+                return Err(ReclamationError::Io(err));
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = (offset, length);
             return Err(ReclamationError::UnsupportedPlatform);
         }
 
-        self.total_reclaimed_bytes += length;
-        Ok(length)
+        Ok(())
+    }
+
+    /// Punches an inward block-aligned sub-range for safe progressive mid-entry reclamation.
+    ///
+    /// Strictly validates:
+    /// 1. `safe_entry_start <= safe_entry_end`
+    /// 2. `safe_entry_end <= self.central_directory_offset`
+    /// 3. `start >= safe_entry_start` and `end <= safe_entry_end`
+    ///
+    /// Returns `Ok((bytes_punched, next_safe_cursor))`:
+    /// - If `end <= start` or no full `self.block_size`-aligned block fits within `[start, end)`,
+    ///   returns `Ok((0, start))`.
+    /// - Otherwise punches `[r_start, r_end)` and returns `Ok((r_end - r_start, r_end))`, so
+    ///   passing `next_safe_cursor` as `start` on the next call yields contiguous, non-overlapping,
+    ///   full-chunk punches with zero gaps or double-counting.
+    pub fn punch_range_bounded(
+        &mut self,
+        start: u64,
+        end: u64,
+        safe_entry_start: u64,
+        safe_entry_end: u64,
+    ) -> Result<(u64, u64), ReclamationError> {
+        if safe_entry_start > safe_entry_end {
+            return Err(ReclamationError::SafetyBoundaryViolation {
+                start: safe_entry_start,
+                end: safe_entry_end,
+            });
+        }
+
+        // Safety Barrier 3 (entry envelope): Must never approach Central Directory or EOCD
+        if safe_entry_end > self.central_directory_offset {
+            return Err(ReclamationError::CentralDirectoryViolation {
+                offset: safe_entry_end,
+            });
+        }
+
+        // Safety Barriers 1 & 2 (requested window): Must lie strictly within entry bounds
+        if start < safe_entry_start || end > safe_entry_end {
+            return Err(ReclamationError::SafetyBoundaryViolation { start, end });
+        }
+
+        if end <= start {
+            return Ok((0, start));
+        }
+
+        let sub_len = end - start;
+        let (r_start, length) = match compute_inward_reclaim_range(start, sub_len, self.block_size)
+        {
+            Some(r) => r,
+            None => return Ok((0, start)),
+        };
+
+        let r_end = r_start
+            .checked_add(length)
+            .ok_or(ReclamationError::SafetyBoundaryViolation {
+                start: r_start,
+                end,
+            })?;
+
+        if r_start < start || r_start < safe_entry_start || r_end > end || r_end > safe_entry_end {
+            return Err(ReclamationError::SafetyBoundaryViolation {
+                start: r_start,
+                end: r_end,
+            });
+        }
+
+        if r_end > self.central_directory_offset {
+            return Err(ReclamationError::CentralDirectoryViolation { offset: r_end });
+        }
+
+        self.execute_hole_punch(r_start, length)?;
+        self.total_reclaimed_bytes = self.total_reclaimed_bytes.saturating_add(length);
+        Ok((length, r_end))
+    }
+
+    /// Punches an inward block-aligned hole in the archive for the given entry's compressed data.
+    /// Returns the number of bytes reclaimed (0 if entry fits within a sub-block boundary).
+    pub fn punch_entry(&mut self, entry: &ZipEntryMetadata) -> Result<u64, ReclamationError> {
+        if entry.is_dir || entry.compressed_size == 0 {
+            return Ok(0);
+        }
+
+        let entry_end = entry
+            .data_offset
+            .checked_add(entry.compressed_size)
+            .ok_or(ReclamationError::SafetyBoundaryViolation {
+                start: entry.data_offset,
+                end: u64::MAX,
+            })?;
+
+        self.punch_range_bounded(entry.data_offset, entry_end, entry.data_offset, entry_end)
+            .map(|(reclaimed, _)| reclaimed)
     }
 
     pub fn total_reclaimed_bytes(&self) -> u64 {
@@ -190,5 +290,142 @@ mod tests {
             compute_inward_reclaim_range(100, 1048576, 4096),
             Some((4096, 1044480))
         );
+
+        // Zip64 200 GiB+ range with 64 KiB NTFS sparse granularity
+        let base_200g: u64 = 200 * 1024 * 1024 * 1024 + 123;
+        let len_70g: u64 = 70 * 1024 * 1024 * 1024;
+        let bs = 65_536;
+        let (rs, rl) = compute_inward_reclaim_range(base_200g, len_70g, bs).unwrap();
+        assert_eq!(rs % bs, 0);
+        assert_eq!(rl % bs, 0);
+        assert!(rs >= base_200g);
+        assert!(rs + rl <= base_200g + len_70g);
+        assert!(base_200g + len_70g - (rs + rl) < bs);
+        assert!(rs - base_200g < bs);
+
+        // Overflow safety
+        assert_eq!(compute_inward_reclaim_range(u64::MAX - 10, 20, 4096), None);
+    }
+
+    #[test]
+    fn test_punch_range_bounded_progressive_and_barriers() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use tempfile::NamedTempFile;
+
+        let bs: u64 = 65_536;
+        // Simulated file layout:
+        // [0, 100)            -> LFH header (must stay intact)
+        // [100, 524_400)      -> entry compressed data (524_300 B, unaligned start & end)
+        // [524_400, 589_824)  -> simulated Central Directory + EOCD (must stay intact)
+        let entry_start: u64 = 100;
+        let entry_end: u64 = 524_400;
+        let cd_offset: u64 = entry_end;
+        let total_size: u64 = 589_824; // exact 9 × 64 KiB so GetCompressedFileSizeW has no tail rounding
+
+        let mut tmp = NamedTempFile::new().unwrap();
+        let pattern: Vec<u8> = (0..total_size as usize)
+            .map(|i| ((i.wrapping_mul(37) % 251) as u8) | 1)
+            .collect();
+        tmp.write_all(&pattern).unwrap();
+        tmp.flush().unwrap();
+
+        let path = tmp.path().to_path_buf();
+        let before = crate::reclamation::get_physical_allocated_bytes(&path).unwrap();
+
+        let mut puncher =
+            ArchiveHolePuncher::with_block_size(tmp.reopen().unwrap(), total_size, cd_offset, bs);
+        assert_eq!(puncher.block_size(), bs);
+
+        // Barrier checks must fail without touching file
+        assert!(matches!(
+            puncher.punch_range_bounded(99, 200_000, entry_start, entry_end),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+        assert!(matches!(
+            puncher.punch_range_bounded(entry_start, entry_end + 1, entry_start, entry_end),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+        assert!(matches!(
+            puncher.punch_range_bounded(entry_start, cd_offset, entry_start, cd_offset + 1),
+            Err(ReclamationError::CentralDirectoryViolation { .. })
+        ));
+        assert!(matches!(
+            puncher.punch_range_bounded(entry_start, entry_start, 200, 100),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+
+        // Progressive steps across the entry:
+        let mut cursor = entry_start;
+
+        // Step 1: end <= start -> no-op
+        assert_eq!(
+            puncher
+                .punch_range_bounded(cursor, cursor, entry_start, entry_end)
+                .unwrap(),
+            (0, cursor)
+        );
+
+        // Step 2: advance to 100_000 -> no full 64 KiB chunk inside [100, 100_000)
+        // since ceil(100/65536)=65536 and floor(100_000/65536)=65536
+        let (reclaimed, next) = puncher
+            .punch_range_bounded(cursor, 100_000, entry_start, entry_end)
+            .unwrap();
+        assert_eq!((reclaimed, next), (0, entry_start));
+        cursor = next;
+
+        // Step 3: advance to 250_000 -> punches [65_536, 196_608) = 131_072 B (2×64 KiB)
+        let (reclaimed, next) = puncher
+            .punch_range_bounded(cursor, 250_000, entry_start, entry_end)
+            .unwrap();
+        assert_eq!(reclaimed, 131_072);
+        assert_eq!(next, 196_608);
+        cursor = next;
+
+        // Step 4: advance slightly to 210_000 -> no new full 64 KiB chunk
+        let (reclaimed, next) = puncher
+            .punch_range_bounded(cursor, 210_000, entry_start, entry_end)
+            .unwrap();
+        assert_eq!((reclaimed, next), (0, 196_608));
+        cursor = next;
+
+        // Step 5: verify unread tail [196_608, entry_end) and header [0, 65_536) are intact mid-stream!
+        {
+            let mut reader = tmp.reopen().unwrap();
+            let mut buf = vec![0u8; total_size as usize];
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            reader.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf[..65_536], &pattern[..65_536]);
+            assert!(buf[65_536..196_608].iter().all(|&b| b == 0));
+            assert_eq!(&buf[196_608..], &pattern[196_608..]);
+        }
+
+        // Step 6: finish entry up to entry_end (524_400) -> punches [196_608, 524_288) = 327_680 B (5×64 KiB)
+        let (reclaimed, next) = puncher
+            .punch_range_bounded(cursor, entry_end, entry_start, entry_end)
+            .unwrap();
+        assert_eq!(reclaimed, 327_680);
+        assert_eq!(next, 524_288);
+        assert_eq!(puncher.total_reclaimed_bytes(), 458_752); // 7 × 65_536
+
+        drop(puncher);
+
+        // Physical allocation on disk must have dropped by exact 458,752 B on NTFS/Linux sparse FS
+        let after = crate::reclamation::get_physical_allocated_bytes(&path).unwrap();
+        assert_eq!(
+            before.saturating_sub(after),
+            458_752,
+            "expected exact 7×64 KiB freed (before={}, after={})",
+            before,
+            after
+        );
+
+        // Final integrity check: header edge, trailing edge, and CD/EOCD completely intact
+        let mut reader = tmp.reopen().unwrap();
+        let mut buf = vec![0u8; total_size as usize];
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[..65_536], &pattern[..65_536]);
+        assert!(buf[65_536..524_288].iter().all(|&b| b == 0));
+        assert_eq!(&buf[524_288..], &pattern[524_288..]);
     }
 }

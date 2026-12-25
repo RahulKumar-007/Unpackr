@@ -84,10 +84,21 @@ fn test_thousand_entries_deep_hierarchy_stress() {
     // 3. Verify counts
     assert_eq!(summary.extracted_files, total_files);
     assert_eq!(summary.created_directories, total_dirs);
-    assert!(
-        summary.reclaimed_archive_bytes > 0,
-        "Expected multi-block entries to be reclaimed"
-    );
+    // On NTFS (64 KiB sparse chunk granularity), entries <= 32 KiB cannot yield full aligned
+    // sparse chunks, so reclaimed_archive_bytes is accurately 0 instead of over-reporting 4 KiB holes.
+    let granularity = unpackr::reclamation::get_sparse_granularity(&archive_path);
+    if granularity <= 16_384 {
+        assert!(
+            summary.reclaimed_archive_bytes > 0,
+            "Expected multi-block entries to be reclaimed"
+        );
+    } else {
+        assert_eq!(
+            summary.reclaimed_archive_bytes, 0,
+            "Expected sub-granularity entries (<=32 KiB) to report 0 reclaimed bytes on {} B sparse granularity",
+            granularity
+        );
+    }
 
     // 4. Verify Manifest State
     let manifest_path = dest_dir.join(".unpackr/manifest.json");

@@ -24,10 +24,12 @@ pub enum PathSecurityError {
 }
 
 /// Checks if a path component is a reserved Windows device name (e.g. CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+/// Handles trailing dots/spaces that Windows silently strips when resolving filenames (e.g. `CON .txt`, `nul.`).
 pub fn is_windows_reserved_device_name(segment: &str) -> bool {
-    let base = match segment.split_once('.') {
-        Some((stem, _)) => stem,
-        None => segment,
+    let trimmed = segment.trim_end_matches(['.', ' ']);
+    let base = match trimmed.split_once('.') {
+        Some((stem, _)) => stem.trim_end_matches(' '),
+        None => trimmed,
     };
     let upper = base.to_ascii_uppercase();
     matches!(
@@ -76,7 +78,10 @@ pub fn sanitize_entry_path(raw_path: &str) -> Result<PathBuf, PathSecurityError>
     }
 
     // Check for colons (Alternate Data Streams or Windows device access e.g. "foo:stream")
-    if raw_path.contains(':') {
+    // and characters forbidden in Windows filenames (`<`, `>`, `"`, `|`, `?`, `*`, control chars).
+    if raw_path.chars().any(|c| {
+        matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20
+    }) {
         return Err(PathSecurityError::InvalidCharacters(raw_path.to_string()));
     }
 
@@ -95,8 +100,8 @@ pub fn sanitize_entry_path(raw_path: &str) -> Result<PathBuf, PathSecurityError>
             Component::Normal(seg) => {
                 let seg_str = seg.to_string_lossy();
 
-                // Prevent access to internal state directory
-                if seg_str == ".unpackr" {
+                // Prevent access to internal state directory (case-insensitive for NTFS/APFS)
+                if seg_str.eq_ignore_ascii_case(".unpackr") {
                     return Err(PathSecurityError::ReservedPath(raw_path.to_string()));
                 }
 
@@ -160,7 +165,17 @@ pub fn check_symlink_traversal(
         if let Component::Normal(seg) = comp {
             current.push(seg);
             if let Ok(meta) = std::fs::symlink_metadata(&current) {
-                if meta.file_type().is_symlink() {
+                let is_link = meta.file_type().is_symlink();
+                #[cfg(windows)]
+                let is_reparse_point = {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                };
+                #[cfg(not(windows))]
+                let is_reparse_point = false;
+
+                if is_link || is_reparse_point {
                     return Err(PathSecurityError::SymlinkTraversal(
                         current.to_string_lossy().to_string(),
                     ));
@@ -338,6 +353,91 @@ mod tests {
     }
 
     #[test]
+    fn test_windows_illegal_characters_and_case_insensitive_reserved() {
+        for bad in [
+            "foo<bar.txt",
+            "foo>bar.txt",
+            "foo\"bar.txt",
+            "foo|bar.txt",
+            "foo?bar.txt",
+            "foo*bar.txt",
+            "foo\x07bar.txt",
+        ] {
+            assert!(
+                matches!(
+                    sanitize_entry_path(bad),
+                    Err(PathSecurityError::InvalidCharacters(_))
+                ),
+                "Expected InvalidCharacters for {:?}",
+                bad
+            );
+        }
+
+        assert!(matches!(
+            sanitize_entry_path(".UNPACKR/manifest.json"),
+            Err(PathSecurityError::ReservedPath(_))
+        ));
+        assert!(matches!(
+            sanitize_entry_path("dir/.Unpackr/evil.txt"),
+            Err(PathSecurityError::ReservedPath(_))
+        ));
+
+        for dev in ["CON .txt", "nul.", "COM1   ", "dir/prn. "] {
+            assert!(
+                matches!(
+                    sanitize_entry_path(dev),
+                    Err(PathSecurityError::ReservedDeviceName(_))
+                ),
+                "Expected ReservedDeviceName for {:?}",
+                dev
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_junction_traversal_detection() {
+        let temp = tempdir().unwrap();
+        let dest = temp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+
+        let junction_path = dest.join("evil_junction");
+        let output = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction_path.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .output()
+            .expect("Failed to invoke cmd mklink /J");
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if stderr.contains("Access is denied") || stdout.contains("Access is denied") {
+                eprintln!(
+                    "Skipping test_windows_junction_traversal_detection: mklink /J denied in unprivileged environment"
+                );
+                return;
+            }
+            panic!(
+                "mklink /J failed (status {:?}): stdout={} stderr={}",
+                output.status.code(),
+                stdout.trim(),
+                stderr.trim()
+            );
+        }
+
+        let entry_path = PathBuf::from("evil_junction/secret.txt");
+        let res = check_symlink_traversal(&dest, &entry_path);
+        assert!(matches!(res, Err(PathSecurityError::SymlinkTraversal(_))));
+    }
+
+    #[test]
     fn test_symlink_traversal_detection() {
         let temp = tempdir().unwrap();
         let dest = temp.path().join("dest");
@@ -347,12 +447,10 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
 
         // Create a symlink: dest/evil_link -> outside
-        let symlink_path = dest.join("evil_link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, &symlink_path).unwrap();
-
         #[cfg(unix)]
         {
+            let symlink_path = dest.join("evil_link");
+            std::os::unix::fs::symlink(&outside, &symlink_path).unwrap();
             let entry_path = PathBuf::from("evil_link/secret.txt");
             let res = check_symlink_traversal(&dest, &entry_path);
             assert!(matches!(res, Err(PathSecurityError::SymlinkTraversal(_))));

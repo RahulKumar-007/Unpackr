@@ -189,6 +189,7 @@ All subcommands support single-letter shortcuts:
 | **`ui`** | `gui` | Launch the modern minimalist native desktop GUI (default if no subcommand given) |
 | **`extract`** | `x` | Extract archive with streaming verification and optional storage reclamation |
 | **`inspect`** | `i` | Inspect archive Central Directory, offsets, and safety without extracting |
+| **`plan`** | `p` | Strictly read-only pre-flight space feasibility, codec check, and recommended command |
 | **`resume`** | `r` | Resume an interrupted or crashed extraction job |
 | **`status`** | `s` | Display current progress, verified counts, and disk savings for a job |
 | **`verify`** | `v` | Audit extracted files on disk against recorded manifest CRC-32 checksums |
@@ -199,11 +200,23 @@ All subcommands support single-letter shortcuts:
 ### Key Flags for `unpackr extract`
 
 - `-r, --reclaim-archive`: Enable progressive in-place storage reclamation.
+- `--stream-reclaim`: Opt-in mid-entry progressive hole punching for very large entries (requires `--reclaim-archive`; destructive before entry CRC-32 completes).
+- `--stream-reclaim-interval <SIZE>`: Interval between mid-entry punches (default: `32MiB`).
+- `--min-free-space, --min-free-bytes <SIZE>`: Hard minimum free disk space floor (e.g. `5GiB`, `5GB`, or raw bytes).
+- `--max-disk-overhead <SIZE>`: Maximum allowed net free-space drop (e.g. `20GiB`).
+- `--io-buffer-size <SIZE>`: Streaming I/O buffer size (clamped `64KiB..=64MiB`, default: `4MiB`).
+- `--entry-order <ORDER>`: Scheduling order (`offset` [default], `smallest-first`, `best-ratio`).
+- `--delete-archive-after-verify`: Run full post-extraction CRC-32 verification and delete the source archive only on 0 failures and 0 skipped entries.
+- `--allow-sleep`: Allow OS sleep during long extractions (by default sleep is inhibited on Windows).
+- `-y, --yes`: Skip interactive confirmation prompt for destructive reclamation modes.
+- `--progress-json`: Stream throttled JSONL progress events (plus final `complete` event) to stdout.
 - `-c, --collision <POLICY>`: Conflict policy (`fail` [default], `skip`, `overwrite`, `rename`).
 - `-s, --no-sparse`: Disable automatic sparse zero-block hole detection.
 - `-m, --max-ratio <FLOAT>`: Maximum allowed compression expansion ratio (default: `100.0`).
 - `--max-total-size <BYTES>` / `--max-file-size <BYTES>`: DoS size limits.
 - `-j, --json`: Machine-readable JSON summary output.
+
+Supported codecs (feature-gated, all enabled by default): `Stored` (0), `Deflate` (8), `Deflate64` (9), `BZip2` (12), and multi-frame `Zstd` (93). Build with `--no-default-features` for a lean `Stored`+`Deflate` CLI.
 
 ---
 

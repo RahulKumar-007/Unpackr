@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,11 +8,59 @@ use std::time::{Duration, Instant};
 use crate::archive::{EntryState, ZipInspector};
 use crate::extraction::collision::CollisionPolicy;
 use crate::extraction::error::ExtractionError;
-use crate::extraction::worker::{EntryWorker, WorkerResult};
-use crate::reclamation::{get_physical_allocated_bytes, ArchiveHolePuncher};
+use crate::extraction::worker::{
+    check_disk_space_guardrails, clamp_io_buffer_bytes, AsyncPunchWorker, EntryWorker,
+    StreamReclaimContext, WorkerResult, DEFAULT_IO_BUFFER_BYTES,
+    DEFAULT_STREAM_RECLAIM_INTERVAL_BYTES, DEFAULT_STREAM_SAFETY_MARGIN_BYTES,
+};
+use crate::reclamation::{
+    check_reclaim_writable, get_free_disk_bytes, get_physical_allocated_bytes,
+    get_sparse_granularity, open_sequential_read, ArchiveHolePuncher, SleepGuard,
+};
 use crate::state::job::{find_manifest_for_job, global_jobs_dir, JobId};
 use crate::state::manifest::ExtractionManifest;
 use crate::state::tracker::StateTracker;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+pub enum EntryOrder {
+    /// Process entries in ascending archive byte offset order (best sequential I/O).
+    #[default]
+    Offset,
+    /// Process directories first, then smallest uncompressed files first.
+    SmallestFirst,
+    /// Process directories first, then highest compressed/uncompressed ratio first
+    /// (reclaims the most bytes per byte written, lowering entry-level peak overhead).
+    BestRatio,
+}
+
+/// Returns a cloned entry list sorted according to `order`.
+pub fn sort_entries_by_order(
+    entries: &[crate::archive::ZipEntryMetadata],
+    order: EntryOrder,
+) -> Vec<crate::archive::ZipEntryMetadata> {
+    let mut sorted = entries.to_vec();
+    match order {
+        EntryOrder::Offset => {
+            sorted.sort_by_key(|e| (e.data_offset, e.index));
+        }
+        EntryOrder::SmallestFirst => {
+            sorted.sort_by_key(|e| (!e.is_dir, e.uncompressed_size, e.data_offset, e.index));
+        }
+        EntryOrder::BestRatio => {
+            sorted.sort_by(|a, b| {
+                (!a.is_dir)
+                    .cmp(&(!b.is_dir))
+                    .then_with(|| {
+                        let ra = a.compressed_size as f64 / a.uncompressed_size.max(1) as f64;
+                        let rb = b.compressed_size as f64 / b.uncompressed_size.max(1) as f64;
+                        rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| (a.data_offset, a.index).cmp(&(b.data_offset, b.index)))
+            });
+        }
+    }
+    sorted
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractionOptions {
@@ -31,6 +78,30 @@ pub struct ExtractionOptions {
     pub max_file_size: Option<u64>,
     #[serde(default)]
     pub max_entries: Option<usize>,
+    #[serde(default)]
+    pub stream_reclaim: bool,
+    #[serde(default)]
+    pub min_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_disk_overhead: Option<u64>,
+    #[serde(default = "default_stream_reclaim_interval")]
+    pub stream_reclaim_interval_bytes: u64,
+    #[serde(default = "default_io_buffer_bytes")]
+    pub io_buffer_bytes: usize,
+    #[serde(default)]
+    pub allow_sleep: bool,
+    #[serde(default)]
+    pub delete_archive_after_verify: bool,
+    #[serde(default)]
+    pub entry_order: EntryOrder,
+}
+
+fn default_stream_reclaim_interval() -> u64 {
+    DEFAULT_STREAM_RECLAIM_INTERVAL_BYTES
+}
+
+fn default_io_buffer_bytes() -> usize {
+    DEFAULT_IO_BUFFER_BYTES
 }
 
 pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
@@ -49,6 +120,14 @@ impl Default for ExtractionOptions {
             max_total_size: None,
             max_file_size: None,
             max_entries: Some(DEFAULT_MAX_ENTRIES),
+            stream_reclaim: false,
+            min_free_bytes: None,
+            max_disk_overhead: None,
+            stream_reclaim_interval_bytes: DEFAULT_STREAM_RECLAIM_INTERVAL_BYTES,
+            io_buffer_bytes: DEFAULT_IO_BUFFER_BYTES,
+            allow_sleep: false,
+            delete_archive_after_verify: false,
+            entry_order: EntryOrder::Offset,
         }
     }
 }
@@ -71,6 +150,22 @@ pub struct ResumeOptions {
     pub max_file_size: Option<u64>,
     #[serde(default)]
     pub max_entries: Option<usize>,
+    #[serde(default)]
+    pub stream_reclaim: bool,
+    #[serde(default)]
+    pub min_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_disk_overhead: Option<u64>,
+    #[serde(default = "default_stream_reclaim_interval")]
+    pub stream_reclaim_interval_bytes: u64,
+    #[serde(default = "default_io_buffer_bytes")]
+    pub io_buffer_bytes: usize,
+    #[serde(default)]
+    pub allow_sleep: bool,
+    #[serde(default)]
+    pub delete_archive_after_verify: bool,
+    #[serde(default)]
+    pub entry_order: EntryOrder,
 }
 
 impl Default for ResumeOptions {
@@ -89,6 +184,14 @@ impl Default for ResumeOptions {
             max_total_size: None,
             max_file_size: None,
             max_entries: None,
+            stream_reclaim: false,
+            min_free_bytes: None,
+            max_disk_overhead: None,
+            stream_reclaim_interval_bytes: DEFAULT_STREAM_RECLAIM_INTERVAL_BYTES,
+            io_buffer_bytes: DEFAULT_IO_BUFFER_BYTES,
+            allow_sleep: false,
+            delete_archive_after_verify: false,
+            entry_order: EntryOrder::Offset,
         }
     }
 }
@@ -109,6 +212,22 @@ pub struct ExtractionSummary {
     pub peak_disk_footprint_bytes: u64,
     pub throughput_mb_per_sec: f64,
     pub duration: Duration,
+    #[serde(default)]
+    pub baseline_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub min_free_bytes_observed: Option<u64>,
+    #[serde(default)]
+    pub final_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub peak_net_overhead_bytes: Option<u64>,
+    #[serde(default)]
+    pub final_archive_physical_bytes: Option<u64>,
+    #[serde(default)]
+    pub elapsed_secs: f64,
+    #[serde(default)]
+    pub archive_deleted: bool,
+    #[serde(default)]
+    pub diagnostic_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +241,24 @@ pub struct ExtractionProgress {
     pub reclaimed_archive_bytes: u64,
     pub peak_disk_footprint_bytes: u64,
     pub throughput_mb_per_sec: f64,
+    #[serde(default)]
+    pub total_compressed_bytes: u64,
+    #[serde(default)]
+    pub archive_physical_bytes: u64,
+    #[serde(default)]
+    pub current_entry_bytes: u64,
+    #[serde(default)]
+    pub current_entry_total_bytes: u64,
+    #[serde(default)]
+    pub free_bytes: Option<u64>,
+    #[serde(default)]
+    pub net_overhead_bytes: Option<u64>,
+    #[serde(default)]
+    pub min_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_disk_overhead: Option<u64>,
+    #[serde(default)]
+    pub elapsed_secs: f64,
 }
 
 struct DestinationLock {
@@ -160,6 +297,37 @@ impl DestinationLock {
             }
         }
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{GetLastError, ERROR_LOCK_VIOLATION};
+            use windows_sys::Win32::Storage::FileSystem::{
+                LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            };
+            use windows_sys::Win32::System::IO::OVERLAPPED;
+
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if ok == 0 {
+                let err_code = unsafe { GetLastError() };
+                if err_code == ERROR_LOCK_VIOLATION {
+                    return Err(ExtractionError::Archive(format!(
+                        "Another unpackr process is currently extracting to destination {:?}",
+                        dir
+                    )));
+                }
+            }
+        }
+
         Ok(Self { _file: file })
     }
 }
@@ -170,6 +338,7 @@ struct ProcessEntriesParams<'a> {
     manifest_path: &'a Path,
     entries: &'a [crate::archive::ZipEntryMetadata],
     total_uncompressed_archive_size: u64,
+    total_compressed_archive_size: u64,
     collision_policy: CollisionPolicy,
     enable_sparse: bool,
     max_compression_ratio: f64,
@@ -180,6 +349,14 @@ struct ProcessEntriesParams<'a> {
     initial_archive_phys: u64,
     already_extracted_bytes: u64,
     already_reclaimed_bytes: u64,
+    stream_reclaim: bool,
+    stream_reclaim_interval_bytes: u64,
+    io_buffer_bytes: usize,
+    delete_archive_after_verify: bool,
+    min_free_bytes: Option<u64>,
+    max_disk_overhead: Option<u64>,
+    initial_dest_free_bytes: Option<u64>,
+    initial_archive_free_bytes: Option<u64>,
     cancel_token: Option<Arc<AtomicBool>>,
 }
 
@@ -193,7 +370,20 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
     let mut current_extracted_bytes = params.already_extracted_bytes;
     let mut current_sparse_saved = 0u64;
     let mut current_reclaimed_bytes = 0u64;
-    let mut peak_disk_footprint = params.initial_archive_phys + params.already_extracted_bytes;
+    let peak_disk_footprint_cell = std::cell::Cell::new(
+        params
+            .initial_archive_phys
+            .saturating_add(params.already_extracted_bytes),
+    );
+    let baseline_free_bytes = params.initial_dest_free_bytes;
+    let min_free_observed_cell = std::cell::Cell::new(baseline_free_bytes);
+    let record_free_sample = |avail: u64| {
+        match min_free_observed_cell.get() {
+            Some(prev) if avail < prev => min_free_observed_cell.set(Some(avail)),
+            None => min_free_observed_cell.set(Some(avail)),
+            _ => {}
+        }
+    };
 
     let mut extracted_files = 0;
     let mut skipped_files = 0;
@@ -215,7 +405,7 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
         {
             if let Some(record) = tracker.manifest.entries.get(&entry.name) {
                 if matches!(record.state, EntryState::Verified | EntryState::Reclaimed) {
-                    if params.verbose {
+                    if params.verbose && !params.quiet {
                         println!(
                             "[{}/{}] (Verified) Skipping: {}",
                             i + 1,
@@ -237,7 +427,7 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
             }
         }
 
-        if params.verbose {
+        if params.verbose && !params.quiet {
             println!(
                 "[{}/{}] Extracting: {}",
                 i + 1,
@@ -256,17 +446,155 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
             }
         }
 
+        // Hard free-space guardrails before starting entry
+        check_disk_space_guardrails(
+            params.destination,
+            Some(params.archive_path),
+            params.min_free_bytes,
+            params.max_disk_overhead,
+            params.initial_dest_free_bytes,
+            params.initial_archive_free_bytes,
+        )?;
+
         // Transition: PENDING -> EXTRACTING
         tracker.set_entry_extracting(&entry.name);
+        if params.stream_reclaim && entry.compressed_size >= params.stream_reclaim_interval_bytes {
+            tracker.manifest_needs_save = true;
+            let _ = tracker.flush();
+        }
 
-        let result = EntryWorker::extract_entry(
+        let total_entries_count = params.entries.len();
+        let entry_name_for_cb = entry.name.clone();
+        let start_time_for_cb = params.start_time;
+        let base_extracted_bytes = current_extracted_bytes;
+        let session_reclaimed_base = current_reclaimed_bytes;
+        let base_reclaimed_bytes = params.already_reclaimed_bytes + current_reclaimed_bytes;
+        let already_extracted_base = params.already_extracted_bytes;
+        let total_uncomp_archive = params.total_uncompressed_archive_size;
+        let total_comp_archive = params.total_compressed_archive_size;
+        let sparse_saved_base = sparse_bytes_saved;
+        let initial_arch_phys = params.initial_archive_phys;
+        let dest_for_cb = params.destination;
+        let entry_total_bytes = entry.uncompressed_size;
+        let min_free_cfg = params.min_free_bytes;
+        let max_overhead_cfg = params.max_disk_overhead;
+        let peak_fp_cell = &peak_disk_footprint_cell;
+        let min_free_cell = &min_free_observed_cell;
+        let mut stream_progress_cb = |entry_written: u64, entry_punched: u64| {
+            let elapsed_secs = start_time_for_cb.elapsed().as_secs_f64();
+            let total_so_far = base_extracted_bytes.saturating_add(entry_written);
+            let total_reclaimed_so_far = base_reclaimed_bytes.saturating_add(entry_punched);
+            let session_reclaimed_so_far = session_reclaimed_base.saturating_add(entry_punched);
+            let arch_phys_live = initial_arch_phys.saturating_sub(session_reclaimed_so_far);
+            let live_footprint = arch_phys_live
+                .saturating_add(total_so_far.saturating_sub(sparse_saved_base));
+            if live_footprint > peak_fp_cell.get() {
+                peak_fp_cell.set(live_footprint);
+            }
+            let free_now = get_free_disk_bytes(dest_for_cb).ok();
+            if let Some(avail) = free_now {
+                match min_free_cell.get() {
+                    Some(prev) if avail < prev => min_free_cell.set(Some(avail)),
+                    None => min_free_cell.set(Some(avail)),
+                    _ => {}
+                }
+            }
+            let net_overhead = match (baseline_free_bytes, free_now) {
+                (Some(base), Some(avail)) => Some(base.saturating_sub(avail)),
+                _ => None,
+            };
+            let newly = total_so_far.saturating_sub(already_extracted_base);
+            let live_mb_s = if elapsed_secs > 0.0 {
+                (newly as f64 / 1_048_576.0) / elapsed_secs
+            } else {
+                0.0
+            };
+            on_progress(ExtractionProgress {
+                current_entry_index: i + 1,
+                total_entries: total_entries_count,
+                current_entry_name: entry_name_for_cb.clone(),
+                bytes_extracted: total_so_far,
+                total_uncompressed_bytes: total_uncomp_archive,
+                sparse_bytes_saved: sparse_saved_base,
+                reclaimed_archive_bytes: total_reclaimed_so_far,
+                peak_disk_footprint_bytes: peak_fp_cell.get(),
+                throughput_mb_per_sec: live_mb_s,
+                total_compressed_bytes: total_comp_archive,
+                archive_physical_bytes: arch_phys_live,
+                current_entry_bytes: entry_written,
+                current_entry_total_bytes: entry_total_bytes,
+                free_bytes: free_now,
+                net_overhead_bytes: net_overhead,
+                min_free_bytes: min_free_cfg,
+                max_disk_overhead: max_overhead_cfg,
+                elapsed_secs,
+            });
+        };
+
+        let use_async_punch = params.stream_reclaim
+            && puncher.is_some()
+            && !entry.is_dir
+            && entry.compressed_size >= params.stream_reclaim_interval_bytes;
+        let mut async_worker = if use_async_punch {
+            puncher
+                .take()
+                .map(|p| AsyncPunchWorker::spawn(p, entry.data_offset))
+        } else {
+            None
+        };
+
+        let mut stream_ctx = StreamReclaimContext {
+            puncher: if async_worker.is_none() {
+                puncher.as_mut()
+            } else {
+                None
+            },
+            async_puncher: async_worker.as_mut(),
+            stream_reclaim: params.stream_reclaim,
+            punch_interval_bytes: params.stream_reclaim_interval_bytes,
+            safety_margin_bytes: DEFAULT_STREAM_SAFETY_MARGIN_BYTES,
+            io_buffer_bytes: params.io_buffer_bytes,
+            min_free_bytes: params.min_free_bytes,
+            max_disk_overhead: params.max_disk_overhead,
+            free_check_path: params.destination,
+            archive_free_check_path: Some(params.archive_path),
+            initial_free_bytes: params.initial_dest_free_bytes,
+            initial_archive_free_bytes: params.initial_archive_free_bytes,
+            cancel_token: params.cancel_token.as_ref(),
+            next_punch_cursor: entry.data_offset,
+            punched_this_entry: 0,
+            on_stream_progress: Some(&mut stream_progress_cb),
+        };
+
+        let mut result = EntryWorker::extract_entry_with_options(
             &mut archive_file,
             entry,
             params.destination,
             params.collision_policy,
             params.enable_sparse,
             params.max_compression_ratio,
+            Some(&mut stream_ctx),
         );
+        let mut stream_punched_bytes = stream_ctx.punched_this_entry;
+        let mut stream_next_cursor = stream_ctx.next_punch_cursor;
+
+        // Always join the background punch worker before tail-punching or moving to the next entry!
+        if let Some(worker) = async_worker.take() {
+            let (returned_puncher, bg_punched, bg_cursor, bg_err) = worker.finish();
+            puncher = Some(returned_puncher);
+            stream_punched_bytes = bg_punched;
+            if bg_punched > 0 {
+                stream_next_cursor = bg_cursor;
+            }
+            if let Some(e) = bg_err {
+                if result.is_ok() {
+                    result = Err(ExtractionError::Archive(format!(
+                        "Background mid-entry reclamation failed for '{}': {}",
+                        entry.name, e
+                    )));
+                }
+            }
+        }
 
         match result {
             Ok(WorkerResult::Extracted {
@@ -276,14 +604,37 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
             }) => {
                 tracker.set_entry_extracted(&entry.name);
 
-                // If storage reclamation enabled: punch hole in source archive BEFORE committing verified status (P1-02)
-                let mut punched_bytes = 0u64;
-                let mut is_reclaimed = false;
+                let mut punched_bytes = stream_punched_bytes;
+                let mut is_reclaimed = stream_punched_bytes > 0;
+                let mut final_punched_cursor: Option<u64> = if stream_punched_bytes > 0 {
+                    Some(stream_next_cursor)
+                } else {
+                    None
+                };
                 if let Some(p) = &mut puncher {
-                    match p.punch_entry(entry) {
-                        Ok(punched) if punched > 0 => {
-                            punched_bytes = punched;
+                    let punch_res = if stream_punched_bytes > 0 {
+                        let entry_end = entry.data_end_offset();
+                        p.punch_range_bounded(
+                            stream_next_cursor,
+                            entry_end,
+                            entry.data_offset,
+                            entry_end,
+                        )
+                    } else {
+                        let entry_end = entry.data_end_offset();
+                        p.punch_range_bounded(
+                            entry.data_offset,
+                            entry_end,
+                            entry.data_offset,
+                            entry_end,
+                        )
+                    };
+
+                    match punch_res {
+                        Ok((punched, next_cursor)) if punched > 0 => {
+                            punched_bytes = punched_bytes.saturating_add(punched);
                             is_reclaimed = true;
+                            final_punched_cursor = Some(next_cursor);
                         }
                         Ok(_) => {}
                         Err(e) => {
@@ -294,7 +645,7 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
                                 if !warned_reclamation_unsupported {
                                     warned_reclamation_unsupported = true;
                                     if !params.quiet {
-                                        eprintln!("Warning: filesystem does not support hole punching (FALLOC_FL_PUNCH_HOLE). Archive reclamation is disabled.");
+                                        eprintln!("Warning: filesystem does not support sparse hole punching. Archive reclamation is disabled.");
                                     }
                                 }
                             } else if params.verbose {
@@ -307,6 +658,10 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
                     }
                 }
 
+                if let Some(cursor) = final_punched_cursor {
+                    tracker.set_entry_last_punched_offset(&entry.name, cursor);
+                }
+
                 // Atomically update state in tracker (P1-02, P1-01)
                 tracker
                     .set_entry_verified_and_reclaimed(&entry.name, path, is_reclaimed)
@@ -316,56 +671,25 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
                 total_uncompressed_bytes += uncompressed_bytes;
                 sparse_bytes_saved += sparse_saved;
 
-                let footprint_before_punch = params
+                // Accurate net footprint right before the final tail punch (subtracts only this session's reclaimed bytes,
+                // because initial_archive_phys already excludes prior runs' holes).
+                let footprint_pre_tail = params
                     .initial_archive_phys
-                    .saturating_sub(current_reclaimed_bytes)
-                    + (current_extracted_bytes + uncompressed_bytes)
-                        .saturating_sub(current_sparse_saved + sparse_saved);
-                if footprint_before_punch > peak_disk_footprint {
-                    peak_disk_footprint = footprint_before_punch;
+                    .saturating_sub(current_reclaimed_bytes + stream_punched_bytes)
+                    .saturating_add(
+                        (current_extracted_bytes + uncompressed_bytes)
+                            .saturating_sub(current_sparse_saved + sparse_saved),
+                    );
+                if footprint_pre_tail > peak_disk_footprint_cell.get() {
+                    peak_disk_footprint_cell.set(footprint_pre_tail);
                 }
 
                 current_extracted_bytes += uncompressed_bytes;
                 current_sparse_saved += sparse_saved;
                 current_reclaimed_bytes += punched_bytes;
 
-                if std::io::stderr().is_terminal() && !params.verbose && !params.quiet {
-                    let pct = if params.total_uncompressed_archive_size > 0 {
-                        (current_extracted_bytes as f64
-                            / params.total_uncompressed_archive_size as f64
-                            * 100.0)
-                            .min(100.0)
-                    } else {
-                        (i + 1) as f64 / params.entries.len() as f64 * 100.0
-                    };
-                    let elapsed_secs = params.start_time.elapsed().as_secs_f64();
-                    let mb_s = if elapsed_secs > 0.0 {
-                        ((current_extracted_bytes.saturating_sub(params.already_extracted_bytes))
-                            as f64
-                            / 1_048_576.0)
-                            / elapsed_secs
-                    } else {
-                        0.0
-                    };
-                    let eta_secs = if mb_s > 0.0
-                        && params.total_uncompressed_archive_size > current_extracted_bytes
-                    {
-                        ((params.total_uncompressed_archive_size - current_extracted_bytes) as f64
-                            / 1_048_576.0)
-                            / mb_s
-                    } else {
-                        0.0
-                    };
-                    eprint!(
-                        "\rExtracting: [{}/{}] ({:>5.1}%) - {:.1} MB/s - ETA: {:.0}s - Peak: {}",
-                        i + 1,
-                        params.entries.len(),
-                        pct,
-                        mb_s,
-                        eta_secs,
-                        crate::cli::inspect::format_bytes(peak_disk_footprint)
-                    );
-                    let _ = std::io::stderr().flush();
+                if let Ok(avail) = get_free_disk_bytes(params.destination) {
+                    record_free_sample(avail);
                 }
             }
             Ok(WorkerResult::Directory { path }) => {
@@ -383,7 +707,16 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
             }
             Err(err) => {
                 // Transition: EXTRACTING -> FAILED (P0-04)
-                if let Err(persist_err) = tracker.set_entry_failed(&entry.name, err.to_string()) {
+                let failure_msg = if stream_punched_bytes > 0 {
+                    tracker.set_entry_last_punched_offset(&entry.name, stream_next_cursor);
+                    format!(
+                        "Mid-entry reclamation aborted after punching {} bytes from source entry (last_punched_offset={}, archive entry is partially reclaimed and cannot be re-extracted): {}",
+                        stream_punched_bytes, stream_next_cursor, err
+                    )
+                } else {
+                    err.to_string()
+                };
+                if let Err(persist_err) = tracker.set_entry_failed(&entry.name, failure_msg) {
                     eprintln!(
                         "Warning: failed to persist FAILED state for '{}': {}",
                         entry.name, persist_err
@@ -401,6 +734,11 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
         } else {
             0.0
         };
+        let free_now = get_free_disk_bytes(params.destination).ok();
+        let net_overhead = match (baseline_free_bytes, free_now) {
+            (Some(base), Some(avail)) => Some(base.saturating_sub(avail)),
+            _ => None,
+        };
         on_progress(ExtractionProgress {
             current_entry_index: i + 1,
             total_entries: params.entries.len(),
@@ -409,17 +747,18 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
             total_uncompressed_bytes: params.total_uncompressed_archive_size,
             sparse_bytes_saved,
             reclaimed_archive_bytes: params.already_reclaimed_bytes + current_reclaimed_bytes,
-            peak_disk_footprint_bytes: peak_disk_footprint,
+            peak_disk_footprint_bytes: peak_disk_footprint_cell.get(),
             throughput_mb_per_sec: live_throughput,
+            total_compressed_bytes: params.total_compressed_archive_size,
+            archive_physical_bytes: params.initial_archive_phys.saturating_sub(current_reclaimed_bytes),
+            current_entry_bytes: entry.uncompressed_size,
+            current_entry_total_bytes: entry.uncompressed_size,
+            free_bytes: free_now,
+            net_overhead_bytes: net_overhead,
+            min_free_bytes: params.min_free_bytes,
+            max_disk_overhead: params.max_disk_overhead,
+            elapsed_secs,
         });
-    }
-
-    if std::io::stderr().is_terminal()
-        && !params.verbose
-        && !params.quiet
-        && !params.entries.is_empty()
-    {
-        eprintln!();
     }
 
     // Flush any pending checkpointed writes to disk (P1-01)
@@ -440,6 +779,60 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
             .as_ref()
             .map(|p| p.total_reclaimed_bytes())
             .unwrap_or(0);
+    let final_free_bytes = get_free_disk_bytes(params.destination).ok();
+    if let Some(f) = final_free_bytes {
+        record_free_sample(f);
+    }
+    let min_free_bytes_observed = min_free_observed_cell.get();
+    let peak_net_overhead_bytes = match (baseline_free_bytes, min_free_bytes_observed) {
+        (Some(base), Some(min_f)) => Some(base.saturating_sub(min_f)),
+        _ => None,
+    };
+    let mut archive_deleted = false;
+    let mut diagnostic_hint = if secs >= 30.0 && throughput_mb_per_sec < 80.0 {
+        Some(format!(
+            "Average throughput was {:.1} MB/s over {:.0}s (likely I/O-bound). Try a larger --stream-reclaim-interval (e.g. 64MiB/128MiB), check SSD SLC cache saturation, or consider excluding the destination folder from Windows Defender real-time scanning.",
+            throughput_mb_per_sec, secs
+        ))
+    } else {
+        None
+    };
+
+    if params.delete_archive_after_verify {
+        if skipped_files > 0 {
+            let msg = format!(
+                "Archive was NOT deleted because {} entries were skipped.",
+                skipped_files
+            );
+            diagnostic_hint = Some(match diagnostic_hint {
+                Some(prev) => format!("{} {}", prev, msg),
+                None => msg,
+            });
+        } else {
+            let failures = tracker.verify_extracted_output();
+            if !failures.is_empty() {
+                return Err(ExtractionError::Archive(format!(
+                    "Post-extraction verification failed ({} failure(s)); source archive was NOT deleted.",
+                    failures.len()
+                )));
+            }
+            drop(puncher);
+            drop(archive_file);
+            if params.archive_path.exists() {
+                std::fs::remove_file(params.archive_path).map_err(|e| ExtractionError::Io {
+                    entry: params.archive_path.to_string_lossy().to_string(),
+                    source: e,
+                })?;
+                archive_deleted = true;
+            }
+        }
+    }
+
+    let final_archive_physical_bytes = if archive_deleted {
+        Some(0)
+    } else {
+        get_physical_allocated_bytes(params.archive_path).ok()
+    };
 
     Ok(ExtractionSummary {
         job_id: tracker.manifest.job_id.clone(),
@@ -453,9 +846,17 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
         total_uncompressed_bytes,
         sparse_bytes_saved,
         reclaimed_archive_bytes,
-        peak_disk_footprint_bytes: peak_disk_footprint,
+        peak_disk_footprint_bytes: peak_disk_footprint_cell.get(),
         throughput_mb_per_sec,
         duration,
+        baseline_free_bytes,
+        min_free_bytes_observed,
+        final_free_bytes,
+        peak_net_overhead_bytes,
+        final_archive_physical_bytes,
+        elapsed_secs: secs,
+        archive_deleted,
+        diagnostic_hint,
     })
 }
 
@@ -487,10 +888,18 @@ impl ExtractionEngine {
         cancel_token: Option<Arc<AtomicBool>>,
     ) -> Result<ExtractionSummary, ExtractionError> {
         let start_time = Instant::now();
+        let _sleep_guard = SleepGuard::acquire(!options.allow_sleep);
 
         // 1. Inspect archive headers and resolve data offsets
         let inspection = ZipInspector::inspect(archive_path)
             .map_err(|e| ExtractionError::Archive(format!("Failed to inspect archive: {}", e)))?;
+
+        // Security check: stream_reclaim requires reclaim_archive
+        if options.stream_reclaim && !options.reclaim_archive {
+            return Err(ExtractionError::Archive(
+                "--stream-reclaim requires --reclaim-archive to be enabled".to_string(),
+            ));
+        }
 
         // Security check: Overlapping compressed data streams (e.g. Fifield non-linear zip bomb)
         if options.reclaim_archive && inspection.has_overlapping_entries {
@@ -518,9 +927,22 @@ impl ExtractionEngine {
             }
         }
 
-        // 2. Open archive for streaming and optional in-place reclamation
+        // 2. Open archive for sequential streaming and separate RW handle for in-place reclamation
+        //    (independent handles ensure reader and background punch worker never share a file pointer).
         let (archive_file, puncher) = if options.reclaim_archive {
-            let file = std::fs::OpenOptions::new()
+            check_reclaim_writable(archive_path).map_err(|e| {
+                ExtractionError::Archive(format!(
+                    "Archive is not writable for in-place reclamation: {}",
+                    e
+                ))
+            })?;
+            let file = open_sequential_read(archive_path).map_err(|e| {
+                ExtractionError::Archive(format!(
+                    "Failed to open archive for sequential extraction: {}",
+                    e
+                ))
+            })?;
+            let puncher_file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(archive_path)
@@ -530,20 +952,16 @@ impl ExtractionEngine {
                         e
                     ))
                 })?;
-            let puncher_file = file.try_clone().map_err(|e| {
-                ExtractionError::Archive(format!(
-                    "Failed to clone archive handle for reclamation: {}",
-                    e
-                ))
-            })?;
-            let puncher = ArchiveHolePuncher::new(
+            let punch_block_size = get_sparse_granularity(archive_path);
+            let puncher = ArchiveHolePuncher::with_block_size(
                 puncher_file,
                 inspection.file_size,
                 inspection.central_directory_offset,
+                punch_block_size,
             );
             (file, Some(puncher))
         } else {
-            let file = File::open(archive_path).map_err(|e| {
+            let file = open_sequential_read(archive_path).map_err(|e| {
                 ExtractionError::Archive(format!("Failed to open archive for extraction: {}", e))
             })?;
             (file, None)
@@ -590,11 +1008,15 @@ impl ExtractionEngine {
             })?;
             tr
         } else {
-            let manifest =
+            let mut manifest =
                 ExtractionManifest::create_new(job_id.as_str(), &inspection, &destination)
                     .map_err(|e| {
                         ExtractionError::Archive(format!("Failed to initialize manifest: {}", e))
                     })?;
+            manifest.stream_reclaim = Some(options.stream_reclaim);
+            manifest.min_free_bytes = options.min_free_bytes;
+            manifest.max_disk_overhead = options.max_disk_overhead;
+            manifest.stream_reclaim_interval_bytes = Some(options.stream_reclaim_interval_bytes);
             manifest.save_atomic(&manifest_path).map_err(|e| {
                 ExtractionError::Archive(format!("Failed to save initial manifest: {}", e))
             })?;
@@ -613,13 +1035,44 @@ impl ExtractionEngine {
 
         let initial_archive_phys =
             get_physical_allocated_bytes(archive_path).unwrap_or(inspection.file_size);
+        let (initial_dest_free_bytes, initial_archive_free_bytes) =
+            if options.max_disk_overhead.is_some() {
+                let d = get_free_disk_bytes(&destination).map_err(|e| {
+                    ExtractionError::InsufficientDiskSpace {
+                        available: 0,
+                        required: options.max_disk_overhead.unwrap_or(0),
+                        reason: format!(
+                            "Failed to query initial free disk space on destination ({:?}): {}",
+                            destination, e
+                        ),
+                    }
+                })?;
+                let a = get_free_disk_bytes(archive_path).map_err(|e| {
+                    ExtractionError::InsufficientDiskSpace {
+                        available: 0,
+                        required: options.max_disk_overhead.unwrap_or(0),
+                        reason: format!(
+                            "Failed to query initial free disk space on archive ({:?}): {}",
+                            archive_path, e
+                        ),
+                    }
+                })?;
+                (Some(d), Some(a))
+            } else {
+                (
+                    get_free_disk_bytes(&destination).ok(),
+                    get_free_disk_bytes(archive_path).ok(),
+                )
+            };
 
+        let ordered_entries = sort_entries_by_order(&inspection.entries, options.entry_order);
         let params = ProcessEntriesParams {
             archive_path,
             destination: &destination,
             manifest_path: &manifest_path,
-            entries: &inspection.entries,
+            entries: &ordered_entries,
             total_uncompressed_archive_size: inspection.total_uncompressed_size,
+            total_compressed_archive_size: inspection.total_compressed_size,
             collision_policy: options.collision_policy,
             enable_sparse: options.enable_sparse,
             max_compression_ratio: options.max_compression_ratio,
@@ -630,6 +1083,14 @@ impl ExtractionEngine {
             initial_archive_phys,
             already_extracted_bytes: 0,
             already_reclaimed_bytes: 0,
+            stream_reclaim: options.stream_reclaim,
+            stream_reclaim_interval_bytes: options.stream_reclaim_interval_bytes,
+            io_buffer_bytes: clamp_io_buffer_bytes(options.io_buffer_bytes),
+            delete_archive_after_verify: options.delete_archive_after_verify,
+            min_free_bytes: options.min_free_bytes,
+            max_disk_overhead: options.max_disk_overhead,
+            initial_dest_free_bytes,
+            initial_archive_free_bytes,
             cancel_token,
         };
 
@@ -661,6 +1122,7 @@ impl ExtractionEngine {
         cancel_token: Option<Arc<AtomicBool>>,
     ) -> Result<ExtractionSummary, ExtractionError> {
         let start_time = Instant::now();
+        let _sleep_guard = SleepGuard::acquire(!options.allow_sleep);
 
         // 1. Locate existing manifest
         let manifest_path =
@@ -735,6 +1197,13 @@ impl ExtractionEngine {
             })?,
         };
 
+        // Security check: stream_reclaim requires reclaim_archive
+        if options.stream_reclaim && !options.reclaim_archive {
+            return Err(ExtractionError::Archive(
+                "--stream-reclaim requires --reclaim-archive to be enabled".to_string(),
+            ));
+        }
+
         // Security check: Overlapping compressed data streams (e.g. Fifield non-linear zip bomb)
         if options.reclaim_archive && inspection.has_overlapping_entries {
             return Err(ExtractionError::Archive(
@@ -762,8 +1231,39 @@ impl ExtractionEngine {
         }
 
         // 8. Open archive for streaming decompression and optional in-place reclamation
+        let effective_stream_reclaim = if options.reclaim_archive {
+            options.stream_reclaim || tracker.manifest.stream_reclaim.unwrap_or(false)
+        } else {
+            false
+        };
+        let effective_min_free_bytes = options.min_free_bytes.or(tracker.manifest.min_free_bytes);
+        let effective_max_disk_overhead = options
+            .max_disk_overhead
+            .or(tracker.manifest.max_disk_overhead);
+        let effective_stream_interval =
+            if options.stream_reclaim_interval_bytes != DEFAULT_STREAM_RECLAIM_INTERVAL_BYTES {
+                options.stream_reclaim_interval_bytes
+            } else {
+                tracker
+                    .manifest
+                    .stream_reclaim_interval_bytes
+                    .unwrap_or(DEFAULT_STREAM_RECLAIM_INTERVAL_BYTES)
+            };
+
         let (archive_file, puncher) = if options.reclaim_archive {
-            let file = std::fs::OpenOptions::new()
+            check_reclaim_writable(&archive_path).map_err(|e| {
+                ExtractionError::Archive(format!(
+                    "Archive is not writable for in-place reclamation on resume: {}",
+                    e
+                ))
+            })?;
+            let file = open_sequential_read(&archive_path).map_err(|e| {
+                ExtractionError::Archive(format!(
+                    "Failed to open archive for sequential resume: {}",
+                    e
+                ))
+            })?;
+            let puncher_file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&archive_path)
@@ -773,20 +1273,16 @@ impl ExtractionEngine {
                         e
                     ))
                 })?;
-            let puncher_file = file.try_clone().map_err(|e| {
-                ExtractionError::Archive(format!(
-                    "Failed to clone archive handle for reclamation: {}",
-                    e
-                ))
-            })?;
-            let puncher = ArchiveHolePuncher::new(
+            let punch_block_size = get_sparse_granularity(&archive_path);
+            let puncher = ArchiveHolePuncher::with_block_size(
                 puncher_file,
                 inspection.file_size,
                 inspection.central_directory_offset,
+                punch_block_size,
             );
             (file, Some(puncher))
         } else {
-            let file = File::open(&archive_path).map_err(|e| {
+            let file = open_sequential_read(&archive_path).map_err(|e| {
                 ExtractionError::Archive(format!("Failed to open archive for resume: {}", e))
             })?;
             (file, None)
@@ -795,6 +1291,36 @@ impl ExtractionEngine {
         let collision_policy = options.collision_policy.unwrap_or(CollisionPolicy::Fail);
         let initial_archive_phys =
             get_physical_allocated_bytes(&archive_path).unwrap_or(inspection.file_size);
+        let (initial_dest_free_bytes, initial_archive_free_bytes) =
+            if effective_max_disk_overhead.is_some() {
+                let d = get_free_disk_bytes(&destination).map_err(|e| {
+                    ExtractionError::InsufficientDiskSpace {
+                        available: 0,
+                        required: effective_max_disk_overhead.unwrap_or(0),
+                        reason: format!(
+                            "Failed to query initial free disk space on destination ({:?}): {}",
+                            destination, e
+                        ),
+                    }
+                })?;
+                let a = get_free_disk_bytes(&archive_path).map_err(|e| {
+                    ExtractionError::InsufficientDiskSpace {
+                        available: 0,
+                        required: effective_max_disk_overhead.unwrap_or(0),
+                        reason: format!(
+                            "Failed to query initial free disk space on archive ({:?}): {}",
+                            archive_path, e
+                        ),
+                    }
+                })?;
+                (Some(d), Some(a))
+            } else {
+                (
+                    get_free_disk_bytes(&destination).ok(),
+                    get_free_disk_bytes(&archive_path).ok(),
+                )
+            };
+        let punch_granularity = get_sparse_granularity(&archive_path);
 
         let mut already_extracted_bytes = 0u64;
         let mut already_reclaimed_bytes = 0u64;
@@ -810,7 +1336,7 @@ impl ExtractionEngine {
                         crate::reclamation::puncher::compute_inward_reclaim_range(
                             entry.data_offset,
                             entry.compressed_size,
-                            crate::reclamation::puncher::DEFAULT_BLOCK_SIZE,
+                            punch_granularity,
                         )
                     {
                         already_reclaimed_bytes += len;
@@ -819,12 +1345,14 @@ impl ExtractionEngine {
             }
         }
 
+        let ordered_entries = sort_entries_by_order(&inspection.entries, options.entry_order);
         let params = ProcessEntriesParams {
             archive_path: &archive_path,
             destination: &destination,
             manifest_path: &manifest_path,
-            entries: &inspection.entries,
+            entries: &ordered_entries,
             total_uncompressed_archive_size: inspection.total_uncompressed_size,
+            total_compressed_archive_size: inspection.total_compressed_size,
             collision_policy,
             enable_sparse: options.enable_sparse,
             max_compression_ratio: options.max_compression_ratio,
@@ -835,9 +1363,453 @@ impl ExtractionEngine {
             initial_archive_phys,
             already_extracted_bytes,
             already_reclaimed_bytes,
+            stream_reclaim: effective_stream_reclaim,
+            stream_reclaim_interval_bytes: effective_stream_interval,
+            io_buffer_bytes: clamp_io_buffer_bytes(options.io_buffer_bytes),
+            delete_archive_after_verify: options.delete_archive_after_verify,
+            min_free_bytes: effective_min_free_bytes,
+            max_disk_overhead: effective_max_disk_overhead,
+            initial_dest_free_bytes,
+            initial_archive_free_bytes,
             cancel_token,
         };
 
         process_entries(archive_file, puncher, &mut tracker, params, on_progress)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    struct SyntheticZipEntry<'a> {
+        name: &'a str,
+        method: u16,
+        flags: u16,
+        compressed: &'a [u8],
+        uncompressed: &'a [u8],
+    }
+
+    /// Minimal raw ZIP writer supporting Stored (0) and Zstd (93) plus optional flags.
+    fn write_synthetic_zip(path: &Path, entries: &[SyntheticZipEntry<'_>]) {
+        let mut f = File::create(path).unwrap();
+        let mut cd = Vec::new();
+        let mut offset = 0u64;
+
+        for e in entries {
+            let (name, method, flags, compressed, uncompressed) =
+                (e.name, e.method, e.flags, e.compressed, e.uncompressed);
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(uncompressed);
+            let crc = hasher.finalize();
+            let name_bytes = name.as_bytes();
+
+            // Local file header (30 bytes)
+            let mut lfh = Vec::with_capacity(30 + name_bytes.len());
+            lfh.extend_from_slice(&0x04034b50u32.to_le_bytes());
+            lfh.extend_from_slice(&45u16.to_le_bytes()); // ver needed
+            lfh.extend_from_slice(&flags.to_le_bytes());
+            lfh.extend_from_slice(&method.to_le_bytes());
+            lfh.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            lfh.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            lfh.extend_from_slice(&crc.to_le_bytes());
+            lfh.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            lfh.extend_from_slice(&(uncompressed.len() as u32).to_le_bytes());
+            lfh.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            lfh.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            lfh.extend_from_slice(name_bytes);
+
+            f.write_all(&lfh).unwrap();
+            f.write_all(compressed).unwrap();
+
+            // Central directory header (46 bytes)
+            cd.extend_from_slice(&0x02014b50u32.to_le_bytes());
+            cd.extend_from_slice(&45u16.to_le_bytes()); // ver made
+            cd.extend_from_slice(&45u16.to_le_bytes()); // ver needed
+            cd.extend_from_slice(&flags.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(uncompressed.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            cd.extend_from_slice(&(offset as u32).to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+
+            offset += lfh.len() as u64 + compressed.len() as u64;
+        }
+
+        let cd_offset = offset;
+        let cd_size = cd.len() as u64;
+        f.write_all(&cd).unwrap();
+
+        // EOCD (22 bytes)
+        let mut eocd = Vec::with_capacity(22);
+        eocd.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        eocd.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        eocd.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        eocd.extend_from_slice(&(cd_size as u32).to_le_bytes());
+        eocd.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        f.write_all(&eocd).unwrap();
+        f.flush().unwrap();
+    }
+
+    #[cfg(feature = "zstd")]
+    fn make_pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut x = seed;
+        for _ in 0..len {
+            // xorshift64 so Zstd cannot over-compress it (mimics real game assets!)
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push((x >> 24) as u8);
+        }
+        out
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_zstd_multiframe_and_stored_stream_reclaim() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("synthetic_zstd.zip");
+        let dest_dir = dir.path().join("out");
+
+        // 1. Multi-frame concatenated Zstd entry (~6 MiB incompressible so compressed stays ~6 MiB!)
+        let part1 = make_pseudo_random_bytes(3 * 1024 * 1024, 0x1111_2222_3333_4444);
+        let part2 = make_pseudo_random_bytes(3 * 1024 * 1024, 0x5555_6666_7777_8888);
+        let mut multi_uncomp = Vec::with_capacity(part1.len() + part2.len());
+        multi_uncomp.extend_from_slice(&part1);
+        multi_uncomp.extend_from_slice(&part2);
+
+        let mut multi_comp = zstd::stream::encode_all(&part1[..], 1).unwrap();
+        multi_comp.extend_from_slice(&zstd::stream::encode_all(&part2[..], 1).unwrap());
+
+        // 2. Stored entry (~4 MiB)
+        let stored_data = make_pseudo_random_bytes(4 * 1024 * 1024, 0x9999_AAAA_BBBB_CCCC);
+
+        write_synthetic_zip(
+            &zip_path,
+            &[
+                SyntheticZipEntry {
+                    name: "pack/multi.bin",
+                    method: 93,
+                    flags: 0,
+                    compressed: &multi_comp,
+                    uncompressed: &multi_uncomp,
+                },
+                SyntheticZipEntry {
+                    name: "pack/stored.bin",
+                    method: 0,
+                    flags: 0,
+                    compressed: &stored_data,
+                    uncompressed: &stored_data,
+                },
+            ],
+        );
+
+        let initial_phys = get_physical_allocated_bytes(&zip_path).unwrap();
+        let mut seen_stream_reclaim_progress = false;
+
+        let opts = ExtractionOptions {
+            destination: dest_dir.clone(),
+            collision_policy: CollisionPolicy::Fail,
+            enable_sparse: true,
+            max_compression_ratio: 100.0,
+            reclaim_archive: true,
+            stream_reclaim: true,
+            stream_reclaim_interval_bytes: 512 * 1024, // 512 KiB so multiple mid-entry punches trigger
+            io_buffer_bytes: 256 * 1024,
+            min_free_bytes: Some(1024 * 1024),
+            max_disk_overhead: Some(512 * 1024 * 1024),
+            ..Default::default()
+        };
+
+        let summary = ExtractionEngine::extract_with_progress(&zip_path, &opts, |prog| {
+            if prog.current_entry_index == 1 && prog.bytes_extracted < multi_uncomp.len() as u64 {
+                seen_stream_reclaim_progress = true;
+            }
+        })
+        .unwrap();
+
+        assert!(seen_stream_reclaim_progress, "expected mid-entry reclamation progress during multi.bin");
+        assert_eq!(summary.extracted_files, 2);
+        assert!(summary.reclaimed_archive_bytes > 0);
+        assert!(summary.reclaimed_archive_bytes <= initial_phys + 65_536);
+        assert!(summary.baseline_free_bytes.is_some());
+        assert!(summary.min_free_bytes_observed.is_some());
+        assert!(summary.final_free_bytes.is_some());
+        assert!(summary.peak_net_overhead_bytes.is_some());
+        assert!(summary.final_archive_physical_bytes.is_some());
+        assert!(summary.elapsed_secs >= 0.0);
+        // Accurate peak footprint must NOT double-count mid-entry reclaimed bytes
+        assert!(
+            summary.peak_disk_footprint_bytes < initial_phys + multi_uncomp.len() as u64,
+            "peak footprint ({}) should stay well below gross un-reclaimed sum ({})",
+            summary.peak_disk_footprint_bytes,
+            initial_phys + multi_uncomp.len() as u64
+        );
+
+        // Verify manifest persists guardrails and last_punched_offset
+        let manifest = crate::state::manifest::ExtractionManifest::load(&summary.manifest_path).unwrap();
+        assert_eq!(manifest.stream_reclaim, Some(true));
+        assert_eq!(manifest.min_free_bytes, Some(1024 * 1024));
+        assert_eq!(manifest.max_disk_overhead, Some(512 * 1024 * 1024));
+        assert_eq!(manifest.stream_reclaim_interval_bytes, Some(512 * 1024));
+        assert!(manifest.entries["pack/multi.bin"].last_punched_offset.is_some());
+
+        // Verify byte-exact extracted files
+        assert_eq!(std::fs::read(dest_dir.join("pack/multi.bin")).unwrap(), multi_uncomp);
+        assert_eq!(std::fs::read(dest_dir.join("pack/stored.bin")).unwrap(), stored_data);
+
+        // Verify physical archive size on disk actually shrank dramatically
+        let final_phys = get_physical_allocated_bytes(&zip_path).unwrap();
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(
+            final_phys < initial_phys / 4,
+            "expected archive physical bytes ({}) to shrink drastically below initial ({})",
+            final_phys,
+            initial_phys
+        );
+
+        // Verify Central Directory / EOCD remain 100% readable after mid-entry reclamation
+        let re_inspected = ZipInspector::inspect(&zip_path).unwrap();
+        assert_eq!(re_inspected.total_entries, 2);
+    }
+
+    #[test]
+    fn test_min_free_bytes_guardrail_aborts_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("tiny.zip");
+        let dest_dir = dir.path().join("out");
+        let data = b"hello world";
+        write_synthetic_zip(
+            &zip_path,
+            &[SyntheticZipEntry {
+                name: "hello.txt",
+                method: 0,
+                flags: 0,
+                compressed: data,
+                uncompressed: data,
+            }],
+        );
+
+        let opts = ExtractionOptions {
+            destination: dest_dir.clone(),
+            reclaim_archive: true,
+            stream_reclaim: true,
+            min_free_bytes: Some(u64::MAX),
+            ..Default::default()
+        };
+
+        let err = ExtractionEngine::extract(&zip_path, &opts).unwrap_err();
+        assert!(
+            matches!(err, ExtractionError::InsufficientDiskSpace { .. }),
+            "expected InsufficientDiskSpace, got {:?}",
+            err
+        );
+        assert!(!dest_dir.join("hello.txt").exists());
+    }
+
+    #[test]
+    fn test_stream_reclaim_requires_reclaim_archive() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("tiny.zip");
+        let dest_dir = dir.path().join("out");
+        let data = b"hello world";
+        write_synthetic_zip(
+            &zip_path,
+            &[SyntheticZipEntry {
+                name: "hello.txt",
+                method: 0,
+                flags: 0,
+                compressed: data,
+                uncompressed: data,
+            }],
+        );
+
+        let opts = ExtractionOptions {
+            destination: dest_dir,
+            reclaim_archive: false,
+            stream_reclaim: true,
+            ..Default::default()
+        };
+
+        let err = ExtractionEngine::extract(&zip_path, &opts).unwrap_err();
+        assert!(err.to_string().contains("--reclaim-archive"));
+    }
+
+    #[test]
+    fn test_encrypted_entry_rejected() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("enc.zip");
+        let dest_dir = dir.path().join("out");
+        let data = b"secret";
+        write_synthetic_zip(
+            &zip_path,
+            &[SyntheticZipEntry {
+                name: "secret.txt",
+                method: 0,
+                flags: 0x0001,
+                compressed: data,
+                uncompressed: data,
+            }],
+        );
+
+        let opts = ExtractionOptions {
+            destination: dest_dir,
+            ..Default::default()
+        };
+
+        let err = ExtractionEngine::extract(&zip_path, &opts).unwrap_err();
+        assert!(
+            matches!(err, ExtractionError::EncryptedEntry { .. }),
+            "expected EncryptedEntry, got {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_delete_archive_after_verify_success_and_skip_safety() {
+        let dir = TempDir::new().unwrap();
+        let data = b"verified payload for safe delete test";
+
+        // 1. When an entry is skipped due to collision, archive must NOT be deleted.
+        let zip_skip = dir.path().join("skip.zip");
+        let dest_skip = dir.path().join("dest_skip");
+        std::fs::create_dir_all(&dest_skip).unwrap();
+        std::fs::write(dest_skip.join("file.txt"), b"existing").unwrap();
+        write_synthetic_zip(
+            &zip_skip,
+            &[SyntheticZipEntry {
+                name: "file.txt",
+                method: 0,
+                flags: 0,
+                compressed: data,
+                uncompressed: data,
+            }],
+        );
+        let skip_opts = ExtractionOptions {
+            destination: dest_skip,
+            collision_policy: CollisionPolicy::Skip,
+            delete_archive_after_verify: true,
+            allow_sleep: true,
+            ..Default::default()
+        };
+        let skip_summary = ExtractionEngine::extract(&zip_skip, &skip_opts).unwrap();
+        assert_eq!(skip_summary.skipped_files, 1);
+        assert!(!skip_summary.archive_deleted);
+        assert!(zip_skip.exists());
+
+        // 2. When all entries extract cleanly and verify passes with 0 failures, archive IS deleted.
+        let zip_ok = dir.path().join("ok.zip");
+        let dest_ok = dir.path().join("dest_ok");
+        write_synthetic_zip(
+            &zip_ok,
+            &[SyntheticZipEntry {
+                name: "file.txt",
+                method: 0,
+                flags: 0,
+                compressed: data,
+                uncompressed: data,
+            }],
+        );
+        let ok_opts = ExtractionOptions {
+            destination: dest_ok.clone(),
+            reclaim_archive: true,
+            delete_archive_after_verify: true,
+            allow_sleep: true,
+            ..Default::default()
+        };
+        let ok_summary = ExtractionEngine::extract(&zip_ok, &ok_opts).unwrap();
+        assert!(ok_summary.archive_deleted);
+        assert!(!zip_ok.exists());
+        assert_eq!(std::fs::read(dest_ok.join("file.txt")).unwrap(), data);
+    }
+
+    #[test]
+    fn test_entry_order_sorting_and_non_offset_reclaim_integrity() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("ordered.zip");
+        let dest = dir.path().join("out");
+
+        let large_compressible = vec![0x41u8; 512 * 1024];
+        let mut comp_small = Vec::new();
+        {
+            use flate2::write::DeflateEncoder;
+            use flate2::Compression;
+            let mut enc = DeflateEncoder::new(&mut comp_small, Compression::best());
+            enc.write_all(&large_compressible).unwrap();
+            enc.finish().unwrap();
+        }
+        let stored_med = vec![0x5Au8; 192 * 1024];
+        let tiny = b"tiny".to_vec();
+
+        write_synthetic_zip(
+            &zip_path,
+            &[
+                SyntheticZipEntry {
+                    name: "a_large_comp.bin",
+                    method: 8,
+                    flags: 0,
+                    compressed: &comp_small,
+                    uncompressed: &large_compressible,
+                },
+                SyntheticZipEntry {
+                    name: "b_stored_med.bin",
+                    method: 0,
+                    flags: 0,
+                    compressed: &stored_med,
+                    uncompressed: &stored_med,
+                },
+                SyntheticZipEntry {
+                    name: "c_tiny.txt",
+                    method: 0,
+                    flags: 0,
+                    compressed: &tiny,
+                    uncompressed: &tiny,
+                },
+            ],
+        );
+
+        let insp = ZipInspector::inspect(&zip_path).unwrap();
+        let by_offset = sort_entries_by_order(&insp.entries, EntryOrder::Offset);
+        assert_eq!(by_offset[0].name, "a_large_comp.bin");
+
+        let by_small = sort_entries_by_order(&insp.entries, EntryOrder::SmallestFirst);
+        assert_eq!(by_small[0].name, "c_tiny.txt");
+        assert_eq!(by_small[1].name, "b_stored_med.bin");
+        assert_eq!(by_small[2].name, "a_large_comp.bin");
+
+        let by_ratio = sort_entries_by_order(&insp.entries, EntryOrder::BestRatio);
+        assert_eq!(by_ratio[2].name, "a_large_comp.bin");
+
+        // Extract in BestRatio (non-offset) order with reclamation and verify integrity + intact CD.
+        let opts = ExtractionOptions {
+            destination: dest.clone(),
+            reclaim_archive: true,
+            stream_reclaim: true,
+            entry_order: EntryOrder::BestRatio,
+            allow_sleep: true,
+            ..Default::default()
+        };
+        let summary = ExtractionEngine::extract(&zip_path, &opts).unwrap();
+        assert_eq!(summary.extracted_files, 3);
+        assert_eq!(std::fs::read(dest.join("a_large_comp.bin")).unwrap(), large_compressible);
+        assert_eq!(std::fs::read(dest.join("b_stored_med.bin")).unwrap(), stored_med);
+        assert_eq!(std::fs::read(dest.join("c_tiny.txt")).unwrap(), tiny);
+        let re = ZipInspector::inspect(&zip_path).unwrap();
+        assert_eq!(re.total_entries, 3);
     }
 }

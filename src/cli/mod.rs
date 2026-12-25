@@ -2,12 +2,120 @@ pub mod bench;
 pub mod cancel;
 pub mod completions;
 pub mod inspect;
+pub mod plan;
+pub mod progress;
 pub mod resume;
 pub mod status;
 pub mod verify;
 
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+/// Parses a human-readable byte size string into exact bytes.
+/// Supports raw integers (`5368709120`), SI (`KB`, `MB`, `GB`, `TB`), and IEC (`KiB`, `MiB`, `GiB`, `TiB`),
+/// case-insensitive, optional fractional decimals (`2.5GiB`, `0.5GB`), and optional underscores.
+pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let cleaned: String = raw.trim().chars().filter(|c| *c != '_' && !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Err("Size value cannot be empty".to_string());
+    }
+
+    let split_idx = cleaned
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(cleaned.len());
+    let (num_str, unit_str) = cleaned.split_at(split_idx);
+    if num_str.is_empty() || num_str == "." {
+        return Err(format!("Invalid numeric size in '{}'", raw));
+    }
+
+    let unit_lower = unit_str.to_ascii_lowercase();
+    let multiplier: u128 = match unit_lower.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "m" | "mb" => 1_000_000,
+        "g" | "gb" => 1_000_000_000,
+        "t" | "tb" => 1_000_000_000_000,
+        "ki" | "kib" => 1_024,
+        "mi" | "mib" => 1_024 * 1_024,
+        "gi" | "gib" => 1_024 * 1_024 * 1_024,
+        "ti" | "tib" => 1_024u128 * 1_024 * 1_024 * 1_024,
+        other => return Err(format!("Unknown size unit '{}' in '{}' (use B, KB/MB/GB/TB, KiB/MiB/GiB/TiB)", other, raw)),
+    };
+
+    if num_str.contains('.') {
+        let val: f64 = num_str
+            .parse()
+            .map_err(|_| format!("Invalid decimal size '{}' in '{}'", num_str, raw))?;
+        if !val.is_finite() || val < 0.0 {
+            return Err(format!("Size must be non-negative finite number in '{}'", raw));
+        }
+        let bytes = val * (multiplier as f64);
+        if bytes > u64::MAX as f64 {
+            return Err(format!("Size '{}' overflows u64", raw));
+        }
+        Ok(bytes.round() as u64)
+    } else {
+        let val: u128 = num_str
+            .parse()
+            .map_err(|_| format!("Invalid integer size '{}' in '{}'", num_str, raw))?;
+        let total = val
+            .checked_mul(multiplier)
+            .ok_or_else(|| format!("Size '{}' overflows u64", raw))?;
+        u64::try_from(total).map_err(|_| format!("Size '{}' overflows u64", raw))
+    }
+}
+
+/// Prompts for interactive confirmation before destructive in-place archive reclamation.
+/// Returns Ok(true) if confirmed (or non-interactive / `--yes` passed), Ok(false) if user declined.
+pub fn confirm_destructive_reclaim(
+    archive: &Path,
+    destination: &Path,
+    stream_reclaim: bool,
+    min_free_bytes: Option<u64>,
+    max_disk_overhead: Option<u64>,
+    assume_yes: bool,
+) -> anyhow::Result<bool> {
+    if assume_yes || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Ok(true);
+    }
+
+    let mode = if stream_reclaim {
+        "in-place MID-ENTRY streaming hole punching (--reclaim-archive --stream-reclaim)"
+    } else {
+        "in-place entry-level hole punching (--reclaim-archive)"
+    };
+    eprintln!("WARNING: Destructive mode enabled: {}", mode);
+    eprintln!("  Archive:     {}", archive.display());
+    eprintln!("  Destination: {}", destination.display());
+    if stream_reclaim {
+        eprintln!("  Note:        Compressed bytes are punched BEFORE entry CRC-32 completes.");
+        eprintln!("               If aborted mid-entry, that entry cannot be re-extracted from the archive.");
+    }
+    if let Ok(plan) = plan::compute_extraction_plan(archive, destination, min_free_bytes) {
+        if let Some(f) = plan.dest_free_bytes {
+            eprintln!("  Free space:  {}", inspect::format_bytes(f));
+        }
+        eprintln!(
+            "  Est. peak:   {} (entry-reclaim) / {} (stream-reclaim)",
+            inspect::format_bytes(plan.peak_entry_reclaim_overhead_bytes),
+            inspect::format_bytes(plan.peak_stream_reclaim_overhead_bytes)
+        );
+    }
+    if let Some(floor) = min_free_bytes {
+        eprintln!("  Floor cap:   {}", inspect::format_bytes(floor));
+    }
+    if let Some(overhead) = max_disk_overhead {
+        eprintln!("  Overhead:    {}", inspect::format_bytes(overhead));
+    }
+    eprint!("Proceed and modify the source archive in-place? [y/N]: ");
+    io::stderr().flush()?;
+
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -54,6 +162,24 @@ pub enum Commands {
         limit: usize,
     },
 
+    /// Analyze archive feasibility, space requirements, and recommended flags (strictly read-only)
+    #[command(visible_alias = "p")]
+    Plan {
+        /// Path to the target archive (.zip)
+        archive: PathBuf,
+
+        /// Optional destination directory (defaults to archive parent directory)
+        destination: Option<PathBuf>,
+
+        /// Target minimum free disk space safety floor (e.g. 5GiB, 5GB, or bytes)
+        #[arg(long, visible_alias = "min-free-space", value_parser = parse_byte_size)]
+        min_free_bytes: Option<u64>,
+
+        /// Output pre-flight plan in JSON format
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Extract an archive with streaming verification and low disk space usage
     #[command(visible_alias = "x")]
     Extract {
@@ -79,6 +205,42 @@ pub enum Commands {
         #[arg(long)]
         reclaim_archive: bool,
 
+        /// Opt-in mid-entry progressive hole punching for very large entries (requires --reclaim-archive; destructive before CRC completes)
+        #[arg(long, requires = "reclaim_archive")]
+        stream_reclaim: bool,
+
+        /// Hard minimum free disk space safety floor (e.g. 5GiB, 5GB, or raw bytes)
+        #[arg(long, visible_alias = "min-free-space", value_parser = parse_byte_size)]
+        min_free_bytes: Option<u64>,
+
+        /// Maximum allowed net disk free-space decrease during extraction (e.g. 20GiB, 20GB, or bytes)
+        #[arg(long, value_parser = parse_byte_size)]
+        max_disk_overhead: Option<u64>,
+
+        /// Interval between mid-entry hole punches when --stream-reclaim is set (e.g. 32MiB, 64MiB)
+        #[arg(long, value_parser = parse_byte_size)]
+        stream_reclaim_interval: Option<u64>,
+
+        /// Streaming I/O buffer size (clamped to 64KiB..=64MiB, default: 4MiB)
+        #[arg(long, value_parser = parse_byte_size)]
+        io_buffer_size: Option<u64>,
+
+        /// Entry processing order: offset (default), smallest-first, best-ratio
+        #[arg(long, default_value = "offset", value_enum)]
+        entry_order: crate::extraction::EntryOrder,
+
+        /// Allow the OS to sleep during long extractions (by default sleep is inhibited on Windows)
+        #[arg(long)]
+        allow_sleep: bool,
+
+        /// Run full CRC-32 verification after extraction and delete source archive only if 0 failures
+        #[arg(long)]
+        delete_archive_after_verify: bool,
+
+        /// Skip interactive confirmation prompt for destructive reclamation modes
+        #[arg(short = 'y', long)]
+        yes: bool,
+
         /// Maximum allowed total uncompressed bytes across all entries (DoS defense)
         #[arg(long)]
         max_total_size: Option<u64>,
@@ -98,6 +260,10 @@ pub enum Commands {
         /// Output extraction summary in JSON format
         #[arg(long)]
         json: bool,
+
+        /// Stream throttled JSONL progress events to stdout (implies quiet human output)
+        #[arg(long)]
+        progress_json: bool,
     },
 
     /// Resume an interrupted extraction job
@@ -129,6 +295,42 @@ pub enum Commands {
         #[arg(long)]
         reclaim_archive: bool,
 
+        /// Opt-in mid-entry progressive hole punching during resume (requires --reclaim-archive; destructive before CRC completes)
+        #[arg(long, requires = "reclaim_archive")]
+        stream_reclaim: bool,
+
+        /// Hard minimum free disk space safety floor (e.g. 5GiB, 5GB, or raw bytes)
+        #[arg(long, visible_alias = "min-free-space", value_parser = parse_byte_size)]
+        min_free_bytes: Option<u64>,
+
+        /// Maximum allowed net disk free-space decrease during resume (e.g. 20GiB, 20GB, or bytes)
+        #[arg(long, value_parser = parse_byte_size)]
+        max_disk_overhead: Option<u64>,
+
+        /// Interval between mid-entry hole punches when --stream-reclaim is set (e.g. 32MiB, 64MiB)
+        #[arg(long, value_parser = parse_byte_size)]
+        stream_reclaim_interval: Option<u64>,
+
+        /// Streaming I/O buffer size (clamped to 64KiB..=64MiB, default: 4MiB)
+        #[arg(long, value_parser = parse_byte_size)]
+        io_buffer_size: Option<u64>,
+
+        /// Entry processing order: offset (default), smallest-first, best-ratio
+        #[arg(long, default_value = "offset", value_enum)]
+        entry_order: crate::extraction::EntryOrder,
+
+        /// Allow the OS to sleep during long extractions (by default sleep is inhibited on Windows)
+        #[arg(long)]
+        allow_sleep: bool,
+
+        /// Run full CRC-32 verification after extraction and delete source archive only if 0 failures
+        #[arg(long)]
+        delete_archive_after_verify: bool,
+
+        /// Skip interactive confirmation prompt for destructive reclamation modes
+        #[arg(short = 'y', long)]
+        yes: bool,
+
         /// Maximum allowed total uncompressed bytes across all entries (DoS defense)
         #[arg(long)]
         max_total_size: Option<u64>,
@@ -144,6 +346,10 @@ pub enum Commands {
         /// Output resume summary in JSON format
         #[arg(long)]
         json: bool,
+
+        /// Stream throttled JSONL progress events to stdout
+        #[arg(long)]
+        progress_json: bool,
     },
 
     /// Show current status and disk savings for a job
@@ -166,6 +372,10 @@ pub enum Commands {
         /// Output verification results in JSON format
         #[arg(long)]
         json: bool,
+
+        /// Stream throttled JSONL progress events to stdout
+        #[arg(long)]
+        progress_json: bool,
     },
 
     /// Cancel an interrupted or incomplete extraction job
@@ -208,4 +418,28 @@ pub enum Commands {
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_byte_size;
+
+    #[test]
+    fn test_parse_byte_size_variants() {
+        assert_eq!(parse_byte_size("0").unwrap(), 0);
+        assert_eq!(parse_byte_size("5368709120").unwrap(), 5_368_709_120);
+        assert_eq!(parse_byte_size("5_368_709_120").unwrap(), 5_368_709_120);
+        assert_eq!(parse_byte_size("5GiB").unwrap(), 5 * 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("5gib").unwrap(), 5 * 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("2.5GiB").unwrap(), 2_684_354_560);
+        assert_eq!(parse_byte_size("20GB").unwrap(), 20_000_000_000);
+        assert_eq!(parse_byte_size("512MiB").unwrap(), 512 * 1024 * 1024);
+        assert_eq!(parse_byte_size("500MB").unwrap(), 500_000_000);
+        assert_eq!(parse_byte_size("64KiB").unwrap(), 64 * 1024);
+        assert_eq!(parse_byte_size("1TB").unwrap(), 1_000_000_000_000);
+        assert_eq!(parse_byte_size("1TiB").unwrap(), 1_099_511_627_776);
+        assert!(parse_byte_size("").is_err());
+        assert!(parse_byte_size("10XB").is_err());
+        assert!(parse_byte_size("-5GiB").is_err());
+    }
 }

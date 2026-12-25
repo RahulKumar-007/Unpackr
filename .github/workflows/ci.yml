@@ -11,8 +11,12 @@ env:
 
 jobs:
   check-and-test:
-    name: Check, Lint & Test
-    runs-on: ubuntu-latest
+    name: Check, Lint & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,6 +27,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Install system dependencies (Linux GUI)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev
@@ -31,6 +36,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check code formatting
+        if: runner.os == 'Linux'
         run: cargo fmt --all --check
 
       - name: Run clippy

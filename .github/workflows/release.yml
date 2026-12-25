@@ -31,6 +31,10 @@ jobs:
             target: aarch64-apple-darwin
             features: default
             artifact_name: unpackr
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            features: default
+            artifact_name: unpackr
 
     steps:
       - name: Checkout code
@@ -61,7 +65,8 @@ jobs:
             cargo build --release --target ${{ matrix.target }}
           fi
 
-      - name: Package archive
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
@@ -76,6 +81,21 @@ jobs:
           tar -czvf "${ARCHIVE_NAME}.tar.gz" -C "/tmp" "${ARCHIVE_NAME}"
           mkdir -p dist
           mv "${ARCHIVE_NAME}.tar.gz" dist/
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $Tag = "${{ github.ref_name }}"
+          $ArchiveName = "${{ matrix.artifact_name }}-$Tag-${{ matrix.target }}"
+          $StageDir = Join-Path $env:RUNNER_TEMP $ArchiveName
+          New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+
+          Copy-Item "target\${{ matrix.target }}\release\unpackr.exe" $StageDir
+          Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" $StageDir
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Compress-Archive -Path $StageDir -DestinationPath "dist\$ArchiveName.zip" -Force
 
       - name: Build Debian, RPM, and AppImage packages
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -95,6 +115,7 @@ jobs:
           name: dist-${{ matrix.artifact_name }}-${{ matrix.target }}
           path: |
             dist/*.tar.gz
+            dist/*.zip
             dist/*.deb
             dist/*.rpm
             dist/*.AppImage
@@ -116,9 +137,9 @@ jobs:
       - name: Generate Checksums
         run: |
           mkdir -p release-assets
-          cp all-dist/*.tar.gz all-dist/*.deb all-dist/*.rpm all-dist/*.AppImage release-assets/ 2>/dev/null || cp all-dist/* release-assets/
+          cp all-dist/*.tar.gz all-dist/*.zip all-dist/*.deb all-dist/*.rpm all-dist/*.AppImage release-assets/ 2>/dev/null || cp all-dist/* release-assets/
           cd release-assets
-          sha256sum *.tar.gz *.deb *.rpm *.AppImage > SHA256SUMS.txt 2>/dev/null || sha256sum * > SHA256SUMS.txt
+          sha256sum *.tar.gz *.zip *.deb *.rpm *.AppImage > SHA256SUMS.txt 2>/dev/null || sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release

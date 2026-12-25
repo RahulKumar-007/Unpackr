@@ -2,7 +2,7 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum ReclamationError {
-    #[error("Filesystem does not support hole punching (FALLOC_FL_PUNCH_HOLE)")]
+    #[error("Filesystem does not support sparse hole punching")]
     UnsupportedFilesystem,
 
     #[error("Storage reclamation is not supported on this platform")]

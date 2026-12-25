@@ -1,0 +1,790 @@
+use crate::archive::{CompressionMethod, ZipArchiveInspection, ZipInspector};
+use crate::cli::inspect::format_bytes;
+use crate::extraction::{sort_entries_by_order, EntryOrder};
+use crate::reclamation::{
+    check_reclaim_writable, get_free_disk_bytes, get_physical_allocated_bytes,
+    get_sparse_granularity, supports_sparse_files,
+};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_RECOMMENDED_MIN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB
+const DEFAULT_STREAM_INTERVAL_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlanVerdict {
+    StandardOk,
+    EntryReclaimOk,
+    StreamReclaimRequired,
+    Infeasible,
+    Blocked,
+}
+
+impl PlanVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PlanVerdict::StandardOk => "StandardOk",
+            PlanVerdict::EntryReclaimOk => "EntryReclaimOk",
+            PlanVerdict::StreamReclaimRequired => "StreamReclaimRequired",
+            PlanVerdict::Infeasible => "Infeasible",
+            PlanVerdict::Blocked => "Blocked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MethodCounts {
+    pub stored: usize,
+    pub deflate: usize,
+    #[serde(default)]
+    pub deflate64: usize,
+    #[serde(default)]
+    pub bzip2: usize,
+    pub zstd: usize,
+    pub unsupported: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LargestEntryInfo {
+    pub name: String,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub method: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntryOrderPeaks {
+    pub offset: u64,
+    pub smallest_first: u64,
+    pub best_ratio: u64,
+    pub best_order: EntryOrder,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractionPlan {
+    pub archive_path: PathBuf,
+    pub destination: PathBuf,
+    pub archive_logical_bytes: u64,
+    pub archive_physical_bytes: u64,
+    pub is_zip64: bool,
+    pub total_entries: usize,
+    pub file_count: usize,
+    pub dir_count: usize,
+    pub total_compressed_bytes: u64,
+    pub total_uncompressed_bytes: u64,
+    pub net_expansion_bytes: u64,
+    pub method_counts: MethodCounts,
+    pub unsupported_entries: usize,
+    pub encrypted_entries: usize,
+    pub data_descriptor_entries: usize,
+    pub has_overlapping_entries: bool,
+    pub archive_writable_for_reclaim: bool,
+    pub archive_writable_error: Option<String>,
+    pub dest_sparse_supported: Option<bool>,
+    pub archive_sparse_supported: Option<bool>,
+    pub sparse_granularity_bytes: u64,
+    pub dest_free_bytes: Option<u64>,
+    pub archive_free_bytes: Option<u64>,
+    pub same_volume: bool,
+    pub largest_entry: Option<LargestEntryInfo>,
+    pub peak_standard_overhead_bytes: u64,
+    pub peak_entry_reclaim_overhead_bytes: u64,
+    pub peak_stream_reclaim_overhead_bytes: u64,
+    #[serde(default)]
+    pub entry_order_peaks: Option<EntryOrderPeaks>,
+    pub recommended_min_free_bytes: u64,
+    pub verdict: PlanVerdict,
+    pub reasons: Vec<String>,
+    pub recommended_command: Option<String>,
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(c) = path.canonicalize() {
+        return c;
+    }
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut missing = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => break,
+        }
+    }
+    let mut resolved = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+    for part in missing.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn volume_root(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut root = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => root.push(p.as_os_str()),
+            Component::RootDir => {
+                root.push(c.as_os_str());
+                break;
+            }
+            _ => break,
+        }
+    }
+    root
+}
+
+fn simulate_entry_list_peak(
+    entries: &[crate::archive::ZipEntryMetadata],
+    granularity: u64,
+    stream_interval: u64,
+) -> (u64, u64) {
+    let gran = granularity.max(1);
+    let mut entry_cum_extracted = 0u64;
+    let mut entry_cum_punched = 0u64;
+    let mut peak_entry_reclaim = 0u64;
+
+    let mut stream_cum_delta = 0i128;
+    let mut stream_edge_waste = 0u64;
+    let mut peak_stream_reclaim = 0u64;
+
+    for e in entries {
+        if e.is_dir {
+            continue;
+        }
+        let overhead_before = (entry_cum_extracted.saturating_add(e.uncompressed_size))
+            .saturating_sub(entry_cum_punched);
+        if overhead_before > peak_entry_reclaim {
+            peak_entry_reclaim = overhead_before;
+        }
+        entry_cum_extracted = entry_cum_extracted.saturating_add(e.uncompressed_size);
+        let entry_punched = crate::reclamation::puncher::compute_inward_reclaim_range(
+            e.data_offset,
+            e.compressed_size,
+            gran,
+        )
+        .map(|(_, len)| len)
+        .unwrap_or(0);
+        entry_cum_punched = entry_cum_punched.saturating_add(entry_punched);
+
+        let delta = e.uncompressed_size as i128 - e.compressed_size as i128;
+        let edge_rem = e.compressed_size.saturating_sub(entry_punched);
+        let prev_base = stream_cum_delta.max(0) as u64;
+        let post_delta = (stream_cum_delta + delta).max(0) as u64;
+        let in_flight_margin = if e.compressed_size >= stream_interval {
+            stream_interval.min(e.compressed_size)
+        } else {
+            e.compressed_size
+        };
+        let entry_peak = prev_base
+            .max(post_delta)
+            .saturating_add(stream_edge_waste)
+            .saturating_add(in_flight_margin);
+        if entry_peak > peak_stream_reclaim {
+            peak_stream_reclaim = entry_peak;
+        }
+        stream_cum_delta += delta;
+        stream_edge_waste = stream_edge_waste.saturating_add(edge_rem);
+    }
+
+    (peak_entry_reclaim, peak_stream_reclaim)
+}
+
+/// Pure simulation helper for peak overhead under standard, entry-level reclaim,
+/// and mid-entry streaming reclaim modes.
+pub fn simulate_peak_overheads(
+    inspection: &ZipArchiveInspection,
+    granularity: u64,
+    stream_interval: u64,
+) -> (u64, u64, u64) {
+    let (peak_entry, peak_stream) =
+        simulate_entry_list_peak(&inspection.entries, granularity, stream_interval);
+    (inspection.total_uncompressed_size, peak_entry, peak_stream)
+}
+
+/// Compares simulated entry-level reclaim peak overhead across all `EntryOrder` strategies.
+pub fn compare_entry_order_peaks(
+    inspection: &ZipArchiveInspection,
+    granularity: u64,
+    stream_interval: u64,
+) -> EntryOrderPeaks {
+    let offset_entries = sort_entries_by_order(&inspection.entries, EntryOrder::Offset);
+    let small_entries = sort_entries_by_order(&inspection.entries, EntryOrder::SmallestFirst);
+    let ratio_entries = sort_entries_by_order(&inspection.entries, EntryOrder::BestRatio);
+
+    let (offset, _) = simulate_entry_list_peak(&offset_entries, granularity, stream_interval);
+    let (smallest_first, _) = simulate_entry_list_peak(&small_entries, granularity, stream_interval);
+    let (best_ratio, _) = simulate_entry_list_peak(&ratio_entries, granularity, stream_interval);
+
+    let mut best_order = EntryOrder::Offset;
+    let mut best_peak = offset;
+    if best_ratio < best_peak {
+        best_order = EntryOrder::BestRatio;
+        best_peak = best_ratio;
+    }
+    if smallest_first < best_peak {
+        best_order = EntryOrder::SmallestFirst;
+    }
+
+    EntryOrderPeaks {
+        offset,
+        smallest_first,
+        best_ratio,
+        best_order,
+    }
+}
+
+/// Builds a strictly read-only pre-flight extraction plan without modifying archive or destination.
+pub fn compute_extraction_plan(
+    archive_path: &Path,
+    dest_dir: &Path,
+    min_free_bytes: Option<u64>,
+) -> Result<ExtractionPlan> {
+    let inspection = ZipInspector::inspect(archive_path)?;
+    let archive_physical_bytes =
+        get_physical_allocated_bytes(archive_path).unwrap_or(inspection.file_size);
+
+    let mut method_counts = MethodCounts {
+        stored: 0,
+        deflate: 0,
+        deflate64: 0,
+        bzip2: 0,
+        zstd: 0,
+        unsupported: 0,
+    };
+    let mut file_count = 0usize;
+    let mut dir_count = 0usize;
+    let mut encrypted_entries = 0usize;
+    let mut data_descriptor_entries = 0usize;
+    let mut largest_entry: Option<LargestEntryInfo> = None;
+
+    for e in &inspection.entries {
+        if e.is_dir {
+            dir_count += 1;
+        } else {
+            file_count += 1;
+        }
+        if e.is_encrypted() {
+            encrypted_entries += 1;
+        }
+        if e.has_data_descriptor() {
+            data_descriptor_entries += 1;
+        }
+        match e.compression_method {
+            CompressionMethod::Stored => method_counts.stored += 1,
+            CompressionMethod::Deflated => method_counts.deflate += 1,
+            CompressionMethod::Deflate64 => {
+                method_counts.deflate64 += 1;
+                if !e.compression_method.is_supported_in_build() {
+                    method_counts.unsupported += 1;
+                }
+            }
+            CompressionMethod::BZip2 => {
+                method_counts.bzip2 += 1;
+                if !e.compression_method.is_supported_in_build() {
+                    method_counts.unsupported += 1;
+                }
+            }
+            CompressionMethod::Zstd => {
+                method_counts.zstd += 1;
+                if !e.compression_method.is_supported_in_build() {
+                    method_counts.unsupported += 1;
+                }
+            }
+            CompressionMethod::Unsupported(_) => method_counts.unsupported += 1,
+        }
+        if !e.is_dir
+            && largest_entry
+                .as_ref()
+                .map(|l| e.uncompressed_size > l.uncompressed_size)
+                .unwrap_or(true)
+        {
+            largest_entry = Some(LargestEntryInfo {
+                name: e.name.clone(),
+                compressed_size: e.compressed_size,
+                uncompressed_size: e.uncompressed_size,
+                method: e.compression_method.as_str().to_string(),
+            });
+        }
+    }
+
+    let net_expansion_bytes = inspection
+        .total_uncompressed_size
+        .saturating_sub(inspection.total_compressed_size);
+
+    let (archive_writable_for_reclaim, archive_writable_error) =
+        match check_reclaim_writable(archive_path) {
+            Ok(()) => (true, None),
+            Err(e) => (false, Some(e.to_string())),
+        };
+
+    let dest_sparse_supported = supports_sparse_files(dest_dir);
+    let archive_sparse_supported = supports_sparse_files(archive_path);
+    let sparse_granularity_bytes = get_sparse_granularity(archive_path);
+    let dest_free_bytes = get_free_disk_bytes(dest_dir).ok();
+    let archive_free_bytes = get_free_disk_bytes(archive_path).ok();
+
+    let abs_dest = canonicalize_best_effort(dest_dir);
+    let abs_arch = canonicalize_best_effort(archive_path);
+    let same_volume = volume_root(&abs_dest) == volume_root(&abs_arch);
+
+    let (peak_standard_overhead_bytes, peak_entry_reclaim_overhead_bytes, peak_stream_reclaim_overhead_bytes) =
+        simulate_peak_overheads(&inspection, sparse_granularity_bytes, DEFAULT_STREAM_INTERVAL_BYTES);
+    let entry_order_peaks = compare_entry_order_peaks(
+        &inspection,
+        sparse_granularity_bytes,
+        DEFAULT_STREAM_INTERVAL_BYTES,
+    );
+
+    let recommended_min_free_bytes = min_free_bytes.unwrap_or(DEFAULT_RECOMMENDED_MIN_FREE_BYTES);
+    let mut reasons = Vec::new();
+    let mut verdict = PlanVerdict::StandardOk;
+
+    if method_counts.unsupported > 0 {
+        verdict = PlanVerdict::Blocked;
+        reasons.push(format!(
+            "{} entries use unsupported compression methods",
+            method_counts.unsupported
+        ));
+    }
+    if encrypted_entries > 0 {
+        verdict = PlanVerdict::Blocked;
+        reasons.push(format!("{} entries are encrypted (unsupported)", encrypted_entries));
+    }
+
+    if verdict != PlanVerdict::Blocked {
+        let usable_dest = dest_free_bytes
+            .map(|f| f.saturating_sub(recommended_min_free_bytes))
+            .unwrap_or(u64::MAX);
+
+        if peak_standard_overhead_bytes <= usable_dest {
+            verdict = PlanVerdict::StandardOk;
+            reasons.push("Destination has enough free space for non-destructive standard extraction".to_string());
+        } else if inspection.has_overlapping_entries {
+            verdict = PlanVerdict::Blocked;
+            reasons.push("Insufficient free space for standard extraction, and overlapping entries forbid in-place reclamation".to_string());
+        } else if archive_sparse_supported == Some(false) {
+            verdict = PlanVerdict::Blocked;
+            reasons.push("Insufficient free space for standard extraction, and archive filesystem does not support sparse hole punching".to_string());
+        } else if !archive_writable_for_reclaim {
+            verdict = PlanVerdict::Blocked;
+            reasons.push(format!(
+                "Insufficient free space for standard extraction, and archive is not writable for reclamation: {}",
+                archive_writable_error.clone().unwrap_or_default()
+            ));
+        } else if same_volume && peak_entry_reclaim_overhead_bytes <= usable_dest {
+            verdict = PlanVerdict::EntryReclaimOk;
+            reasons.push("Standard extraction will not fit safely; entry-level --reclaim-archive fits within free space and safety floor".to_string());
+        } else if same_volume && peak_stream_reclaim_overhead_bytes <= usable_dest {
+            verdict = PlanVerdict::StreamReclaimRequired;
+            reasons.push("Entry-level reclamation exceeds free space; mid-entry --reclaim-archive --stream-reclaim fits safely".to_string());
+        } else if !same_volume {
+            verdict = PlanVerdict::Infeasible;
+            reasons.push("Archive and destination are on different volumes; reclaiming archive does not free space on destination volume".to_string());
+        } else {
+            verdict = PlanVerdict::Infeasible;
+            reasons.push(format!(
+                "Even mid-entry stream reclamation needs ~{} peak overhead, exceeding usable free space (~{}) after {} safety floor",
+                format_bytes(peak_stream_reclaim_overhead_bytes),
+                format_bytes(usable_dest),
+                format_bytes(recommended_min_free_bytes)
+            ));
+        }
+    }
+
+    if entry_order_peaks.best_order != EntryOrder::Offset
+        && matches!(verdict, PlanVerdict::EntryReclaimOk | PlanVerdict::StreamReclaimRequired)
+    {
+        let (order_flag, best_peak) = match entry_order_peaks.best_order {
+            EntryOrder::BestRatio => ("best-ratio", entry_order_peaks.best_ratio),
+            EntryOrder::SmallestFirst => ("smallest-first", entry_order_peaks.smallest_first),
+            EntryOrder::Offset => ("offset", entry_order_peaks.offset),
+        };
+        if best_peak < entry_order_peaks.offset {
+            reasons.push(format!(
+                "Ordering with --entry-order {} lowers entry-level peak from {} to {}",
+                order_flag,
+                format_bytes(entry_order_peaks.offset),
+                format_bytes(best_peak)
+            ));
+        }
+    }
+
+    let arch_s = archive_path.display();
+    let dest_s = dest_dir.display();
+    let recommended_command = match verdict {
+        PlanVerdict::StandardOk => Some(format!(
+            "unpackr extract \"{}\" \"{}\" --min-free-bytes {}",
+            arch_s, dest_s, recommended_min_free_bytes
+        )),
+        PlanVerdict::EntryReclaimOk => Some(format!(
+            "unpackr extract \"{}\" \"{}\" --reclaim-archive --min-free-bytes {}",
+            arch_s, dest_s, recommended_min_free_bytes
+        )),
+        PlanVerdict::StreamReclaimRequired => Some(format!(
+            "unpackr extract \"{}\" \"{}\" --reclaim-archive --stream-reclaim --min-free-bytes {}",
+            arch_s, dest_s, recommended_min_free_bytes
+        )),
+        PlanVerdict::Infeasible | PlanVerdict::Blocked => None,
+    };
+
+    let unsupported_entries = method_counts.unsupported;
+    Ok(ExtractionPlan {
+        archive_path: archive_path.to_path_buf(),
+        destination: dest_dir.to_path_buf(),
+        archive_logical_bytes: inspection.file_size,
+        archive_physical_bytes,
+        is_zip64: inspection.is_zip64,
+        total_entries: inspection.total_entries,
+        file_count,
+        dir_count,
+        total_compressed_bytes: inspection.total_compressed_size,
+        total_uncompressed_bytes: inspection.total_uncompressed_size,
+        net_expansion_bytes,
+        method_counts,
+        unsupported_entries,
+        encrypted_entries,
+        data_descriptor_entries,
+        has_overlapping_entries: inspection.has_overlapping_entries,
+        archive_writable_for_reclaim,
+        archive_writable_error,
+        dest_sparse_supported,
+        archive_sparse_supported,
+        sparse_granularity_bytes,
+        dest_free_bytes,
+        archive_free_bytes,
+        same_volume,
+        largest_entry,
+        peak_standard_overhead_bytes,
+        peak_entry_reclaim_overhead_bytes,
+        peak_stream_reclaim_overhead_bytes,
+        entry_order_peaks: Some(entry_order_peaks),
+        recommended_min_free_bytes,
+        verdict,
+        reasons,
+        recommended_command,
+    })
+}
+
+pub fn run_plan(
+    archive_path: &Path,
+    destination: Option<PathBuf>,
+    min_free_bytes: Option<u64>,
+    json: bool,
+) -> Result<()> {
+    let dest = destination
+        .or_else(|| archive_path.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let plan = compute_extraction_plan(archive_path, &dest, min_free_bytes)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
+
+    println!("================================================================================");
+    println!("                         UNPACKR PRE-FLIGHT PLAN                                ");
+    println!("================================================================================");
+    println!("Archive:              {}", plan.archive_path.display());
+    println!("Destination:          {}", plan.destination.display());
+    println!(
+        "Archive Size:         {} logical / {} physical",
+        format_bytes(plan.archive_logical_bytes),
+        format_bytes(plan.archive_physical_bytes)
+    );
+    println!(
+        "Entries:              {} total ({} files, {} dirs) | Zip64: {}",
+        plan.total_entries,
+        plan.file_count,
+        plan.dir_count,
+        if plan.is_zip64 { "Yes" } else { "No" }
+    );
+    println!(
+        "Totals:               {} compressed -> {} uncompressed (net expansion: {})",
+        format_bytes(plan.total_compressed_bytes),
+        format_bytes(plan.total_uncompressed_bytes),
+        format_bytes(plan.net_expansion_bytes)
+    );
+    println!(
+        "Methods:              Stored={}, Deflate={}, Deflate64={}, BZip2={}, Zstd={}, Unsupported={}",
+        plan.method_counts.stored,
+        plan.method_counts.deflate,
+        plan.method_counts.deflate64,
+        plan.method_counts.bzip2,
+        plan.method_counts.zstd,
+        plan.method_counts.unsupported
+    );
+    println!(
+        "Flags / Risks:        encrypted={}, data_desc={}, overlaps={}",
+        plan.encrypted_entries,
+        plan.data_descriptor_entries,
+        if plan.has_overlapping_entries { "YES" } else { "No" }
+    );
+    println!(
+        "Reclaim Writable:     {}",
+        if plan.archive_writable_for_reclaim {
+            "Yes".to_string()
+        } else {
+            format!(
+                "No ({})",
+                plan.archive_writable_error.as_deref().unwrap_or("locked/read-only")
+            )
+        }
+    );
+    println!(
+        "Sparse Support:       dest={:?}, archive={:?}, granularity={}",
+        plan.dest_sparse_supported,
+        plan.archive_sparse_supported,
+        format_bytes(plan.sparse_granularity_bytes)
+    );
+    if let Some(f) = plan.dest_free_bytes {
+        println!(
+            "Free Space (dest):    {} (same volume as archive: {})",
+            format_bytes(f),
+            if plan.same_volume { "Yes" } else { "No" }
+        );
+    }
+    if let Some(ref largest) = plan.largest_entry {
+        println!(
+            "Largest Entry:        {} ({} compressed / {} uncompressed, {})",
+            largest.name,
+            format_bytes(largest.compressed_size),
+            format_bytes(largest.uncompressed_size),
+            largest.method
+        );
+    }
+    println!("--------------------------------------------------------------------------------");
+    println!(
+        "Peak Standard:        {}",
+        format_bytes(plan.peak_standard_overhead_bytes)
+    );
+    println!(
+        "Peak Entry-Reclaim:   {}",
+        format_bytes(plan.peak_entry_reclaim_overhead_bytes)
+    );
+    println!(
+        "Peak Stream-Reclaim:  {}",
+        format_bytes(plan.peak_stream_reclaim_overhead_bytes)
+    );
+    if let Some(ref peaks) = plan.entry_order_peaks {
+        println!(
+            "Entry-Order Peaks:    offset={}, smallest-first={}, best-ratio={}",
+            format_bytes(peaks.offset),
+            format_bytes(peaks.smallest_first),
+            format_bytes(peaks.best_ratio)
+        );
+    }
+    println!(
+        "Safety Floor:         {}",
+        format_bytes(plan.recommended_min_free_bytes)
+    );
+    println!("--------------------------------------------------------------------------------");
+    println!("Verdict:              {}", plan.verdict.as_str());
+    for reason in &plan.reasons {
+        println!("  - {}", reason);
+    }
+    if let Some(ref cmd) = plan.recommended_command {
+        println!("Recommended Command:  {}", cmd);
+    }
+    println!("================================================================================");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn make_raw_stored_zip(path: &Path, name: &str, flags: u16, data: &[u8]) {
+        let mut f = std::fs::File::create(path).unwrap();
+        let mut h = crc32fast::Hasher::new();
+        h.update(data);
+        let crc = h.finalize();
+        let nb = name.as_bytes();
+
+        let mut lfh = Vec::new();
+        lfh.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        lfh.extend_from_slice(&20u16.to_le_bytes());
+        lfh.extend_from_slice(&flags.to_le_bytes());
+        lfh.extend_from_slice(&0u16.to_le_bytes());
+        lfh.extend_from_slice(&0u16.to_le_bytes());
+        lfh.extend_from_slice(&0u16.to_le_bytes());
+        lfh.extend_from_slice(&crc.to_le_bytes());
+        lfh.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        lfh.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        lfh.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        lfh.extend_from_slice(&0u16.to_le_bytes());
+        lfh.extend_from_slice(nb);
+        f.write_all(&lfh).unwrap();
+        f.write_all(data).unwrap();
+
+        let cd_off = (lfh.len() + data.len()) as u32;
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&flags.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(nb);
+        f.write_all(&cd).unwrap();
+
+        let mut eocd = Vec::new();
+        eocd.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        eocd.extend_from_slice(&1u16.to_le_bytes());
+        eocd.extend_from_slice(&1u16.to_le_bytes());
+        eocd.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        eocd.extend_from_slice(&cd_off.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        f.write_all(&eocd).unwrap();
+    }
+
+    #[test]
+    fn test_plan_standard_ok_and_blocked_encrypted() {
+        let dir = TempDir::new().unwrap();
+        let ok_zip = dir.path().join("ok.zip");
+        make_raw_stored_zip(&ok_zip, "a.bin", 0, &[1u8; 4096]);
+        let plan_ok = compute_extraction_plan(&ok_zip, dir.path(), Some(1024)).unwrap();
+        assert_eq!(plan_ok.verdict, PlanVerdict::StandardOk);
+        assert_eq!(plan_ok.file_count, 1);
+        assert_eq!(plan_ok.method_counts.stored, 1);
+        assert!(plan_ok.archive_writable_for_reclaim);
+
+        let enc_zip = dir.path().join("enc.zip");
+        make_raw_stored_zip(&enc_zip, "secret.bin", 0x0001, &[2u8; 16]);
+        let plan_enc = compute_extraction_plan(&enc_zip, dir.path(), Some(1024)).unwrap();
+        assert_eq!(plan_enc.verdict, PlanVerdict::Blocked);
+        assert_eq!(plan_enc.encrypted_entries, 1);
+    }
+
+    #[test]
+    fn test_canonicalize_best_effort_nonexistent_relative() {
+        let rel = Path::new("definitely_nonexistent_unpackr_dir_xyz/sub");
+        let resolved = canonicalize_best_effort(rel);
+        assert!(resolved.is_absolute(), "expected absolute path, got {:?}", resolved);
+        assert!(!volume_root(&resolved).as_os_str().is_empty());
+    }
+
+    #[test]
+    fn test_plan_stream_reclaim_required_or_infeasible_floor() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("big.zip");
+        make_raw_stored_zip(&zip_path, "big.bin", 0, &[3u8; 256 * 1024]);
+        let free = get_free_disk_bytes(dir.path()).unwrap();
+        // Force usable free space to 0 (strictly below 256 KiB entry size) deterministically.
+        let floor = free.saturating_add(1024 * 1024);
+        let plan = compute_extraction_plan(&zip_path, dir.path(), Some(floor)).unwrap();
+        assert_eq!(plan.verdict, PlanVerdict::Infeasible);
+        assert!(plan.recommended_command.is_none());
+    }
+
+    #[test]
+    fn test_plan_entry_order_peak_comparison() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("multi.zip");
+        // Build a two-entry zip with a highly compressible large entry before a stored entry
+        let mut f = std::fs::File::create(&zip_path).unwrap();
+        let big_uncomp = vec![0x42u8; 512 * 1024];
+        let mut big_comp = Vec::new();
+        {
+            use flate2::write::DeflateEncoder;
+            use flate2::Compression;
+            let mut enc = DeflateEncoder::new(&mut big_comp, Compression::best());
+            enc.write_all(&big_uncomp).unwrap();
+            enc.finish().unwrap();
+        }
+        let stored = vec![0x77u8; 256 * 1024];
+        let mut cd = Vec::new();
+        let mut off = 0u64;
+        for (name, method, comp, uncomp) in [
+            ("big_comp.bin", 8u16, big_comp.as_slice(), big_uncomp.as_slice()),
+            ("stored.bin", 0u16, stored.as_slice(), stored.as_slice()),
+        ] {
+            let mut h = crc32fast::Hasher::new();
+            h.update(uncomp);
+            let crc = h.finalize();
+            let nb = name.as_bytes();
+            let mut lfh = Vec::new();
+            lfh.extend_from_slice(&0x04034b50u32.to_le_bytes());
+            lfh.extend_from_slice(&20u16.to_le_bytes());
+            lfh.extend_from_slice(&0u16.to_le_bytes());
+            lfh.extend_from_slice(&method.to_le_bytes());
+            lfh.extend_from_slice(&0u32.to_le_bytes());
+            lfh.extend_from_slice(&crc.to_le_bytes());
+            lfh.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            lfh.extend_from_slice(&(uncomp.len() as u32).to_le_bytes());
+            lfh.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            lfh.extend_from_slice(&0u16.to_le_bytes());
+            lfh.extend_from_slice(nb);
+            f.write_all(&lfh).unwrap();
+            f.write_all(comp).unwrap();
+
+            cd.extend_from_slice(&0x02014b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(uncomp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(off as u32).to_le_bytes());
+            cd.extend_from_slice(nb);
+            off += (lfh.len() + comp.len()) as u64;
+        }
+        let cd_len = cd.len() as u32;
+        f.write_all(&cd).unwrap();
+        let mut eocd = Vec::new();
+        eocd.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        eocd.extend_from_slice(&0u32.to_le_bytes());
+        eocd.extend_from_slice(&2u16.to_le_bytes());
+        eocd.extend_from_slice(&2u16.to_le_bytes());
+        eocd.extend_from_slice(&cd_len.to_le_bytes());
+        eocd.extend_from_slice(&(off as u32).to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes());
+        f.write_all(&eocd).unwrap();
+
+        let insp = ZipInspector::inspect(&zip_path).unwrap();
+        let peaks = compare_entry_order_peaks(&insp, 65_536, 32 * 1024 * 1024);
+        assert!(
+            peaks.best_ratio <= peaks.offset,
+            "expected best_ratio ({}) <= offset ({})",
+            peaks.best_ratio,
+            peaks.offset
+        );
+        assert!(peaks.smallest_first <= peaks.offset);
+    }
+}

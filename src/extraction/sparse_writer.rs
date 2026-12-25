@@ -14,6 +14,14 @@ pub struct SparseWriter {
 
 impl SparseWriter {
     pub fn new(file: File, enable_sparse: bool) -> Self {
+        #[cfg(windows)]
+        if enable_sparse {
+            // Best-effort: NTFS/ReFS require FSCTL_SET_SPARSE before seeking past EOF
+            // produces sparse holes instead of zero-filled physical clusters.
+            // Errors are ignored so extraction still succeeds on FAT32/exFAT.
+            let _ = crate::reclamation::win_fs::set_sparse(&file);
+        }
+
         Self {
             file,
             enable_sparse,

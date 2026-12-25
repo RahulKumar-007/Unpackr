@@ -71,11 +71,20 @@ impl ZipInspector {
             let data_offset = Self::resolve_data_offset(&mut file, entry.local_header_offset)?;
             entry.data_offset = data_offset;
 
-            if entry.data_end_offset() > cd_offset {
+            let data_end = entry.checked_data_end_offset().ok_or_else(|| {
+                anyhow!(
+                    "Corrupt archive: entry '{}' data range overflows u64 (data_offset={}, compressed_size={})",
+                    entry.name,
+                    entry.data_offset,
+                    entry.compressed_size
+                )
+            })?;
+
+            if data_end > cd_offset {
                 bail!(
                     "Corrupt archive: entry '{}' compressed data range ends at {}, exceeding central directory offset ({})",
                     entry.name,
-                    entry.data_end_offset(),
+                    data_end,
                     cd_offset
                 );
             }
@@ -84,8 +93,14 @@ impl ZipInspector {
         // 5. Detect overlapping payload ranges (e.g. Fifield non-linear zip bomb)
         let has_overlapping_entries = Self::detect_overlapping_entries(&entries);
 
-        let total_uncompressed_size = entries.iter().map(|e| e.uncompressed_size).sum();
-        let total_compressed_size = entries.iter().map(|e| e.compressed_size).sum();
+        let total_uncompressed_size = entries
+            .iter()
+            .try_fold(0u64, |acc, e| acc.checked_add(e.uncompressed_size))
+            .ok_or_else(|| anyhow!("Corrupt archive: total uncompressed size overflows u64"))?;
+        let total_compressed_size = entries
+            .iter()
+            .try_fold(0u64, |acc, e| acc.checked_add(e.compressed_size))
+            .ok_or_else(|| anyhow!("Corrupt archive: total compressed size overflows u64"))?;
 
         Ok(ZipArchiveInspection {
             path: path.to_path_buf(),
@@ -190,6 +205,10 @@ impl ZipInspector {
         file_size: u64,
         eocd: &EocdRecord,
     ) -> Result<(u64, u64, u64, bool)> {
+        let needs_zip64 = eocd.cd_offset == 0xFFFF_FFFF
+            || eocd.cd_size == 0xFFFF_FFFF
+            || eocd.total_entries == 0xFFFF;
+
         // Zip64 EOCD Locator is 20 bytes preceding the standard EOCD
         if eocd.offset_in_file >= 20 {
             let locator_offset = eocd.offset_in_file - 20;
@@ -209,59 +228,110 @@ impl ZipInspector {
                         loc_buf[15],
                     ]);
 
-                    if zip64_eocd_offset < file_size {
-                        file.seek(SeekFrom::Start(zip64_eocd_offset))?;
-                        let mut rec_buf = [0u8; 56];
-                        if file.read_exact(&mut rec_buf).is_ok() {
-                            let rec_sig = u32::from_le_bytes([
-                                rec_buf[0], rec_buf[1], rec_buf[2], rec_buf[3],
-                            ]);
-                            if rec_sig == SIGNATURE_ZIP64_EOCD_RECORD {
-                                let total_entries = u64::from_le_bytes([
-                                    rec_buf[32],
-                                    rec_buf[33],
-                                    rec_buf[34],
-                                    rec_buf[35],
-                                    rec_buf[36],
-                                    rec_buf[37],
-                                    rec_buf[38],
-                                    rec_buf[39],
-                                ]);
-                                let cd_size = u64::from_le_bytes([
-                                    rec_buf[40],
-                                    rec_buf[41],
-                                    rec_buf[42],
-                                    rec_buf[43],
-                                    rec_buf[44],
-                                    rec_buf[45],
-                                    rec_buf[46],
-                                    rec_buf[47],
-                                ]);
-                                let cd_offset = u64::from_le_bytes([
-                                    rec_buf[48],
-                                    rec_buf[49],
-                                    rec_buf[50],
-                                    rec_buf[51],
-                                    rec_buf[52],
-                                    rec_buf[53],
-                                    rec_buf[54],
-                                    rec_buf[55],
-                                ]);
-                                return Ok((cd_offset, cd_size, total_entries, true));
-                            }
-                        }
+                    let rec_end = zip64_eocd_offset.checked_add(56).ok_or_else(|| {
+                        anyhow!("Corrupt Zip64 EOCD offset overflows u64")
+                    })?;
+                    if rec_end > file_size {
+                        bail!(
+                            "Corrupt Zip64 EOCD record range [{}..{}) exceeds file size {}",
+                            zip64_eocd_offset,
+                            rec_end,
+                            file_size
+                        );
                     }
+
+                    file.seek(SeekFrom::Start(zip64_eocd_offset))?;
+                    let mut rec_buf = [0u8; 56];
+                    file.read_exact(&mut rec_buf).with_context(|| {
+                        format!(
+                            "Failed to read Zip64 EOCD record at offset {}",
+                            zip64_eocd_offset
+                        )
+                    })?;
+                    let rec_sig = u32::from_le_bytes([
+                        rec_buf[0], rec_buf[1], rec_buf[2], rec_buf[3],
+                    ]);
+                    if rec_sig != SIGNATURE_ZIP64_EOCD_RECORD {
+                        bail!(
+                            "Invalid Zip64 EOCD record signature at offset {}: 0x{:08X}",
+                            zip64_eocd_offset,
+                            rec_sig
+                        );
+                    }
+
+                    let total_entries = u64::from_le_bytes([
+                        rec_buf[32],
+                        rec_buf[33],
+                        rec_buf[34],
+                        rec_buf[35],
+                        rec_buf[36],
+                        rec_buf[37],
+                        rec_buf[38],
+                        rec_buf[39],
+                    ]);
+                    let cd_size = u64::from_le_bytes([
+                        rec_buf[40],
+                        rec_buf[41],
+                        rec_buf[42],
+                        rec_buf[43],
+                        rec_buf[44],
+                        rec_buf[45],
+                        rec_buf[46],
+                        rec_buf[47],
+                    ]);
+                    let cd_offset = u64::from_le_bytes([
+                        rec_buf[48],
+                        rec_buf[49],
+                        rec_buf[50],
+                        rec_buf[51],
+                        rec_buf[52],
+                        rec_buf[53],
+                        rec_buf[54],
+                        rec_buf[55],
+                    ]);
+
+                    let cd_end = cd_offset.checked_add(cd_size).ok_or_else(|| {
+                        anyhow!("Corrupt Zip64 central directory range overflows u64")
+                    })?;
+                    if cd_end > file_size {
+                        bail!(
+                            "Corrupt Zip64 central directory range [{}..{}) exceeds file size {}",
+                            cd_offset,
+                            cd_end,
+                            file_size
+                        );
+                    }
+
+                    return Ok((cd_offset, cd_size, total_entries, true));
                 }
             }
         }
 
+        if needs_zip64 {
+            bail!(
+                "Archive EOCD contains 32-bit sentinel values (cd_offset=0x{:08X}, cd_size=0x{:08X}, entries=0x{:04X}) but no valid Zip64 EOCD record was found",
+                eocd.cd_offset,
+                eocd.cd_size,
+                eocd.total_entries
+            );
+        }
+
+        let cd_offset = eocd.cd_offset as u64;
+        let cd_size = eocd.cd_size as u64;
+        let cd_end = cd_offset
+            .checked_add(cd_size)
+            .ok_or_else(|| anyhow!("Corrupt central directory range overflows u64"))?;
+        if cd_end > file_size {
+            bail!(
+                "Corrupt central directory range [{}..{}) exceeds file size {}",
+                cd_offset,
+                cd_end,
+                file_size
+            );
+        }
+
         // Standard 32-bit ZIP
-        Ok((
-            eocd.cd_offset as u64,
-            eocd.cd_size as u64,
-            eocd.total_entries as u64,
-            false,
-        ))
+        Ok((cd_offset, cd_size, eocd.total_entries as u64, false))
     }
 
     fn parse_central_directory(
@@ -288,6 +358,7 @@ impl ZipInspector {
                 );
             }
 
+            let gp_flags = u16::from_le_bytes([header[8], header[9]]);
             let method_raw = u16::from_le_bytes([header[10], header[11]]);
             let compression_method = CompressionMethod::from_u16(method_raw);
             let crc32 = u32::from_le_bytes([header[16], header[17], header[18], header[19]]);
@@ -318,12 +389,29 @@ impl ZipInspector {
             }
 
             // Parse Zip64 Extra Field (Tag 0x0001) if present
-            Self::parse_zip64_extra(
+            let (need_uncomp64, need_comp64, need_off64) = (
+                uncomp_size == 0xFFFF_FFFF,
+                comp_size == 0xFFFF_FFFF,
+                local_header_offset == 0xFFFF_FFFF,
+            );
+            let (got_uncomp64, got_comp64, got_off64) = Self::parse_zip64_extra(
                 &extra_buf,
                 &mut uncomp_size,
                 &mut comp_size,
                 &mut local_header_offset,
             );
+            if (need_uncomp64 && !got_uncomp64)
+                || (need_comp64 && !got_comp64)
+                || (need_off64 && !got_off64)
+            {
+                bail!(
+                    "Corrupt Zip64 entry '{}': missing required 64-bit field in extra tag 0x0001 (uncomp={}, comp={}, offset={})",
+                    name,
+                    got_uncomp64,
+                    got_comp64,
+                    got_off64
+                );
+            }
 
             let is_dir = name.ends_with('/') || (external_attrs & 0x10 != 0);
             // Unix file mode symlink test: S_IFLNK is 0o120000
@@ -341,6 +429,7 @@ impl ZipInspector {
                 is_dir,
                 is_symlink,
                 external_attributes: external_attrs,
+                general_purpose_flags: gp_flags,
                 state: EntryState::Pending,
             });
         }
@@ -353,7 +442,10 @@ impl ZipInspector {
         uncomp_size: &mut u64,
         comp_size: &mut u64,
         local_header_offset: &mut u64,
-    ) {
+    ) -> (bool, bool, bool) {
+        let mut got_uncomp = false;
+        let mut got_comp = false;
+        let mut got_offset = false;
         let mut pos = 0;
         while pos + 4 <= extra_buf.len() {
             let tag = u16::from_le_bytes([extra_buf[pos], extra_buf[pos + 1]]);
@@ -368,7 +460,7 @@ impl ZipInspector {
                 let mut data_pos = pos;
                 let end = pos + block_size;
 
-                if *uncomp_size == 0xFFFFFFFF && data_pos + 8 <= end {
+                if *uncomp_size == 0xFFFF_FFFF && data_pos + 8 <= end {
                     *uncomp_size = u64::from_le_bytes([
                         extra_buf[data_pos],
                         extra_buf[data_pos + 1],
@@ -380,9 +472,10 @@ impl ZipInspector {
                         extra_buf[data_pos + 7],
                     ]);
                     data_pos += 8;
+                    got_uncomp = true;
                 }
 
-                if *comp_size == 0xFFFFFFFF && data_pos + 8 <= end {
+                if *comp_size == 0xFFFF_FFFF && data_pos + 8 <= end {
                     *comp_size = u64::from_le_bytes([
                         extra_buf[data_pos],
                         extra_buf[data_pos + 1],
@@ -394,9 +487,10 @@ impl ZipInspector {
                         extra_buf[data_pos + 7],
                     ]);
                     data_pos += 8;
+                    got_comp = true;
                 }
 
-                if *local_header_offset == 0xFFFFFFFF && data_pos + 8 <= end {
+                if *local_header_offset == 0xFFFF_FFFF && data_pos + 8 <= end {
                     *local_header_offset = u64::from_le_bytes([
                         extra_buf[data_pos],
                         extra_buf[data_pos + 1],
@@ -407,11 +501,13 @@ impl ZipInspector {
                         extra_buf[data_pos + 6],
                         extra_buf[data_pos + 7],
                     ]);
+                    got_offset = true;
                 }
             }
 
             pos += block_size;
         }
+        (got_uncomp, got_comp, got_offset)
     }
 
     /// Resolves the exact data offset by inspecting the Local File Header at `local_header_offset`.
@@ -438,7 +534,16 @@ impl ZipInspector {
         let name_len = u16::from_le_bytes([header[26], header[27]]) as u64;
         let extra_len = u16::from_le_bytes([header[28], header[29]]) as u64;
 
-        Ok(local_header_offset + 30 + name_len + extra_len)
+        local_header_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(name_len))
+            .and_then(|v| v.checked_add(extra_len))
+            .ok_or_else(|| {
+                anyhow!(
+                    "Local File Header data offset overflows u64 at offset {}",
+                    local_header_offset
+                )
+            })
     }
 }
 
@@ -456,5 +561,52 @@ mod tests {
 
         let result = ZipInspector::inspect(tmp.path());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_zip64_missing_extra_field_rejected() {
+        let mut uncomp = 0xFFFF_FFFFu64;
+        let mut comp = 0xFFFF_FFFFu64;
+        let mut off = 0u64;
+        let (got_u, got_c, got_o) = ZipInspector::parse_zip64_extra(&[], &mut uncomp, &mut comp, &mut off);
+        assert!(!got_u && !got_c && !got_o);
+        assert_eq!(uncomp, 0xFFFF_FFFF);
+        assert_eq!(comp, 0xFFFF_FFFF);
+
+        // Valid Zip64 extra field with uncomp + comp
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra.extend_from_slice(&16u16.to_le_bytes());
+        extra.extend_from_slice(&(5_000_000_000u64).to_le_bytes());
+        extra.extend_from_slice(&(4_000_000_000u64).to_le_bytes());
+        let (got_u, got_c, got_o) = ZipInspector::parse_zip64_extra(&extra, &mut uncomp, &mut comp, &mut off);
+        assert!(got_u && got_c && !got_o);
+        assert_eq!(uncomp, 5_000_000_000);
+        assert_eq!(comp, 4_000_000_000);
+    }
+
+    #[test]
+    fn test_entry_flags_and_zstd_method() {
+        assert_eq!(CompressionMethod::from_u16(93), CompressionMethod::Zstd);
+        assert_eq!(CompressionMethod::Zstd.as_str(), "Zstd");
+
+        let e = ZipEntryMetadata {
+            index: 0,
+            name: "enc.bin".to_string(),
+            compressed_size: 10,
+            uncompressed_size: 10,
+            compression_method: CompressionMethod::Zstd,
+            crc32: 0,
+            local_header_offset: 0,
+            data_offset: 30,
+            is_dir: false,
+            is_symlink: false,
+            external_attributes: 0,
+            general_purpose_flags: 0x0009,
+            state: EntryState::Pending,
+        };
+        assert!(e.is_encrypted());
+        assert!(e.has_data_descriptor());
+        assert_eq!(e.checked_data_end_offset(), Some(40));
     }
 }
