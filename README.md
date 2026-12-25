@@ -131,12 +131,12 @@ Unpackr maintains an atomic write-ahead manifest at `<destination>/.unpackr/mani
 ```mermaid
 stateDiagram-v2
     [*] --> Pending
-    Pending --> Extracting: Streaming worker starts (persists guardrails)
-    Extracting --> Extracted: Written to .<name>.unpackr_tmp_<pid>
-    Extracted --> Verified: CRC-32 verified & atomic rename
-    Verified --> Reclaimed: Inward aligned hole punched (--reclaim-archive)
-    Extracting --> Failed: Decompression error / CRC mismatch / guardrail abort
-    Failed --> Pending: unpackr resume --retry-failed
+    Pending --> Extracting: start streaming worker
+    Extracting --> Extracted: stage to temp file
+    Extracted --> Verified: CRC-32 pass and atomic rename
+    Verified --> Reclaimed: punch aligned holes
+    Extracting --> Failed: decode error or guardrail abort
+    Failed --> Pending: resume with retry failed
 ```
 
 - **Guardrail Persistence:** `manifest.json` persists `stream_reclaim`, `min_free_bytes`, `max_disk_overhead`, `stream_reclaim_interval_bytes`, and per-entry `last_punched_offset` so `unpackr resume` inherits safety limits automatically.
