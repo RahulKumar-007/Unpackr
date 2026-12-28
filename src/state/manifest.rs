@@ -51,6 +51,10 @@ pub struct EntryManifestRecord {
     pub blake3: Option<String>,
     #[serde(default = "default_true")]
     pub reclaimable: bool,
+    #[serde(default)]
+    pub is_symlink: bool,
+    #[serde(default)]
+    pub symlink_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +112,8 @@ impl ExtractionManifest {
                     has_crc32: entry.has_crc32,
                     blake3: None,
                     reclaimable: entry.reclaimable,
+                    is_symlink: entry.is_symlink,
+                    symlink_target: entry.symlink_target.clone(),
                 },
             );
         }
@@ -306,6 +312,14 @@ impl ExtractionManifest {
         }
     }
 
+    /// Records the extracted symlink target path for a symlink entry.
+    pub fn set_entry_symlink_target(&mut self, name: &str, target: impl Into<String>) {
+        if let Some(record) = self.entries.get_mut(name) {
+            record.is_symlink = true;
+            record.symlink_target = Some(target.into());
+        }
+    }
+
     pub fn progress_percent(&self) -> f64 {
         if self.entries.is_empty() {
             100.0
@@ -372,6 +386,8 @@ mod tests {
         assert!(entry.has_crc32);
         assert!(entry.blake3.is_none());
         assert!(entry.reclaimable);
+        assert!(!entry.is_symlink);
+        assert!(entry.symlink_target.is_none());
         assert_eq!(entry.crc32, 305419896);
     }
 

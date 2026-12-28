@@ -237,6 +237,15 @@ impl StateTracker {
         }
     }
 
+    pub fn set_entry_symlink_target(&mut self, name: &str, target: impl Into<String>) {
+        if let Some(record) = self.manifest.entries.get_mut(name) {
+            record.is_symlink = true;
+            record.symlink_target = Some(target.into());
+            self.touch();
+            self.manifest_needs_save = true;
+        }
+    }
+
     pub fn set_entry_extracted(&mut self, name: &str) {
         if let Some(record) = self.manifest.entries.get_mut(name) {
             record.state = EntryState::Extracted;
@@ -383,7 +392,9 @@ impl StateTracker {
             .entries
             .values()
             .filter(|r| {
-                matches!(r.state, EntryState::Verified | EntryState::Reclaimed) && !r.is_dir
+                matches!(r.state, EntryState::Verified | EntryState::Reclaimed)
+                    && !r.is_dir
+                    && !r.is_symlink
             })
             .map(|r| r.uncompressed_size)
             .sum();
@@ -430,6 +441,67 @@ impl StateTracker {
                     });
                 } else {
                     passed_count += 1;
+                }
+                on_progress(VerifyProgress {
+                    entry_index,
+                    total_entries,
+                    current_entry_name: name.clone(),
+                    bytes_verified,
+                    total_bytes,
+                    passed_count,
+                    failed_count: failures.len(),
+                    elapsed_secs: start.elapsed().as_secs_f64(),
+                });
+                continue;
+            }
+
+            if record.is_symlink {
+                match std::fs::symlink_metadata(output_path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        match std::fs::read_link(output_path) {
+                            Ok(actual_target) => {
+                                if let Some(expected_target) = record.symlink_target.as_deref() {
+                                    if actual_target.as_os_str()
+                                        == std::ffi::OsStr::new(expected_target)
+                                    {
+                                        passed_count += 1;
+                                    } else {
+                                        failures.push(VerificationFailure {
+                                            entry_name: name.clone(),
+                                            path: output_path.clone(),
+                                            reason: format!(
+                                                "Symlink target mismatch (disk: {:?}, expected: {:?})",
+                                                actual_target, expected_target
+                                            ),
+                                        });
+                                    }
+                                } else {
+                                    passed_count += 1;
+                                }
+                            }
+                            Err(e) => {
+                                failures.push(VerificationFailure {
+                                    entry_name: name.clone(),
+                                    path: output_path.clone(),
+                                    reason: format!("Failed to read symlink target: {}", e),
+                                });
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        failures.push(VerificationFailure {
+                            entry_name: name.clone(),
+                            path: output_path.clone(),
+                            reason: "Expected symlink on disk, found non-symlink".to_string(),
+                        });
+                    }
+                    Err(_) => {
+                        failures.push(VerificationFailure {
+                            entry_name: name.clone(),
+                            path: output_path.clone(),
+                            reason: "Symlink does not exist on disk".to_string(),
+                        });
+                    }
                 }
                 on_progress(VerifyProgress {
                     entry_index,
@@ -653,6 +725,22 @@ impl StateTracker {
                             record.output_path = None;
                             summary.interrupted_entries_reset += 1;
                         }
+                    } else if record.is_symlink {
+                        let matches = verify_symlink_entry(
+                            &expected_path,
+                            record.symlink_target.as_deref(),
+                            true,
+                        );
+                        if matches {
+                            record.state = EntryState::Verified;
+                            record.output_path = Some(expected_path);
+                            summary.recovered_verified_entries += 1;
+                        } else {
+                            let _ = std::fs::remove_file(&expected_path);
+                            record.state = EntryState::Pending;
+                            record.output_path = None;
+                            summary.interrupted_entries_reset += 1;
+                        }
                     } else if expected_path.is_file() {
                         let has_checksum = record.has_crc32 || record.blake3.is_some();
                         match has_checksum
@@ -688,6 +776,10 @@ impl StateTracker {
                 EntryState::Verified => {
                     let exists = if record.is_dir {
                         expected_path.is_dir()
+                    } else if record.is_symlink {
+                        std::fs::symlink_metadata(&expected_path)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false)
                     } else {
                         std::fs::symlink_metadata(&expected_path)
                             .map(|m| m.file_type().is_file())
@@ -698,6 +790,17 @@ impl StateTracker {
                         record.state = EntryState::Pending;
                         record.output_path = None;
                         summary.missing_verified_reset += 1;
+                    } else if verify_existing && record.is_symlink {
+                        if !verify_symlink_entry(
+                            &expected_path,
+                            record.symlink_target.as_deref(),
+                            false,
+                        ) {
+                            let _ = std::fs::remove_file(&expected_path);
+                            record.state = EntryState::Pending;
+                            record.output_path = None;
+                            summary.missing_verified_reset += 1;
+                        }
                     } else if verify_existing && !record.is_dir {
                         match verify_single_file_with_hashes(
                             &expected_path,
@@ -728,6 +831,16 @@ impl StateTracker {
                     // (e.g. process was killed right after rename but before manifest was flushed)
                     if record.is_dir {
                         if expected_path.is_dir() {
+                            record.state = EntryState::Verified;
+                            record.output_path = Some(expected_path);
+                            summary.recovered_verified_entries += 1;
+                        }
+                    } else if record.is_symlink {
+                        if verify_symlink_entry(
+                            &expected_path,
+                            record.symlink_target.as_deref(),
+                            true,
+                        ) {
                             record.state = EntryState::Verified;
                             record.output_path = Some(expected_path);
                             summary.recovered_verified_entries += 1;
@@ -816,6 +929,26 @@ pub fn find_orphaned_temp_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     temp_files
+}
+
+fn verify_symlink_entry(
+    path: &Path,
+    expected_target: Option<&str>,
+    require_expected_target: bool,
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(actual_target) = std::fs::read_link(path) else {
+        return false;
+    };
+    match expected_target {
+        Some(expected) => actual_target.as_os_str() == std::ffi::OsStr::new(expected),
+        None => !require_expected_target,
+    }
 }
 
 /// Helper to verify a single regular file's size and CRC-32 in streaming chunks.
@@ -970,6 +1103,8 @@ mod tests {
                 has_crc32: false,
                 blake3: Some(blake3_hex),
                 reclaimable: false,
+                is_symlink: false,
+                symlink_target: None,
             },
         );
 
@@ -1222,5 +1357,172 @@ mod tests {
         assert!(wrong_fmt_tracker
             .verify_archive_identity_with_inspection(&archive_path)
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_verify_symlink_entries_and_tamper_detection() {
+        let dir = tempdir().unwrap();
+        let target_path = dir.path().join("target.txt");
+        let target_data = b"safe target";
+        std::fs::write(&target_path, target_data).unwrap();
+
+        let safe_link = dir.path().join("safe_link.txt");
+        std::os::unix::fs::symlink("target.txt", &safe_link).unwrap();
+
+        let unrecorded_link = dir.path().join("legacy_link.txt");
+        std::os::unix::fs::symlink("target.txt", &unrecorded_link).unwrap();
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "target.txt".to_string(),
+            crate::state::manifest::EntryManifestRecord {
+                index: 0,
+                state: EntryState::Verified,
+                compressed_size: target_data.len() as u64,
+                uncompressed_size: target_data.len() as u64,
+                crc32: crc32fast::hash(target_data),
+                local_header_offset: 0,
+                data_offset: 0,
+                is_dir: false,
+                output_path: Some(target_path.clone()),
+                last_punched_offset: None,
+                has_crc32: true,
+                blake3: None,
+                reclaimable: false,
+                is_symlink: false,
+                symlink_target: None,
+            },
+        );
+        entries.insert(
+            "safe_link.txt".to_string(),
+            crate::state::manifest::EntryManifestRecord {
+                index: 1,
+                state: EntryState::Verified,
+                compressed_size: 0,
+                uncompressed_size: 0,
+                crc32: 0,
+                local_header_offset: 0,
+                data_offset: 0,
+                is_dir: false,
+                output_path: Some(safe_link.clone()),
+                last_punched_offset: None,
+                has_crc32: false,
+                blake3: None,
+                reclaimable: false,
+                is_symlink: true,
+                symlink_target: Some("target.txt".to_string()),
+            },
+        );
+        entries.insert(
+            "legacy_link.txt".to_string(),
+            crate::state::manifest::EntryManifestRecord {
+                index: 2,
+                state: EntryState::Verified,
+                compressed_size: 0,
+                uncompressed_size: 0,
+                crc32: 0,
+                local_header_offset: 0,
+                data_offset: 0,
+                is_dir: false,
+                output_path: Some(unrecorded_link.clone()),
+                last_punched_offset: None,
+                has_crc32: false,
+                blake3: None,
+                reclaimable: false,
+                is_symlink: true,
+                symlink_target: None,
+            },
+        );
+
+        let manifest = ExtractionManifest {
+            version: crate::state::manifest::MANIFEST_VERSION,
+            job_id: "sym_test".to_string(),
+            created_at_unix: 0,
+            updated_at_unix: 0,
+            archive: crate::state::manifest::ArchiveManifestInfo {
+                path: dir.path().join("dummy.rar"),
+                size: 0,
+                modified_time_unix: 0,
+                identity: "id".to_string(),
+                format: ArchiveFormat::Rar5,
+                is_solid: false,
+                is_multi_volume: false,
+                reclaim_supported: false,
+                volumes: Vec::new(),
+            },
+            destination: dir.path().to_path_buf(),
+            stream_reclaim: None,
+            min_free_bytes: None,
+            max_disk_overhead: None,
+            stream_reclaim_interval_bytes: None,
+            entries,
+        };
+
+        let tracker = StateTracker::new(manifest, dir.path().join(".unpackr/manifest.json"));
+        let failures = tracker.verify_extracted_output();
+        assert!(failures.is_empty(), "expected pass, got: {:?}", failures);
+
+        // Tamper symlink target -> must fail
+        std::fs::remove_file(&safe_link).unwrap();
+        std::os::unix::fs::symlink("../../etc/passwd", &safe_link).unwrap();
+        let failures = tracker.verify_extracted_output();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].entry_name, "safe_link.txt");
+        assert!(failures[0].reason.contains("Symlink target mismatch"));
+
+        // Replace symlink entry with a regular file -> must fail
+        std::fs::remove_file(&safe_link).unwrap();
+        std::fs::write(&safe_link, b"not a symlink").unwrap();
+        let failures = tracker.verify_extracted_output();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].entry_name, "safe_link.txt");
+        assert!(failures[0].reason.contains("Expected symlink"));
+
+        // Restore safe symlink, replace regular file with symlink -> must fail
+        std::fs::remove_file(&safe_link).unwrap();
+        std::os::unix::fs::symlink("target.txt", &safe_link).unwrap();
+        let decoy = dir.path().join("decoy.txt");
+        std::fs::write(&decoy, target_data).unwrap();
+        std::fs::remove_file(&target_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &target_path).unwrap();
+        let failures = tracker.verify_extracted_output();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].entry_name, "target.txt");
+        assert!(failures[0].reason.contains("symlink"));
+
+        // Reconcile: pending symlink with recorded target recovers, without target does not,
+        // and verified symlink with tampered target is removed and reset to Pending.
+        let mut rec_manifest = tracker.manifest.clone();
+        std::fs::remove_file(&target_path).unwrap();
+        std::fs::write(&target_path, target_data).unwrap();
+        rec_manifest.entries.get_mut("safe_link.txt").unwrap().state = EntryState::Pending;
+        rec_manifest
+            .entries
+            .get_mut("legacy_link.txt")
+            .unwrap()
+            .state = EntryState::Pending;
+        let mut rec_tracker =
+            StateTracker::new(rec_manifest, dir.path().join(".unpackr/manifest.json"));
+        let summary = rec_tracker.reconcile_and_clean(false, true).unwrap();
+        assert_eq!(summary.recovered_verified_entries, 1);
+        assert_eq!(
+            rec_tracker.manifest.entries["safe_link.txt"].state,
+            EntryState::Verified
+        );
+        assert_eq!(
+            rec_tracker.manifest.entries["legacy_link.txt"].state,
+            EntryState::Pending
+        );
+
+        std::fs::remove_file(&safe_link).unwrap();
+        std::os::unix::fs::symlink("wrong.txt", &safe_link).unwrap();
+        let summary2 = rec_tracker.reconcile_and_clean(false, true).unwrap();
+        assert_eq!(summary2.missing_verified_reset, 1);
+        assert_eq!(
+            rec_tracker.manifest.entries["safe_link.txt"].state,
+            EntryState::Pending
+        );
+        assert!(std::fs::symlink_metadata(&safe_link).is_err());
     }
 }
