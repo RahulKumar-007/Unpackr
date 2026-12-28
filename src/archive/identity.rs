@@ -1,8 +1,8 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use blake3::Hasher;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Computes a fast, collision-resistant identity hash for a ZIP archive without
@@ -54,4 +54,36 @@ pub fn compute_archive_identity(path: &Path) -> Result<String> {
 
     let hash_bytes = hasher.finalize();
     Ok(hash_bytes.to_hex().to_string())
+}
+
+/// Computes a combined identity hash across a multi-volume archive set.
+///
+/// Delegates directly to [`compute_archive_identity`] when given a single volume
+/// so single-file ZIP and RAR identities remain identical.
+pub fn compute_multivolume_identity(volumes: &[PathBuf]) -> Result<String> {
+    if volumes.is_empty() {
+        bail!("Cannot compute archive identity for an empty volume list");
+    }
+    if volumes.len() == 1 {
+        return compute_archive_identity(&volumes[0]);
+    }
+
+    let mut hasher = Hasher::new();
+    hasher.update(&(volumes.len() as u64).to_le_bytes());
+
+    for vol in volumes {
+        let name = vol
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let name_bytes = name.as_bytes();
+        hasher.update(&(name_bytes.len() as u64).to_le_bytes());
+        hasher.update(name_bytes);
+
+        let vol_id = compute_archive_identity(vol)
+            .with_context(|| format!("Failed to compute identity for volume {:?}", vol))?;
+        hasher.update(vol_id.as_bytes());
+    }
+
+    Ok(hasher.finalize().to_hex().to_string())
 }

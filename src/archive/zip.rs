@@ -4,7 +4,8 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use super::entry::{CompressionMethod, EntryState, ZipEntryMetadata};
+use super::entry::{ArchiveEntryMetadata, CompressionMethod, EntryState, ZipEntryMetadata};
+use super::format::ArchiveFormat;
 use super::identity::compute_archive_identity;
 
 pub const SIGNATURE_LOCAL_FILE_HEADER: u32 = 0x04034b50;
@@ -13,20 +14,51 @@ pub const SIGNATURE_ZIP64_EOCD_RECORD: u32 = 0x06064b50;
 pub const SIGNATURE_ZIP64_EOCD_LOCATOR: u32 = 0x07064b50;
 pub const SIGNATURE_EOCD: u32 = 0x06054b50;
 
+/// Format-agnostic archive inspection summary shared by ZIP, RAR4, and RAR5.
+///
+/// Backward-compatible with existing v1 ZIP JSON representations: all fields added
+/// beyond the original ZIP schema carry `#[serde(default)]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ZipArchiveInspection {
+pub struct ArchiveInspection {
     pub path: PathBuf,
     pub file_size: u64,
     pub identity: String,
     pub total_entries: usize,
     pub total_uncompressed_size: u64,
     pub total_compressed_size: u64,
+    /// Metadata ceiling offset for safe in-place hole punching:
+    /// Central Directory offset for ZIP, or the first trailing service/end block
+    /// (or EOF) after the last file payload for non-solid RAR.
     pub central_directory_offset: u64,
     pub central_directory_size: u64,
     pub is_zip64: bool,
     pub has_overlapping_entries: bool,
-    pub entries: Vec<ZipEntryMetadata>,
+    pub entries: Vec<ArchiveEntryMetadata>,
+
+    // --- Additive format-agnostic fields (all #[serde(default)]) ---
+    #[serde(default)]
+    pub format: ArchiveFormat,
+    #[serde(default)]
+    pub is_solid: bool,
+    #[serde(default)]
+    pub is_multi_volume: bool,
+    #[serde(default)]
+    pub has_encrypted_headers: bool,
+    #[serde(default)]
+    pub reclaim_supported: bool,
+    #[serde(default)]
+    pub stream_reclaim_supported: bool,
+    #[serde(default)]
+    pub reclaim_blocked_reason: Option<String>,
+    #[serde(default)]
+    pub volumes: Vec<PathBuf>,
+    /// Explicit metadata ceiling offset (mirrors `central_directory_offset`).
+    #[serde(default)]
+    pub reclaim_ceiling_offset: Option<u64>,
 }
+
+/// Backward-compatible alias for [`ArchiveInspection`].
+pub type ZipArchiveInspection = ArchiveInspection;
 
 pub struct ZipInspector;
 
@@ -92,6 +124,18 @@ impl ZipInspector {
 
         // 5. Detect overlapping payload ranges (e.g. Fifield non-linear zip bomb)
         let has_overlapping_entries = Self::detect_overlapping_entries(&entries);
+        let reclaim_supported = !has_overlapping_entries;
+        let stream_reclaim_supported = !has_overlapping_entries;
+        let reclaim_blocked_reason = if has_overlapping_entries {
+            Some("Archive contains overlapping entry payloads".to_string())
+        } else {
+            None
+        };
+        for entry in &mut entries {
+            entry.header_end_offset = Some(entry.data_offset);
+            entry.reclaim_ceiling_offset = Some(cd_offset);
+            entry.reclaimable = reclaim_supported && !entry.is_encrypted();
+        }
 
         let total_uncompressed_size = entries
             .iter()
@@ -102,7 +146,7 @@ impl ZipInspector {
             .try_fold(0u64, |acc, e| acc.checked_add(e.compressed_size))
             .ok_or_else(|| anyhow!("Corrupt archive: total compressed size overflows u64"))?;
 
-        Ok(ZipArchiveInspection {
+        Ok(ArchiveInspection {
             path: path.to_path_buf(),
             file_size,
             identity,
@@ -114,6 +158,15 @@ impl ZipInspector {
             is_zip64,
             has_overlapping_entries,
             entries,
+            format: ArchiveFormat::Zip,
+            is_solid: false,
+            is_multi_volume: false,
+            has_encrypted_headers: false,
+            reclaim_supported,
+            stream_reclaim_supported,
+            reclaim_blocked_reason,
+            volumes: vec![path.to_path_buf()],
+            reclaim_ceiling_offset: Some(cd_offset),
         })
     }
 
@@ -413,8 +466,11 @@ impl ZipInspector {
             }
 
             let is_dir = name.ends_with('/') || (external_attrs & 0x10 != 0);
+            let upper_mode = external_attrs >> 16;
+            let unix_mode = (upper_mode != 0).then_some(upper_mode);
             // Unix file mode symlink test: S_IFLNK is 0o120000
-            let is_symlink = ((external_attrs >> 16) & 0o170000) == 0o120000;
+            let is_symlink = (upper_mode & 0o170000) == 0o120000;
+            let is_encrypted = (gp_flags & (1 << 0)) != 0;
 
             entries.push(ZipEntryMetadata {
                 index: idx as usize,
@@ -430,6 +486,16 @@ impl ZipInspector {
                 external_attributes: external_attrs,
                 general_purpose_flags: gp_flags,
                 state: EntryState::Pending,
+                is_encrypted,
+                has_crc32: true,
+                is_solid_continuation: false,
+                is_split: false,
+                unix_mode,
+                reclaimable: !is_encrypted,
+                symlink_target: None,
+                blake2sp: None,
+                header_end_offset: None,
+                reclaim_ceiling_offset: None,
             });
         }
 
@@ -605,6 +671,16 @@ mod tests {
             external_attributes: 0,
             general_purpose_flags: 0x0009,
             state: EntryState::Pending,
+            is_encrypted: true,
+            has_crc32: true,
+            is_solid_continuation: false,
+            is_split: false,
+            unix_mode: None,
+            reclaimable: false,
+            symlink_target: None,
+            blake2sp: None,
+            header_end_offset: Some(30),
+            reclaim_ceiling_offset: Some(40),
         };
         assert!(e.is_encrypted());
         assert!(e.has_data_descriptor());

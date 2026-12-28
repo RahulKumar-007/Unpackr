@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/RahulKumar-007/Unpackr"
 documentation = "https://docs.rs/unpackr"
 readme = "README.md"
-keywords = ["zip", "archive", "extraction", "fallocate", "storage"]
+keywords = ["zip", "rar", "rar5", "archive", "extraction", "fallocate", "storage"]
 categories = ["command-line-utilities", "compression", "filesystem", "gui"]
 exclude = [
     "tests/test_data/*",
@@ -52,6 +52,7 @@ blake3 = "1.5"
 walkdir = "2.5"
 tempfile = "3.10"
 zip = { version = "2.1", default-features = false, features = ["deflate"], optional = true }
+rars = { version = "=0.13.6", default-features = false, features = ["encryption", "cjk-names"], optional = true }
 clap_complete = "4.5"
 eframe = { version = "0.27.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
 egui_extras = { version = "0.27.2", optional = true }
@@ -76,8 +77,9 @@ criterion = "0.5"
 zip = { version = "2.1", default-features = false, features = ["deflate"] }
 
 [features]
-default = ["bench", "gui", "zstd", "bzip2", "deflate64"]
+default = ["bench", "gui", "zstd", "bzip2", "deflate64", "rar"]
 bench = ["dep:zip"]
+rar = ["dep:rars"]
 gui = ["dep:eframe", "dep:egui_extras", "dep:rfd"]
 zstd = ["dep:zstd"]
 bzip2 = ["dep:bzip2"]
