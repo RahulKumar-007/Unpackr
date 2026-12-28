@@ -101,7 +101,7 @@ pub fn confirm_destructive_reclaim(
     eprintln!("  Archive:     {}", archive.display());
     eprintln!("  Destination: {}", destination.display());
     if stream_reclaim {
-        eprintln!("  Note:        Compressed bytes are punched BEFORE entry CRC-32 completes.");
+        eprintln!("  Note:        Compressed bytes are punched BEFORE entry checksum verification completes.");
         eprintln!("               If aborted mid-entry, that entry cannot be re-extracted from the archive.");
     }
     if let Ok(plan) = plan::compute_extraction_plan(archive, destination, min_free_bytes) {
@@ -135,7 +135,7 @@ pub fn confirm_destructive_reclaim(
     author = "Unpackr Authors",
     version,
     about = "Production-quality, low-disk-space archive extraction engine",
-    long_about = "Unpackr extracts large ZIP archives while minimizing peak disk space usage through incremental verified extraction and storage reclamation."
+    long_about = "Unpackr extracts large ZIP and RAR archives while minimizing peak disk space usage through incremental verified extraction and storage reclamation."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -155,14 +155,14 @@ pub enum Commands {
     /// Launch the modern minimalist native desktop GUI (default when no subcommand is given)
     #[command(visible_alias = "gui")]
     Ui {
-        /// Optional path to a target archive (.zip) to load on startup
+        /// Optional path to a target archive (.zip, .rar) to load on startup
         archive: Option<PathBuf>,
     },
 
     /// Inspect an archive and display detailed entry metadata and offsets without extracting
     #[command(visible_alias = "i")]
     Inspect {
-        /// Path to the target archive (.zip)
+        /// Path to the target archive (.zip, .rar)
         archive: PathBuf,
 
         /// Output inspection details in JSON format
@@ -177,7 +177,7 @@ pub enum Commands {
     /// Analyze archive feasibility, space requirements, and recommended flags (strictly read-only)
     #[command(visible_alias = "p")]
     Plan {
-        /// Path to the target archive (.zip)
+        /// Path to the target archive (.zip, .rar)
         archive: PathBuf,
 
         /// Optional destination directory (defaults to archive parent directory)
@@ -209,7 +209,7 @@ pub enum Commands {
         #[arg(long)]
         no_sparse: bool,
 
-        /// Maximum allowed compression ratio before aborting (zip bomb protection, default: 100.0)
+        /// Maximum allowed compression ratio before aborting (archive bomb protection, default: 100.0)
         #[arg(long, default_value = "100.0")]
         max_ratio: f64,
 
@@ -245,7 +245,7 @@ pub enum Commands {
         #[arg(long)]
         allow_sleep: bool,
 
-        /// Run full CRC-32 verification after extraction and delete source archive only if 0 failures
+        /// Run full CRC-32/BLAKE3 verification after extraction and delete source archive only if 0 failures
         #[arg(long)]
         delete_archive_after_verify: bool,
 
@@ -335,7 +335,7 @@ pub enum Commands {
         #[arg(long)]
         allow_sleep: bool,
 
-        /// Run full CRC-32 verification after extraction and delete source archive only if 0 failures
+        /// Run full CRC-32/BLAKE3 verification after extraction and delete source archive only if 0 failures
         #[arg(long)]
         delete_archive_after_verify: bool,
 

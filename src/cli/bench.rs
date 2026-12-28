@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[cfg(feature = "bench")]
+use crate::archive::{ArchiveFormat, ArchiveInspector};
+#[cfg(feature = "bench")]
 use crate::cli::inspect::format_bytes;
 #[cfg(feature = "bench")]
 use crate::extraction::{CollisionPolicy, ExtractionEngine, ExtractionOptions};
@@ -21,6 +23,10 @@ use zip::write::SimpleFileOptions;
 #[cfg(feature = "bench")]
 use zip::ZipWriter;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkReport {
     pub workload: String,
@@ -36,6 +42,10 @@ pub struct BenchmarkReport {
     pub peak_space_saved_percent: f64,
     pub archive_bytes_reclaimed: u64,
     pub integrity_verified: bool,
+    #[serde(default = "default_true")]
+    pub reclaim_supported: bool,
+    #[serde(default)]
+    pub reclaim_skipped_reason: Option<String>,
 }
 
 #[cfg(feature = "bench")]
@@ -69,6 +79,14 @@ fn generate_synthetic_archive(
 }
 
 #[cfg(feature = "bench")]
+fn reclaim_copy_filename(source: &Path, format: ArchiveFormat) -> String {
+    match source.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("archive_reclaim_copy.{}", ext),
+        _ => format!("archive_reclaim_copy.{}", format.default_extension()),
+    }
+}
+
+#[cfg(feature = "bench")]
 pub fn compute_benchmark_report(
     archive: Option<PathBuf>,
     entries: usize,
@@ -78,18 +96,12 @@ pub fn compute_benchmark_report(
 ) -> Result<BenchmarkReport> {
     let temp_workspace =
         tempdir().with_context(|| "Failed to create temporary benchmark workspace")?;
-    let (archive_std, archive_rec, workload_name) = match archive {
+    let (archive_std, archive_rec, workload_name, reclaim_skipped_reason) = match archive {
         Some(user_archive) => {
             if !user_archive.is_file() {
                 anyhow::bail!("Specified archive does not exist: {:?}", user_archive);
             }
-            let copy_path = temp_workspace.path().join("archive_reclaim_copy.zip");
-            fs::copy(&user_archive, &copy_path).with_context(|| {
-                format!(
-                    "Failed to stage copy of {:?} for reclamation test",
-                    user_archive
-                )
-            })?;
+            let inspection = ArchiveInspector::inspect(&user_archive)?;
             let name = format!(
                 "Custom Archive ({})",
                 user_archive
@@ -97,7 +109,27 @@ pub fn compute_benchmark_report(
                     .unwrap_or_default()
                     .to_string_lossy()
             );
-            (user_archive, copy_path, name)
+            if !inspection.reclaim_supported || inspection.is_solid {
+                let reason = inspection.reclaim_blocked_reason.unwrap_or_else(|| {
+                    if inspection.is_solid {
+                        "solid archives do not support in-place reclamation".to_string()
+                    } else {
+                        "archive format or layout does not support in-place reclamation".to_string()
+                    }
+                });
+                (user_archive, None, name, Some(reason))
+            } else {
+                let copy_path = temp_workspace
+                    .path()
+                    .join(reclaim_copy_filename(&user_archive, inspection.format));
+                fs::copy(&user_archive, &copy_path).with_context(|| {
+                    format!(
+                        "Failed to stage copy of {:?} for reclamation test",
+                        user_archive
+                    )
+                })?;
+                (user_archive, Some(copy_path), name, None)
+            }
         }
         None => {
             let entries_count = entries.max(1);
@@ -120,7 +152,7 @@ pub fn compute_benchmark_report(
                 mb,
                 entries_count * mb
             );
-            (synth_std, synth_rec, name)
+            (synth_std, Some(synth_rec), name, None)
         }
     };
 
@@ -144,6 +176,32 @@ pub fn compute_benchmark_report(
         ..Default::default()
     };
     let summary_std = ExtractionEngine::extract(&archive_std, &opts_std)?;
+
+    let Some(archive_rec) = archive_rec else {
+        if !quiet {
+            println!(
+                "Skipping In-Place Reclaim Extraction: {}",
+                reclaim_skipped_reason.as_deref().unwrap_or("unsupported")
+            );
+        }
+        return Ok(BenchmarkReport {
+            workload: workload_name,
+            total_entries: summary_std.extracted_files,
+            uncompressed_bytes: summary_std.total_uncompressed_bytes,
+            standard_peak_bytes: summary_std.peak_disk_footprint_bytes,
+            standard_duration_secs: summary_std.duration.as_secs_f64(),
+            standard_throughput_mb_s: summary_std.throughput_mb_per_sec,
+            reclaim_peak_bytes: 0,
+            reclaim_duration_secs: 0.0,
+            reclaim_throughput_mb_s: 0.0,
+            peak_space_saved_bytes: 0,
+            peak_space_saved_percent: 0.0,
+            archive_bytes_reclaimed: 0,
+            integrity_verified: true,
+            reclaim_supported: false,
+            reclaim_skipped_reason,
+        });
+    };
 
     if !quiet {
         println!("Running In-Place Reclaim Extraction (reclaim: true)...");
@@ -209,6 +267,8 @@ pub fn compute_benchmark_report(
         peak_space_saved_percent: pct_saved,
         archive_bytes_reclaimed: summary_rec.reclaimed_archive_bytes,
         integrity_verified,
+        reclaim_supported: true,
+        reclaim_skipped_reason: None,
     })
 }
 
@@ -236,55 +296,129 @@ pub fn run_bench(
         "Total Data Size:        {}",
         format_bytes(report.uncompressed_bytes)
     );
-    println!(
-        "Integrity Check:        {}",
-        if report.integrity_verified {
-            "PASSED (100% byte-for-byte fidelity)"
-        } else {
-            "FAILED (data mismatch)"
-        }
-    );
-    println!("--------------------------------------------------------------------------------");
-    println!(
-        "{:<24} {:<20} {:<20} {:<16}",
-        "Metric", "Standard Mode", "Reclaim Mode", "Improvement"
-    );
-    println!("--------------------------------------------------------------------------------");
-    println!(
-        "{:<24} {:<20} {:<20} -{:.1}% (-{})",
-        "Peak Disk Footprint",
-        format_bytes(report.standard_peak_bytes),
-        format_bytes(report.reclaim_peak_bytes),
-        report.peak_space_saved_percent,
-        format_bytes(report.peak_space_saved_bytes)
-    );
-    println!(
-        "{:<24} {:<20} {:<20} {:<16}",
-        "Extraction Duration",
-        format!("{:.2}s", report.standard_duration_secs),
-        format!("{:.2}s", report.reclaim_duration_secs),
-        format!(
-            "{:+.2}s",
-            report.reclaim_duration_secs - report.standard_duration_secs
-        )
-    );
-    println!(
-        "{:<24} {:<20} {:<20} {:<16}",
-        "Decompress Throughput",
-        format!("{:.1} MB/s", report.standard_throughput_mb_s),
-        format!("{:.1} MB/s", report.reclaim_throughput_mb_s),
-        "Optimal"
-    );
-    println!(
-        "{:<24} {:<20} {:<20} {:<16}",
-        "Source Storage Freed",
-        "0 B",
-        format_bytes(report.archive_bytes_reclaimed),
-        "Reclaimed in-place"
-    );
+    if report.reclaim_supported {
+        println!(
+            "Integrity Check:        {}",
+            if report.integrity_verified {
+                "PASSED (100% byte-for-byte fidelity)"
+            } else {
+                "FAILED (data mismatch)"
+            }
+        );
+        println!("--------------------------------------------------------------------------------");
+        println!(
+            "{:<24} {:<20} {:<20} {:<16}",
+            "Metric", "Standard Mode", "Reclaim Mode", "Improvement"
+        );
+        println!("--------------------------------------------------------------------------------");
+        println!(
+            "{:<24} {:<20} {:<20} -{:.1}% (-{})",
+            "Peak Disk Footprint",
+            format_bytes(report.standard_peak_bytes),
+            format_bytes(report.reclaim_peak_bytes),
+            report.peak_space_saved_percent,
+            format_bytes(report.peak_space_saved_bytes)
+        );
+        println!(
+            "{:<24} {:<20} {:<20} {:<16}",
+            "Extraction Duration",
+            format!("{:.2}s", report.standard_duration_secs),
+            format!("{:.2}s", report.reclaim_duration_secs),
+            format!(
+                "{:+.2}s",
+                report.reclaim_duration_secs - report.standard_duration_secs
+            )
+        );
+        println!(
+            "{:<24} {:<20} {:<20} {:<16}",
+            "Decompress Throughput",
+            format!("{:.1} MB/s", report.standard_throughput_mb_s),
+            format!("{:.1} MB/s", report.reclaim_throughput_mb_s),
+            "Optimal"
+        );
+        println!(
+            "{:<24} {:<20} {:<20} {:<16}",
+            "Source Storage Freed",
+            "0 B",
+            format_bytes(report.archive_bytes_reclaimed),
+            "Reclaimed in-place"
+        );
+    } else {
+        println!(
+            "Integrity Check:        {}",
+            if report.integrity_verified {
+                "PASSED (standard extraction verified; reclaim skipped)"
+            } else {
+                "FAILED"
+            }
+        );
+        println!(
+            "Reclaim Mode:           SKIPPED ({})",
+            report
+                .reclaim_skipped_reason
+                .as_deref()
+                .unwrap_or("in-place reclamation not supported")
+        );
+        println!("--------------------------------------------------------------------------------");
+        println!(
+            "{:<24} {:<20} {:<20} {:<16}",
+            "Metric", "Standard Mode", "Reclaim Mode", "Improvement"
+        );
+        println!("--------------------------------------------------------------------------------");
+        println!(
+            "{:<24} {:<20} {:<20} {:<16}",
+            "Peak Disk Footprint",
+            format_bytes(report.standard_peak_bytes),
+            "N/A",
+            "-"
+        );
+        println!(
+            "{:<24} {:<20} {:<20} {:<16}",
+            "Extraction Duration",
+            format!("{:.2}s", report.standard_duration_secs),
+            "N/A",
+            "-"
+        );
+        println!(
+            "{:<24} {:<20} {:<20} {:<16}",
+            "Decompress Throughput",
+            format!("{:.1} MB/s", report.standard_throughput_mb_s),
+            "N/A",
+            "-"
+        );
+        println!(
+            "{:<24} {:<20} {:<20} {:<16}",
+            "Source Storage Freed", "0 B", "N/A", "-"
+        );
+    }
     println!("================================================================================");
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "bench"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reclaim_copy_filename_preserves_extension() {
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/foo.rar"), ArchiveFormat::Rar5),
+            "archive_reclaim_copy.rar"
+        );
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/foo.zip"), ArchiveFormat::Zip),
+            "archive_reclaim_copy.zip"
+        );
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/foo.bin"), ArchiveFormat::Rar5),
+            "archive_reclaim_copy.bin"
+        );
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/noext"), ArchiveFormat::Rar4),
+            "archive_reclaim_copy.rar"
+        );
+    }
 }
 
 #[cfg(not(feature = "bench"))]

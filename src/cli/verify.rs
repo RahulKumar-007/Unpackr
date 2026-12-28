@@ -1,3 +1,4 @@
+use crate::archive::EntryState;
 use crate::cli::progress::{ProgressMode, ProgressRenderer};
 use crate::state::job::find_manifest_file;
 use crate::state::tracker::StateTracker;
@@ -38,6 +39,18 @@ pub fn run_verify(
     let elapsed_secs = start.elapsed().as_secs_f64();
     let verified_entries_count = tracker.manifest.verified_count();
     let total_bytes = tracker.manifest.verified_uncompressed_bytes();
+    let mut crc32_verified_entries = 0usize;
+    let mut blake3_verified_entries = 0usize;
+    for record in tracker.manifest.entries.values() {
+        if !record.is_dir && matches!(record.state, EntryState::Verified | EntryState::Reclaimed) {
+            if record.has_crc32 {
+                crc32_verified_entries += 1;
+            }
+            if record.blake3.is_some() {
+                blake3_verified_entries += 1;
+            }
+        }
+    }
     renderer.render_verify_done(
         &tracker.manifest.job_id,
         verified_entries_count,
@@ -60,7 +73,10 @@ pub fn run_verify(
         let res = serde_json::json!({
             "job_id": tracker.manifest.job_id,
             "manifest_path": manifest_path,
+            "format": tracker.manifest.archive.format,
             "total_verified_entries": verified_entries_count,
+            "crc32_verified_entries": crc32_verified_entries,
+            "blake3_verified_entries": blake3_verified_entries,
             "failures_count": failures.len(),
             "failures": failures.iter().map(|f| {
                 serde_json::json!({
@@ -85,6 +101,10 @@ pub fn run_verify(
     println!("================================================================================");
     println!("Job ID:               {}", tracker.manifest.job_id);
     println!(
+        "Format:               {}",
+        tracker.manifest.archive.format.display_name()
+    );
+    println!(
         "Destination:          {}",
         tracker.manifest.destination.display()
     );
@@ -93,7 +113,13 @@ pub fn run_verify(
     println!("--------------------------------------------------------------------------------");
 
     if failures.is_empty() {
-        println!("Integrity Status:     PASS (All files byte-verified against archive CRC-32)");
+        let pass_msg = match (crc32_verified_entries > 0, blake3_verified_entries > 0) {
+            (true, true) => "PASS (All files byte-verified against archive CRC-32 & BLAKE3)",
+            (true, false) => "PASS (All files byte-verified against archive CRC-32)",
+            (false, true) => "PASS (All files byte-verified against BLAKE3)",
+            (false, false) => "PASS (All files verified by size; no stored checksums)",
+        };
+        println!("Integrity Status:     {}", pass_msg);
         println!(
             "================================================================================"
         );

@@ -1,4 +1,6 @@
-use crate::archive::{CompressionMethod, ZipArchiveInspection, ZipInspector};
+use crate::archive::{
+    ArchiveFormat, ArchiveInspection, ArchiveInspector, CompressionMethod, ZipArchiveInspection,
+};
 use crate::cli::inspect::format_bytes;
 use crate::extraction::{sort_entries_by_order, EntryOrder};
 use crate::reclamation::{
@@ -42,6 +44,8 @@ pub struct MethodCounts {
     #[serde(default)]
     pub bzip2: usize,
     pub zstd: usize,
+    #[serde(default)]
+    pub rar: usize,
     pub unsupported: usize,
 }
 
@@ -61,6 +65,10 @@ pub struct EntryOrderPeaks {
     pub best_order: EntryOrder,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractionPlan {
     pub archive_path: PathBuf,
@@ -68,6 +76,22 @@ pub struct ExtractionPlan {
     pub archive_logical_bytes: u64,
     pub archive_physical_bytes: u64,
     pub is_zip64: bool,
+    #[serde(default)]
+    pub format: ArchiveFormat,
+    #[serde(default)]
+    pub is_solid: bool,
+    #[serde(default)]
+    pub is_multi_volume: bool,
+    #[serde(default)]
+    pub volume_count: usize,
+    #[serde(default)]
+    pub has_encrypted_headers: bool,
+    #[serde(default = "default_true")]
+    pub reclaim_supported: bool,
+    #[serde(default = "default_true")]
+    pub stream_reclaim_supported: bool,
+    #[serde(default)]
+    pub reclaim_blocked_reason: Option<String>,
     pub total_entries: usize,
     pub file_count: usize,
     pub dir_count: usize,
@@ -147,11 +171,17 @@ fn volume_root(path: &Path) -> PathBuf {
 }
 
 fn simulate_entry_list_peak(
-    entries: &[crate::archive::ZipEntryMetadata],
+    entries: &[crate::archive::ArchiveEntryMetadata],
     granularity: u64,
     stream_interval: u64,
+    reclaim_supported: bool,
+    stream_reclaim_supported: bool,
+    is_solid: bool,
 ) -> (u64, u64) {
     let gran = granularity.max(1);
+    let allow_reclaim = reclaim_supported && !is_solid;
+    let allow_stream = allow_reclaim && stream_reclaim_supported;
+
     let mut entry_cum_extracted = 0u64;
     let mut entry_cum_punched = 0u64;
     let mut peak_entry_reclaim = 0u64;
@@ -170,33 +200,55 @@ fn simulate_entry_list_peak(
             peak_entry_reclaim = overhead_before;
         }
         entry_cum_extracted = entry_cum_extracted.saturating_add(e.uncompressed_size);
-        let entry_punched = crate::reclamation::puncher::compute_inward_reclaim_range(
-            e.data_offset,
-            e.compressed_size,
-            gran,
-        )
-        .map(|(_, len)| len)
-        .unwrap_or(0);
+
+        let entry_can_reclaim = allow_reclaim && e.reclaimable;
+        let entry_punched = if entry_can_reclaim {
+            let clamped_end = match e.reclaim_ceiling_offset {
+                Some(ceil) => e.data_end_offset().min(ceil),
+                None => e.data_end_offset(),
+            };
+            let reclaimable_len = clamped_end.saturating_sub(e.data_offset);
+            crate::reclamation::puncher::compute_inward_reclaim_range(
+                e.data_offset,
+                reclaimable_len,
+                gran,
+            )
+            .map(|(_, len)| len)
+            .unwrap_or(0)
+        } else {
+            0
+        };
         entry_cum_punched = entry_cum_punched.saturating_add(entry_punched);
 
-        let delta = e.uncompressed_size as i128 - e.compressed_size as i128;
-        let edge_rem = e.compressed_size.saturating_sub(entry_punched);
-        let prev_base = stream_cum_delta.max(0) as u64;
-        let post_delta = (stream_cum_delta + delta).max(0) as u64;
-        let in_flight_margin = if e.compressed_size >= stream_interval {
-            stream_interval.min(e.compressed_size)
-        } else {
-            e.compressed_size
-        };
-        let entry_peak = prev_base
-            .max(post_delta)
-            .saturating_add(stream_edge_waste)
-            .saturating_add(in_flight_margin);
-        if entry_peak > peak_stream_reclaim {
-            peak_stream_reclaim = entry_peak;
+        if allow_stream {
+            let (delta, edge_rem, in_flight_margin) = if entry_can_reclaim {
+                let d = e.uncompressed_size as i128 - e.compressed_size as i128;
+                let rem = e.compressed_size.saturating_sub(entry_punched);
+                let margin = if e.compressed_size >= stream_interval {
+                    stream_interval.min(e.compressed_size)
+                } else {
+                    e.compressed_size
+                };
+                (d, rem, margin)
+            } else {
+                (e.uncompressed_size as i128, 0, 0)
+            };
+            let prev_base = stream_cum_delta.max(0) as u64;
+            let post_delta = (stream_cum_delta + delta).max(0) as u64;
+            let entry_peak = prev_base
+                .max(post_delta)
+                .saturating_add(stream_edge_waste)
+                .saturating_add(in_flight_margin);
+            if entry_peak > peak_stream_reclaim {
+                peak_stream_reclaim = entry_peak;
+            }
+            stream_cum_delta += delta;
+            stream_edge_waste = stream_edge_waste.saturating_add(edge_rem);
         }
-        stream_cum_delta += delta;
-        stream_edge_waste = stream_edge_waste.saturating_add(edge_rem);
+    }
+
+    if !allow_stream {
+        peak_stream_reclaim = peak_entry_reclaim;
     }
 
     (peak_entry_reclaim, peak_stream_reclaim)
@@ -209,8 +261,14 @@ pub fn simulate_peak_overheads(
     granularity: u64,
     stream_interval: u64,
 ) -> (u64, u64, u64) {
-    let (peak_entry, peak_stream) =
-        simulate_entry_list_peak(&inspection.entries, granularity, stream_interval);
+    let (peak_entry, peak_stream) = simulate_entry_list_peak(
+        &inspection.entries,
+        granularity,
+        stream_interval,
+        inspection.reclaim_supported,
+        inspection.stream_reclaim_supported,
+        inspection.is_solid,
+    );
     (inspection.total_uncompressed_size, peak_entry, peak_stream)
 }
 
@@ -220,14 +278,51 @@ pub fn compare_entry_order_peaks(
     granularity: u64,
     stream_interval: u64,
 ) -> EntryOrderPeaks {
+    if inspection.is_solid || !inspection.reclaim_supported {
+        let (offset, _) = simulate_entry_list_peak(
+            &inspection.entries,
+            granularity,
+            stream_interval,
+            inspection.reclaim_supported,
+            inspection.stream_reclaim_supported,
+            inspection.is_solid,
+        );
+        return EntryOrderPeaks {
+            offset,
+            smallest_first: offset,
+            best_ratio: offset,
+            best_order: EntryOrder::Offset,
+        };
+    }
+
     let offset_entries = sort_entries_by_order(&inspection.entries, EntryOrder::Offset);
     let small_entries = sort_entries_by_order(&inspection.entries, EntryOrder::SmallestFirst);
     let ratio_entries = sort_entries_by_order(&inspection.entries, EntryOrder::BestRatio);
 
-    let (offset, _) = simulate_entry_list_peak(&offset_entries, granularity, stream_interval);
-    let (smallest_first, _) =
-        simulate_entry_list_peak(&small_entries, granularity, stream_interval);
-    let (best_ratio, _) = simulate_entry_list_peak(&ratio_entries, granularity, stream_interval);
+    let (offset, _) = simulate_entry_list_peak(
+        &offset_entries,
+        granularity,
+        stream_interval,
+        inspection.reclaim_supported,
+        inspection.stream_reclaim_supported,
+        inspection.is_solid,
+    );
+    let (smallest_first, _) = simulate_entry_list_peak(
+        &small_entries,
+        granularity,
+        stream_interval,
+        inspection.reclaim_supported,
+        inspection.stream_reclaim_supported,
+        inspection.is_solid,
+    );
+    let (best_ratio, _) = simulate_entry_list_peak(
+        &ratio_entries,
+        granularity,
+        stream_interval,
+        inspection.reclaim_supported,
+        inspection.stream_reclaim_supported,
+        inspection.is_solid,
+    );
 
     let mut best_order = EntryOrder::Offset;
     let mut best_peak = offset;
@@ -247,22 +342,29 @@ pub fn compare_entry_order_peaks(
     }
 }
 
-/// Builds a strictly read-only pre-flight extraction plan without modifying archive or destination.
-pub fn compute_extraction_plan(
+#[allow(clippy::too_many_arguments)]
+fn build_plan_from_inspection(
+    inspection: &ArchiveInspection,
     archive_path: &Path,
     dest_dir: &Path,
+    archive_physical_bytes: u64,
+    archive_writable_for_reclaim: bool,
+    archive_writable_error: Option<String>,
+    dest_sparse_supported: Option<bool>,
+    archive_sparse_supported: Option<bool>,
+    sparse_granularity_bytes: u64,
+    dest_free_bytes: Option<u64>,
+    archive_free_bytes: Option<u64>,
+    same_volume: bool,
     min_free_bytes: Option<u64>,
-) -> Result<ExtractionPlan> {
-    let inspection = ZipInspector::inspect(archive_path)?;
-    let archive_physical_bytes =
-        get_physical_allocated_bytes(archive_path).unwrap_or(inspection.file_size);
-
+) -> ExtractionPlan {
     let mut method_counts = MethodCounts {
         stored: 0,
         deflate: 0,
         deflate64: 0,
         bzip2: 0,
         zstd: 0,
+        rar: 0,
         unsupported: 0,
     };
     let mut file_count = 0usize;
@@ -304,6 +406,12 @@ pub fn compute_extraction_plan(
                     method_counts.unsupported += 1;
                 }
             }
+            CompressionMethod::Unsupported(_) if e.compression_method.is_rar_method() => {
+                method_counts.rar += 1;
+                if !e.compression_method.is_supported_in_build() {
+                    method_counts.unsupported += 1;
+                }
+            }
             CompressionMethod::Unsupported(_) => method_counts.unsupported += 1,
         }
         if !e.is_dir
@@ -325,36 +433,34 @@ pub fn compute_extraction_plan(
         .total_uncompressed_size
         .saturating_sub(inspection.total_compressed_size);
 
-    let (archive_writable_for_reclaim, archive_writable_error) =
-        match check_reclaim_writable(archive_path) {
-            Ok(()) => (true, None),
-            Err(e) => (false, Some(e.to_string())),
-        };
-
-    let dest_sparse_supported = supports_sparse_files(dest_dir);
-    let archive_sparse_supported = supports_sparse_files(archive_path);
-    let sparse_granularity_bytes = get_sparse_granularity(archive_path);
-    let dest_free_bytes = get_free_disk_bytes(dest_dir).ok();
-    let archive_free_bytes = get_free_disk_bytes(archive_path).ok();
-
-    let abs_dest = canonicalize_best_effort(dest_dir);
-    let abs_arch = canonicalize_best_effort(archive_path);
-    let same_volume = volume_root(&abs_dest) == volume_root(&abs_arch);
-
     let (
         peak_standard_overhead_bytes,
         peak_entry_reclaim_overhead_bytes,
         peak_stream_reclaim_overhead_bytes,
     ) = simulate_peak_overheads(
-        &inspection,
+        inspection,
         sparse_granularity_bytes,
         DEFAULT_STREAM_INTERVAL_BYTES,
     );
     let entry_order_peaks = compare_entry_order_peaks(
-        &inspection,
+        inspection,
         sparse_granularity_bytes,
         DEFAULT_STREAM_INTERVAL_BYTES,
     );
+
+    let reclaim_allowed = inspection.reclaim_supported && !inspection.is_solid;
+    let stream_reclaim_allowed = reclaim_allowed && inspection.stream_reclaim_supported;
+    let effective_blocked_reason = if !inspection.reclaim_supported {
+        inspection.reclaim_blocked_reason.clone().or_else(|| {
+            Some("archive layout or format does not support in-place reclamation".to_string())
+        })
+    } else if inspection.is_solid {
+        Some("solid archives share compression history across entries; in-place reclamation is forbidden".to_string())
+    } else if inspection.has_overlapping_entries {
+        Some("overlapping entry byte ranges forbid in-place reclamation".to_string())
+    } else {
+        None
+    };
 
     let recommended_min_free_bytes = min_free_bytes.unwrap_or(DEFAULT_RECOMMENDED_MIN_FREE_BYTES);
     let mut reasons = Vec::new();
@@ -386,9 +492,18 @@ pub fn compute_extraction_plan(
                 "Destination has enough free space for non-destructive standard extraction"
                     .to_string(),
             );
-        } else if inspection.has_overlapping_entries {
+            if let Some(ref reason) = effective_blocked_reason {
+                reasons.push(format!("In-place reclamation unavailable: {}", reason));
+            }
+        } else if !reclaim_allowed || inspection.has_overlapping_entries {
             verdict = PlanVerdict::Blocked;
-            reasons.push("Insufficient free space for standard extraction, and overlapping entries forbid in-place reclamation".to_string());
+            let detail = effective_blocked_reason
+                .clone()
+                .unwrap_or_else(|| "overlapping entries forbid in-place reclamation".to_string());
+            reasons.push(format!(
+                "Insufficient free space for standard extraction, and in-place reclamation is unavailable: {}",
+                detail
+            ));
         } else if archive_sparse_supported == Some(false) {
             verdict = PlanVerdict::Blocked;
             reasons.push("Insufficient free space for standard extraction, and archive filesystem does not support sparse hole punching".to_string());
@@ -401,12 +516,24 @@ pub fn compute_extraction_plan(
         } else if same_volume && peak_entry_reclaim_overhead_bytes <= usable_dest {
             verdict = PlanVerdict::EntryReclaimOk;
             reasons.push("Standard extraction will not fit safely; entry-level --reclaim-archive fits within free space and safety floor".to_string());
-        } else if same_volume && peak_stream_reclaim_overhead_bytes <= usable_dest {
+        } else if same_volume
+            && stream_reclaim_allowed
+            && peak_stream_reclaim_overhead_bytes <= usable_dest
+        {
             verdict = PlanVerdict::StreamReclaimRequired;
             reasons.push("Entry-level reclamation exceeds free space; mid-entry --reclaim-archive --stream-reclaim fits safely".to_string());
         } else if !same_volume {
             verdict = PlanVerdict::Infeasible;
             reasons.push("Archive and destination are on different volumes; reclaiming archive does not free space on destination volume".to_string());
+        } else if !stream_reclaim_allowed {
+            verdict = PlanVerdict::Infeasible;
+            reasons.push(format!(
+                "Entry-level reclamation needs ~{} peak overhead, exceeding usable free space (~{}) after {} safety floor (mid-entry --stream-reclaim is not supported for {} archives)",
+                format_bytes(peak_entry_reclaim_overhead_bytes),
+                format_bytes(usable_dest),
+                format_bytes(recommended_min_free_bytes),
+                inspection.format.display_name()
+            ));
         } else {
             verdict = PlanVerdict::Infeasible;
             reasons.push(format!(
@@ -418,7 +545,8 @@ pub fn compute_extraction_plan(
         }
     }
 
-    if entry_order_peaks.best_order != EntryOrder::Offset
+    if reclaim_allowed
+        && entry_order_peaks.best_order != EntryOrder::Offset
         && matches!(
             verdict,
             PlanVerdict::EntryReclaimOk | PlanVerdict::StreamReclaimRequired
@@ -446,24 +574,32 @@ pub fn compute_extraction_plan(
             "unpackr extract \"{}\" \"{}\" --min-free-bytes {}",
             arch_s, dest_s, recommended_min_free_bytes
         )),
-        PlanVerdict::EntryReclaimOk => Some(format!(
+        PlanVerdict::EntryReclaimOk if reclaim_allowed => Some(format!(
             "unpackr extract \"{}\" \"{}\" --reclaim-archive --min-free-bytes {}",
             arch_s, dest_s, recommended_min_free_bytes
         )),
-        PlanVerdict::StreamReclaimRequired => Some(format!(
+        PlanVerdict::StreamReclaimRequired if stream_reclaim_allowed => Some(format!(
             "unpackr extract \"{}\" \"{}\" --reclaim-archive --stream-reclaim --min-free-bytes {}",
             arch_s, dest_s, recommended_min_free_bytes
         )),
-        PlanVerdict::Infeasible | PlanVerdict::Blocked => None,
+        _ => None,
     };
 
     let unsupported_entries = method_counts.unsupported;
-    Ok(ExtractionPlan {
+    ExtractionPlan {
         archive_path: archive_path.to_path_buf(),
         destination: dest_dir.to_path_buf(),
         archive_logical_bytes: inspection.file_size,
         archive_physical_bytes,
         is_zip64: inspection.is_zip64,
+        format: inspection.format,
+        is_solid: inspection.is_solid,
+        is_multi_volume: inspection.is_multi_volume,
+        volume_count: inspection.volumes.len(),
+        has_encrypted_headers: inspection.has_encrypted_headers,
+        reclaim_supported: reclaim_allowed,
+        stream_reclaim_supported: stream_reclaim_allowed,
+        reclaim_blocked_reason: effective_blocked_reason,
         total_entries: inspection.total_entries,
         file_count,
         dir_count,
@@ -492,7 +628,60 @@ pub fn compute_extraction_plan(
         verdict,
         reasons,
         recommended_command,
-    })
+    }
+}
+
+/// Builds a strictly read-only pre-flight extraction plan without modifying archive or destination.
+pub fn compute_extraction_plan(
+    archive_path: &Path,
+    dest_dir: &Path,
+    min_free_bytes: Option<u64>,
+) -> Result<ExtractionPlan> {
+    let inspection = ArchiveInspector::inspect(archive_path)?;
+    let archive_physical_bytes = if inspection.is_multi_volume && !inspection.volumes.is_empty() {
+        inspection
+            .volumes
+            .iter()
+            .map(|v| {
+                get_physical_allocated_bytes(v)
+                    .unwrap_or_else(|_| std::fs::metadata(v).map(|m| m.len()).unwrap_or(0))
+            })
+            .sum()
+    } else {
+        get_physical_allocated_bytes(archive_path).unwrap_or(inspection.file_size)
+    };
+
+    let (archive_writable_for_reclaim, archive_writable_error) =
+        match check_reclaim_writable(archive_path) {
+            Ok(()) => (true, None),
+            Err(e) => (false, Some(e.to_string())),
+        };
+
+    let dest_sparse_supported = supports_sparse_files(dest_dir);
+    let archive_sparse_supported = supports_sparse_files(archive_path);
+    let sparse_granularity_bytes = get_sparse_granularity(archive_path);
+    let dest_free_bytes = get_free_disk_bytes(dest_dir).ok();
+    let archive_free_bytes = get_free_disk_bytes(archive_path).ok();
+
+    let abs_dest = canonicalize_best_effort(dest_dir);
+    let abs_arch = canonicalize_best_effort(archive_path);
+    let same_volume = volume_root(&abs_dest) == volume_root(&abs_arch);
+
+    Ok(build_plan_from_inspection(
+        &inspection,
+        archive_path,
+        dest_dir,
+        archive_physical_bytes,
+        archive_writable_for_reclaim,
+        archive_writable_error,
+        dest_sparse_supported,
+        archive_sparse_supported,
+        sparse_granularity_bytes,
+        dest_free_bytes,
+        archive_free_bytes,
+        same_volume,
+        min_free_bytes,
+    ))
 }
 
 pub fn run_plan(
@@ -522,13 +711,36 @@ pub fn run_plan(
         format_bytes(plan.archive_logical_bytes),
         format_bytes(plan.archive_physical_bytes)
     );
-    println!(
-        "Entries:              {} total ({} files, {} dirs) | Zip64: {}",
-        plan.total_entries,
-        plan.file_count,
-        plan.dir_count,
-        if plan.is_zip64 { "Yes" } else { "No" }
-    );
+    let format_label = if !plan.format.is_rar() && plan.is_zip64 {
+        "Zip64"
+    } else {
+        plan.format.display_name()
+    };
+    if plan.format.is_rar() {
+        let mv = if plan.is_multi_volume {
+            format!("Yes ({} vols)", plan.volume_count)
+        } else {
+            "No".to_string()
+        };
+        println!(
+            "Entries:              {} total ({} files, {} dirs) | Format: {} | Solid: {} | Multi-Volume: {}",
+            plan.total_entries,
+            plan.file_count,
+            plan.dir_count,
+            format_label,
+            if plan.is_solid { "Yes" } else { "No" },
+            mv
+        );
+    } else {
+        println!(
+            "Entries:              {} total ({} files, {} dirs) | Format: {} | Zip64: {}",
+            plan.total_entries,
+            plan.file_count,
+            plan.dir_count,
+            format_label,
+            if plan.is_zip64 { "Yes" } else { "No" }
+        );
+    }
     println!(
         "Totals:               {} compressed -> {} uncompressed (net expansion: {})",
         format_bytes(plan.total_compressed_bytes),
@@ -536,24 +748,58 @@ pub fn run_plan(
         format_bytes(plan.net_expansion_bytes)
     );
     println!(
-        "Methods:              Stored={}, Deflate={}, Deflate64={}, BZip2={}, Zstd={}, Unsupported={}",
+        "Methods:              Stored={}, Deflate={}, Deflate64={}, BZip2={}, Zstd={}, RAR={}, Unsupported={}",
         plan.method_counts.stored,
         plan.method_counts.deflate,
         plan.method_counts.deflate64,
         plan.method_counts.bzip2,
         plan.method_counts.zstd,
+        plan.method_counts.rar,
         plan.method_counts.unsupported
     );
+    if plan.format.is_rar() {
+        println!(
+            "Flags / Risks:        encrypted={}, enc_headers={}, overlaps={}",
+            plan.encrypted_entries,
+            if plan.has_encrypted_headers {
+                "YES"
+            } else {
+                "No"
+            },
+            if plan.has_overlapping_entries {
+                "YES"
+            } else {
+                "No"
+            }
+        );
+    } else {
+        println!(
+            "Flags / Risks:        encrypted={}, data_desc={}, overlaps={}",
+            plan.encrypted_entries,
+            plan.data_descriptor_entries,
+            if plan.has_overlapping_entries {
+                "YES"
+            } else {
+                "No"
+            }
+        );
+    }
     println!(
-        "Flags / Risks:        encrypted={}, data_desc={}, overlaps={}",
-        plan.encrypted_entries,
-        plan.data_descriptor_entries,
-        if plan.has_overlapping_entries {
-            "YES"
+        "Reclaim Support:      entry={}, stream={}",
+        if plan.reclaim_supported {
+            "Yes"
+        } else {
+            "No"
+        },
+        if plan.stream_reclaim_supported {
+            "Yes"
         } else {
             "No"
         }
     );
+    if let Some(ref reason) = plan.reclaim_blocked_reason {
+        println!("Reclaim Blocked:      {}", reason);
+    }
     println!(
         "Reclaim Writable:     {}",
         if plan.archive_writable_for_reclaim {
@@ -598,17 +844,30 @@ pub fn run_plan(
         "Peak Entry-Reclaim:   {}",
         format_bytes(plan.peak_entry_reclaim_overhead_bytes)
     );
-    println!(
-        "Peak Stream-Reclaim:  {}",
-        format_bytes(plan.peak_stream_reclaim_overhead_bytes)
-    );
-    if let Some(ref peaks) = plan.entry_order_peaks {
+    if plan.stream_reclaim_supported {
         println!(
-            "Entry-Order Peaks:    offset={}, smallest-first={}, best-ratio={}",
-            format_bytes(peaks.offset),
-            format_bytes(peaks.smallest_first),
-            format_bytes(peaks.best_ratio)
+            "Peak Stream-Reclaim:  {}",
+            format_bytes(plan.peak_stream_reclaim_overhead_bytes)
         );
+    } else {
+        println!(
+            "Peak Stream-Reclaim:  Not supported for {}",
+            plan.format.display_name()
+        );
+    }
+    if let Some(ref peaks) = plan.entry_order_peaks {
+        if plan.is_solid {
+            println!("Entry-Order Peaks:    offset only (solid archive; reordering disabled)");
+        } else if !plan.reclaim_supported {
+            println!("Entry-Order Peaks:    offset only (reclamation unavailable)");
+        } else {
+            println!(
+                "Entry-Order Peaks:    offset={}, smallest-first={}, best-ratio={}",
+                format_bytes(peaks.offset),
+                format_bytes(peaks.smallest_first),
+                format_bytes(peaks.best_ratio)
+            );
+        }
     }
     println!(
         "Safety Floor:         {}",
@@ -809,7 +1068,7 @@ mod tests {
         eocd.extend_from_slice(&0u16.to_le_bytes());
         f.write_all(&eocd).unwrap();
 
-        let insp = ZipInspector::inspect(&zip_path).unwrap();
+        let insp = ArchiveInspector::inspect(&zip_path).unwrap();
         let peaks = compare_entry_order_peaks(&insp, 65_536, 32 * 1024 * 1024);
         assert!(
             peaks.best_ratio <= peaks.offset,
@@ -818,5 +1077,251 @@ mod tests {
             peaks.offset
         );
         assert!(peaks.smallest_first <= peaks.offset);
+    }
+
+    fn make_synthetic_entry(
+        index: usize,
+        name: &str,
+        method: CompressionMethod,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        data_offset: u64,
+        reclaimable: bool,
+        reclaim_ceiling_offset: Option<u64>,
+    ) -> crate::archive::ArchiveEntryMetadata {
+        crate::archive::ArchiveEntryMetadata {
+            index,
+            name: name.to_string(),
+            compressed_size,
+            uncompressed_size,
+            compression_method: method,
+            crc32: 0,
+            local_header_offset: data_offset.saturating_sub(32),
+            data_offset,
+            is_dir: false,
+            is_symlink: false,
+            external_attributes: 0,
+            general_purpose_flags: 0,
+            state: crate::archive::EntryState::Pending,
+            is_encrypted: false,
+            has_crc32: true,
+            is_solid_continuation: false,
+            is_split: false,
+            unix_mode: None,
+            reclaimable,
+            symlink_target: None,
+            blake2sp: None,
+            header_end_offset: Some(data_offset),
+            reclaim_ceiling_offset,
+        }
+    }
+
+    #[test]
+    fn test_plan_solid_rar_forbids_reclaim_and_reordering() {
+        let entries = vec![
+            make_synthetic_entry(
+                0,
+                "a_big_comp.bin",
+                CompressionMethod::from_rar5_method(3),
+                128 * 1024,
+                512 * 1024,
+                64,
+                false,
+                None,
+            ),
+            make_synthetic_entry(
+                1,
+                "b_small.bin",
+                CompressionMethod::from_rar5_method(3),
+                256 * 1024,
+                256 * 1024,
+                200 * 1024,
+                false,
+                None,
+            ),
+        ];
+        let total = 768 * 1024;
+        let insp = ArchiveInspection {
+            path: PathBuf::from("solid.rar"),
+            file_size: 500 * 1024,
+            identity: "solid-id".to_string(),
+            total_entries: entries.len(),
+            total_uncompressed_size: total,
+            total_compressed_size: 384 * 1024,
+            central_directory_offset: 500 * 1024,
+            central_directory_size: 0,
+            is_zip64: false,
+            has_overlapping_entries: false,
+            entries,
+            format: ArchiveFormat::Rar5,
+            is_solid: true,
+            is_multi_volume: false,
+            has_encrypted_headers: false,
+            reclaim_supported: false,
+            stream_reclaim_supported: false,
+            reclaim_blocked_reason: Some("solid RAR5 archive".to_string()),
+            volumes: vec![PathBuf::from("solid.rar")],
+            reclaim_ceiling_offset: Some(500 * 1024),
+        };
+
+        let (std_p, entry_p, stream_p) = simulate_peak_overheads(&insp, 4096, 64 * 1024);
+        assert_eq!(std_p, total);
+        assert_eq!(entry_p, total);
+        assert_eq!(stream_p, total);
+
+        let order_peaks = compare_entry_order_peaks(&insp, 4096, 64 * 1024);
+        assert_eq!(order_peaks.best_order, EntryOrder::Offset);
+        assert_eq!(order_peaks.offset, total);
+        assert_eq!(order_peaks.smallest_first, total);
+        assert_eq!(order_peaks.best_ratio, total);
+
+        // Tight space: must be Blocked with reclaim_blocked_reason and no command.
+        let plan_blocked = build_plan_from_inspection(
+            &insp,
+            Path::new("solid.rar"),
+            Path::new("."),
+            500 * 1024,
+            true,
+            None,
+            Some(true),
+            Some(true),
+            4096,
+            Some(256 * 1024),
+            Some(256 * 1024),
+            true,
+            Some(0),
+        );
+        assert_eq!(plan_blocked.verdict, PlanVerdict::Blocked);
+        assert!(plan_blocked.recommended_command.is_none());
+        assert_eq!(plan_blocked.method_counts.rar, 2);
+        assert_eq!(
+            plan_blocked.method_counts.unsupported,
+            if cfg!(feature = "rar") { 0 } else { 2 }
+        );
+        assert_eq!(
+            plan_blocked.reclaim_blocked_reason.as_deref(),
+            Some("solid RAR5 archive")
+        );
+        if cfg!(feature = "rar") {
+            assert!(plan_blocked
+                .reasons
+                .iter()
+                .any(|r| r.contains("solid RAR5 archive")));
+        } else {
+            assert!(plan_blocked
+                .reasons
+                .iter()
+                .any(|r| r.contains("unsupported compression methods")));
+        }
+    }
+
+    #[test]
+    fn test_plan_nonsolid_rar_respects_reclaimable_and_no_stream_reclaim() {
+        let entries = vec![
+            make_synthetic_entry(
+                0,
+                "first.bin",
+                CompressionMethod::from_rar5_method(3),
+                512 * 1024,
+                512 * 1024,
+                4096,
+                true,
+                Some(4096 + 512 * 1024),
+            ),
+            make_synthetic_entry(
+                1,
+                "second_non_reclaim.bin",
+                CompressionMethod::Stored,
+                256 * 1024,
+                256 * 1024,
+                600 * 1024,
+                false,
+                Some(600 * 1024 + 256 * 1024),
+            ),
+            make_synthetic_entry(
+                2,
+                "third.bin",
+                CompressionMethod::from_rar5_method(3),
+                256 * 1024,
+                256 * 1024,
+                900 * 1024,
+                true,
+                Some(900 * 1024 + 128 * 1024),
+            ),
+        ];
+        let insp = ArchiveInspection {
+            path: PathBuf::from("nonsolid.rar"),
+            file_size: 1_200 * 1024,
+            identity: "nonsolid-id".to_string(),
+            total_entries: entries.len(),
+            total_uncompressed_size: 1024 * 1024,
+            total_compressed_size: 1024 * 1024,
+            central_directory_offset: 1_200 * 1024,
+            central_directory_size: 0,
+            is_zip64: false,
+            has_overlapping_entries: false,
+            entries,
+            format: ArchiveFormat::Rar5,
+            is_solid: false,
+            is_multi_volume: false,
+            has_encrypted_headers: false,
+            reclaim_supported: true,
+            stream_reclaim_supported: false,
+            reclaim_blocked_reason: None,
+            volumes: vec![PathBuf::from("nonsolid.rar")],
+            reclaim_ceiling_offset: Some(1_200 * 1024),
+        };
+
+        // Entry 0 (512K) punched -> Entry 1 (256K) peak 256K, NOT punched -> Entry 2 (256K) peak 512K.
+        let (std_p, entry_p, stream_p) = simulate_peak_overheads(&insp, 4096, 64 * 1024);
+        assert_eq!(std_p, 1024 * 1024);
+        assert_eq!(entry_p, 512 * 1024);
+        assert_eq!(stream_p, entry_p);
+
+        if cfg!(feature = "rar") {
+            // Fits with entry-level reclaim (600K free >= 512K entry peak, < 1024K standard).
+            let plan_entry = build_plan_from_inspection(
+                &insp,
+                Path::new("nonsolid.rar"),
+                Path::new("."),
+                1_200 * 1024,
+                true,
+                None,
+                Some(true),
+                Some(true),
+                4096,
+                Some(600 * 1024),
+                Some(600 * 1024),
+                true,
+                Some(0),
+            );
+            assert_eq!(plan_entry.verdict, PlanVerdict::EntryReclaimOk);
+            let cmd = plan_entry.recommended_command.unwrap();
+            assert!(cmd.contains("--reclaim-archive"));
+            assert!(!cmd.contains("--stream-reclaim"));
+
+            // Exceeds entry-level peak (400K < 512K): must be Infeasible, never StreamReclaimRequired.
+            let plan_infeasible = build_plan_from_inspection(
+                &insp,
+                Path::new("nonsolid.rar"),
+                Path::new("."),
+                1_200 * 1024,
+                true,
+                None,
+                Some(true),
+                Some(true),
+                4096,
+                Some(400 * 1024),
+                Some(400 * 1024),
+                true,
+                Some(0),
+            );
+            assert_eq!(plan_infeasible.verdict, PlanVerdict::Infeasible);
+            assert!(plan_infeasible.recommended_command.is_none());
+            assert!(plan_infeasible
+                .reasons
+                .iter()
+                .any(|r| r.contains("not supported for RAR5")));
+        }
     }
 }

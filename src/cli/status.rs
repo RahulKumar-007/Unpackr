@@ -35,10 +35,59 @@ pub fn run_status(job_id_or_path: &str, json: bool) -> Result<()> {
     println!("Job ID:               {}", manifest.job_id);
     println!("Archive Path:         {}", manifest.archive.path.display());
     println!(
+        "Format:               {}",
+        manifest.archive.format.display_name()
+    );
+    if manifest.archive.format.is_rar()
+        || manifest.archive.is_solid
+        || manifest.archive.is_multi_volume
+    {
+        println!(
+            "Solid Archive:        {}",
+            if manifest.archive.is_solid {
+                "Yes"
+            } else {
+                "No"
+            }
+        );
+        if manifest.archive.is_multi_volume {
+            println!(
+                "Multi-Volume:         Yes ({} volumes)",
+                manifest.archive.volumes.len()
+            );
+        } else {
+            println!("Multi-Volume:         No");
+        }
+    }
+    if manifest.archive.format.is_rar() || !manifest.archive.reclaim_supported {
+        println!(
+            "Reclaim Supported:    {}",
+            if manifest.archive.reclaim_supported {
+                "Yes"
+            } else {
+                "No"
+            }
+        );
+    }
+    println!(
         "Archive Size (Logical): {}",
         format_bytes(manifest.archive.size)
     );
-    if manifest.archive.path.exists() {
+    if manifest.archive.is_multi_volume && !manifest.archive.volumes.is_empty() {
+        let mut any_exists = false;
+        let mut total_phys = 0u64;
+        for vol in &manifest.archive.volumes {
+            if vol.exists() {
+                any_exists = true;
+                if let Ok(phys) = crate::reclamation::get_physical_allocated_bytes(vol) {
+                    total_phys = total_phys.saturating_add(phys);
+                }
+            }
+        }
+        if any_exists {
+            println!("Archive Size (Physical):{}", format_bytes(total_phys));
+        }
+    } else if manifest.archive.path.exists() {
         if let Ok(phys) = crate::reclamation::get_physical_allocated_bytes(&manifest.archive.path) {
             println!("Archive Size (Physical):{}", format_bytes(phys));
         }

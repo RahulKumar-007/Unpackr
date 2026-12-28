@@ -194,7 +194,7 @@ impl ProgressRenderer {
                 * 100.0)
                 .min(100.0);
             format!(
-                " | Rec {:>5.1}% (zip {})",
+                " | Rec {:>5.1}% (archive {})",
                 rec_pct,
                 format_short_bytes(p.archive_physical_bytes)
             )
@@ -511,6 +511,8 @@ mod tests {
         assert!(line.contains("50.0%"));
         assert!(line.contains("levels.rpf"));
         assert!(line.contains("Rec"));
+        assert!(line.contains("(archive "));
+        assert!(!line.contains("(zip "));
         assert!(line.contains("Free"));
 
         let jsonl = ProgressRenderer::format_extraction_jsonl(&p, 50.0);
