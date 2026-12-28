@@ -44,7 +44,7 @@ mod gui_impl {
     };
     use serde::{Deserialize, Serialize};
 
-    use crate::archive::{ZipArchiveInspection, ZipInspector};
+    use crate::archive::{detect_archive_format, ArchiveInspection, ArchiveInspector};
     use crate::cli::bench::{compute_benchmark_report, BenchmarkReport};
     use crate::cli::inspect::format_bytes;
     use crate::cli::parse_byte_size;
@@ -67,8 +67,9 @@ mod gui_impl {
         TOOLBAR_HEIGHT,
     };
     use super::views_browser::{
-        build_archive_rows, list_directory_items, render_archive_icon_view,
-        render_archive_list_view, render_fs_browser, DisplayRow, FsBrowserItem, SortCol, ViewMode,
+        build_archive_rows, format_badge_label, is_archive_drop_extension, list_directory_items,
+        render_archive_icon_view, render_archive_list_view, render_fs_browser, DisplayRow,
+        FsBrowserItem, SortCol, ViewMode,
     };
     use super::views_library::{
         render_history_view, render_queue_view, render_settings_modal, JobRecord,
@@ -224,7 +225,7 @@ mod gui_impl {
         // Loaded archive & plan
         archive_path: Option<PathBuf>,
         dest_path: String,
-        inspection: Option<ZipArchiveInspection>,
+        inspection: Option<ArchiveInspection>,
         inspection_error: Option<String>,
         plan: Option<ExtractionPlan>,
         existing_manifest: Option<ExtractionManifest>,
@@ -476,7 +477,7 @@ mod gui_impl {
             self.recent_archives.truncate(10);
             save_recent_archives(&self.recent_archives);
 
-            match ZipInspector::inspect(&path) {
+            match ArchiveInspector::inspect(&path) {
                 Ok(insp) => {
                     self.inspection = Some(insp);
                     self.inspection_error = None;
@@ -488,7 +489,7 @@ mod gui_impl {
                     self.inspection = None;
                     self.plan = None;
                     self.inspection_error = Some(e.to_string());
-                    self.set_toast(format!("Failed to inspect ZIP: {}", e), true);
+                    self.set_toast(format!("Failed to inspect archive: {}", e), true);
                     self.navigate_to(NavTarget::ArchiveFolder(String::new()));
                 }
             }
@@ -496,7 +497,8 @@ mod gui_impl {
 
         fn pick_archive_dialog(&mut self) {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("ZIP Archives", &["zip", "ZIP"])
+                .add_filter("Archives (ZIP, RAR)", &["zip", "ZIP", "rar", "RAR"])
+                .add_filter("All files", &["*"])
                 .pick_file()
             {
                 self.open_archive(path);
@@ -633,19 +635,44 @@ mod gui_impl {
                     }
                 };
 
+            let reclaim_allowed = self
+                .inspection
+                .as_ref()
+                .map(|i| i.reclaim_supported)
+                .unwrap_or(false);
+            let stream_allowed = self
+                .inspection
+                .as_ref()
+                .map(|i| i.reclaim_supported && i.stream_reclaim_supported)
+                .unwrap_or(false);
+            let is_solid = self.inspection.as_ref().map(|i| i.is_solid).unwrap_or(false);
+            let effective_reclaim = self.reclaim_archive && reclaim_allowed;
+            let effective_stream = effective_reclaim && self.stream_reclaim && stream_allowed;
+            let effective_order = if is_solid {
+                EntryOrder::Offset
+            } else {
+                self.settings.entry_order
+            };
+            if !reclaim_allowed {
+                self.reclaim_archive = false;
+                self.stream_reclaim = false;
+            } else if !stream_allowed {
+                self.stream_reclaim = false;
+            }
+
             let options = ExtractionOptions {
                 destination,
                 collision_policy: CollisionPolicy::Fail,
                 enable_sparse: self.settings.enable_sparse,
                 max_compression_ratio: 100.0,
-                reclaim_archive: self.reclaim_archive,
+                reclaim_archive: effective_reclaim,
                 state_dir: None,
                 verbose: false,
                 quiet: true,
                 max_total_size: None,
                 max_file_size: None,
                 max_entries: Some(DEFAULT_MAX_ENTRIES),
-                stream_reclaim: self.reclaim_archive && self.stream_reclaim,
+                stream_reclaim: effective_stream,
                 min_free_bytes,
                 max_disk_overhead,
                 stream_reclaim_interval_bytes: self.settings.stream_interval_mb.max(1)
@@ -654,7 +681,7 @@ mod gui_impl {
                 io_buffer_bytes: (self.settings.io_buffer_mb.clamp(1, 64) as usize) * 1024 * 1024,
                 allow_sleep: self.settings.allow_sleep,
                 delete_archive_after_verify: false,
-                entry_order: self.settings.entry_order,
+                entry_order: effective_order,
             };
 
             let (tx, rx) = mpsc::channel::<WorkerMsg>();
@@ -668,7 +695,7 @@ mod gui_impl {
             self.active_task = Some(ActiveTask::Extract);
             self.cancel_token = Some(cancel);
             self.pause_token = Some(pause);
-            self.active_job_reclaim = self.reclaim_archive;
+            self.active_job_reclaim = effective_reclaim;
             self.is_paused = false;
             self.is_stopping = false;
             self.show_live_view = true;
@@ -903,7 +930,7 @@ mod gui_impl {
                         self.active_task = None;
                         if failures.is_empty() {
                             self.set_toast(
-                                format!("Verified {}: 0 CRC-32 failures.", job_id),
+                                format!("Verified {}: 0 integrity failures.", job_id),
                                 false,
                             );
                         } else {
@@ -1023,15 +1050,15 @@ mod gui_impl {
             });
             for p in dropped {
                 if p.is_file() {
-                    let is_zip = p
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("zip"))
+                    let has_known_ext = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(is_archive_drop_extension)
                         .unwrap_or(false);
-                    if is_zip {
+                    if has_known_ext || detect_archive_format(&p).is_ok() {
                         self.open_archive(p);
                     } else {
-                        self.set_toast("Only .zip archives are supported.", true);
+                        self.set_toast("Unsupported file. Drop a ZIP or RAR archive.", true);
                     }
                     break;
                 }
@@ -1098,12 +1125,25 @@ mod gui_impl {
                             ));
                         }
                     }
-                    let meta = format!(
-                        "{} entries · {}{}",
+                    let mut meta = format!(
+                        "{} entries · {} · {}",
                         insp.total_entries,
                         format_bytes(insp.file_size),
-                        if insp.is_zip64 { " · Zip64" } else { "" }
+                        format_badge_label(insp),
                     );
+                    if insp.is_multi_volume {
+                        if insp.volumes.len() > 1 {
+                            meta.push_str(&format!(" · {} volumes", insp.volumes.len()));
+                        } else {
+                            meta.push_str(" · multi-volume");
+                        }
+                    }
+                    if insp.is_solid {
+                        meta.push_str(" · solid");
+                    }
+                    if insp.has_encrypted_headers {
+                        meta.push_str(" · encrypted headers");
+                    }
                     return (crumbs, meta);
                 }
             }
@@ -1119,9 +1159,9 @@ mod gui_impl {
                     }
                 }
                 let items = self.get_cached_fs_items(dir);
-                let zips = items.iter().filter(|i| i.is_zip).count();
+                let archives = items.iter().filter(|i| i.is_archive).count();
                 let dirs = items.iter().filter(|i| i.is_dir).count();
-                return (crumbs, format!("{} folders · {} ZIPs", dirs, zips));
+                return (crumbs, format!("{} folders · {} archives", dirs, archives));
             }
             (
                 vec![(self.toolbar_title(), BreadcrumbTarget::None)],
@@ -1472,7 +1512,7 @@ mod gui_impl {
                                     .rounding(Rounding::same(RADIUS_BTN))
                                     .min_size(Vec2::new(66.0, 32.0)),
                                 )
-                                .on_hover_text("Open ZIP archive (Ctrl+O)")
+                                .on_hover_text("Open archive (Ctrl+O)")
                                 .clicked()
                             {
                                 self.pick_archive_dialog();
@@ -1569,6 +1609,7 @@ mod gui_impl {
                         let p_act = render_plan_panel(
                             ui,
                             &t,
+                            self.inspection.as_ref(),
                             self.plan.as_ref(),
                             &self.dest_path,
                             self.settings.entry_order,
@@ -1638,6 +1679,23 @@ mod gui_impl {
                             .map(|p| p.exists())
                             .unwrap_or(false);
 
+                        let format_label = self
+                            .inspection
+                            .as_ref()
+                            .map(format_badge_label)
+                            .unwrap_or("archive");
+                        let volume_count = self
+                            .inspection
+                            .as_ref()
+                            .map(|i| {
+                                if i.is_multi_volume {
+                                    i.volumes.len()
+                                } else {
+                                    1
+                                }
+                            })
+                            .unwrap_or(1);
+
                         let l_act = render_live_view(
                             ui,
                             &t,
@@ -1655,6 +1713,8 @@ mod gui_impl {
                             cd_off,
                             src_exists,
                             self.last_crc_failures,
+                            format_label,
+                            volume_count,
                         );
                         if l_act.toggle_pause {
                             self.toggle_pause();
@@ -1729,10 +1789,28 @@ mod gui_impl {
                                             let mp = PathBuf::from(self.dest_path.trim())
                                                 .join(".unpackr")
                                                 .join("manifest.json");
-                                            let was_rec = m.reclaimed_count() > 0
-                                                || m.entries.values().any(|e| e.last_punched_offset.is_some())
-                                                || self.reclaim_archive;
-                                            let was_stream = m.stream_reclaim.unwrap_or(false);
+                                            let reclaim_allowed = self
+                                                .inspection
+                                                .as_ref()
+                                                .map(|i| i.reclaim_supported)
+                                                .unwrap_or(false);
+                                            let stream_allowed = self
+                                                .inspection
+                                                .as_ref()
+                                                .map(|i| {
+                                                    i.reclaim_supported
+                                                        && i.stream_reclaim_supported
+                                                })
+                                                .unwrap_or(false);
+                                            let was_rec = reclaim_allowed
+                                                && (m.reclaimed_count() > 0
+                                                    || m.entries
+                                                        .values()
+                                                        .any(|e| e.last_punched_offset.is_some())
+                                                    || self.reclaim_archive);
+                                            let was_stream = was_rec
+                                                && stream_allowed
+                                                && m.stream_reclaim.unwrap_or(false);
                                             self.start_resume(mp.display().to_string(), was_rec, was_stream);
                                         }
                                         Some(false) => {
@@ -1865,8 +1943,8 @@ mod gui_impl {
                             if let Some(sub) = act.open_dir {
                                 self.navigate_to(NavTarget::Location(sub));
                             }
-                            if let Some(zip_path) = act.open_zip {
-                                self.open_archive(zip_path);
+                            if let Some(archive_path) = act.open_archive {
+                                self.open_archive(archive_path);
                             }
                         }
                         NavTarget::Archives => {
@@ -1887,8 +1965,8 @@ mod gui_impl {
                             if let Some(sub) = act.open_dir {
                                 self.navigate_to(NavTarget::Location(sub));
                             }
-                            if let Some(zip_path) = act.open_zip {
-                                self.open_archive(zip_path);
+                            if let Some(archive_path) = act.open_archive {
+                                self.open_archive(archive_path);
                             }
                         }
                     }
@@ -1953,7 +2031,7 @@ mod gui_impl {
                 painter.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Drop ZIP archive to open",
+                    "Drop ZIP or RAR archive to open",
                     Theme::ui_semibold(FS_14),
                     t.text,
                 );
@@ -1990,8 +2068,13 @@ mod gui_impl {
                     .as_ref()
                     .and_then(|p| p.file_name())
                     .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "archive.zip".to_string());
-                match render_reclaim_confirm_modal(ctx, &t, &name, self.stream_reclaim) {
+                    .unwrap_or_else(|| "archive".to_string());
+                let format_label = self
+                    .inspection
+                    .as_ref()
+                    .map(format_badge_label)
+                    .unwrap_or("archive");
+                match render_reclaim_confirm_modal(ctx, &t, &name, format_label, self.stream_reclaim) {
                     Some(true) => {
                         self.confirm_reclaim_modal = false;
                         self.start_extraction();
@@ -2003,7 +2086,7 @@ mod gui_impl {
                 }
             }
 
-            // Source archive deletion confirmation modal (only reachable with 0 CRC failures)
+            // Source archive deletion confirmation modal (only reachable with 0 integrity failures)
             if self.confirm_delete_skeleton {
                 if ctx.input(|i| i.key_pressed(Key::Escape)) {
                     self.confirm_delete_skeleton = false;
@@ -2012,15 +2095,57 @@ mod gui_impl {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| ap.display().to_string());
+                    let format_label = self
+                        .inspection
+                        .as_ref()
+                        .map(format_badge_label)
+                        .unwrap_or("archive");
+                    let is_multi_volume = self
+                        .inspection
+                        .as_ref()
+                        .map(|i| i.is_multi_volume)
+                        .unwrap_or(false);
+                    let volumes: Vec<PathBuf> = self
+                        .inspection
+                        .as_ref()
+                        .map(|i| i.volumes.clone())
+                        .unwrap_or_default();
+                    let incomplete_vol_list = is_multi_volume && volumes.len() <= 1;
                     let is_skel = self
                         .last_summary
                         .as_ref()
                         .map(|s| s.reclaimed_archive_bytes > 0)
                         .unwrap_or(false);
-                    let title = if is_skel {
-                        "Delete source ZIP skeleton?"
+                    let title = if is_multi_volume && volumes.len() > 1 {
+                        format!("Delete all {} {} volumes?", volumes.len(), format_label)
+                    } else if is_multi_volume {
+                        format!("Cannot safely delete multi-volume {}?", format_label)
+                    } else if is_skel {
+                        format!("Delete source {} skeleton?", format_label)
                     } else {
-                        "Delete source ZIP?"
+                        format!("Delete source {} archive?", format_label)
+                    };
+                    let body = if is_multi_volume && volumes.len() > 1 {
+                        format!(
+                            "Permanently remove all {} volumes belonging to \"{}\"? All extracted files were verified with 0 integrity failures.",
+                            volumes.len(),
+                            name
+                        )
+                    } else if incomplete_vol_list {
+                        format!(
+                            "\"{}\" is a multi-volume {} archive, but its complete volume list is unavailable. Remove the volumes manually to avoid leaving stray parts.",
+                            name, format_label
+                        )
+                    } else {
+                        format!(
+                            "Permanently remove \"{}\"? All extracted files were verified with 0 integrity failures.",
+                            name
+                        )
+                    };
+                    let del_btn_label = if is_multi_volume && volumes.len() > 1 {
+                        format!("Delete {} volumes", volumes.len())
+                    } else {
+                        "Delete file".to_string()
                     };
                     egui::Window::new(RichText::new(title).font(Theme::ui_semibold(FS_14)).color(t.amber))
                         .collapsible(false)
@@ -2038,12 +2163,9 @@ mod gui_impl {
                         )
                         .show(ctx, |ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "Permanently remove \"{}\"? All extracted files were verified with 0 CRC-32 failures.",
-                                    name
-                                ))
-                                .font(Theme::ui_font(FS_14))
-                                .color(t.text),
+                                RichText::new(body)
+                                    .font(Theme::ui_font(FS_14))
+                                    .color(t.text),
                             );
                             ui.add_space(SP_16);
                             ui.horizontal(|ui| {
@@ -2052,28 +2174,66 @@ mod gui_impl {
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
-                                        .add(
+                                        .add_enabled(
+                                            !incomplete_vol_list,
                                             egui::Button::new(
-                                                RichText::new("Delete file")
+                                                RichText::new(del_btn_label)
                                                     .font(Theme::ui_semibold(FS_12))
                                                     .color(t.on_red),
                                             )
                                             .fill(t.red)
                                             .stroke(Stroke::NONE)
                                             .rounding(Rounding::same(RADIUS_BTN))
-                                            .min_size(Vec2::new(112.0, 32.0)),
+                                            .min_size(Vec2::new(132.0, 32.0)),
                                         )
                                         .clicked()
                                     {
-                                        match fs::remove_file(ap) {
-                                            Ok(()) => {
+                                        if is_multi_volume && volumes.len() > 1 {
+                                            let mut deleted = 0usize;
+                                            let mut errors = Vec::new();
+                                            for vp in &volumes {
+                                                match fs::remove_file(vp) {
+                                                    Ok(()) => deleted += 1,
+                                                    Err(e) => errors.push(format!(
+                                                        "{}: {}",
+                                                        vp.file_name()
+                                                            .and_then(|n| n.to_str())
+                                                            .unwrap_or("volume"),
+                                                        e
+                                                    )),
+                                                }
+                                            }
+                                            if errors.is_empty() {
                                                 self.recent_archives.retain(|p| p != ap);
                                                 save_recent_archives(&self.recent_archives);
                                                 self.plan = None;
                                                 self.volumes = list_volumes();
-                                                self.set_toast(format!("Deleted {}", name), false);
+                                                self.set_toast(
+                                                    format!("Deleted {} volumes of {}", deleted, name),
+                                                    false,
+                                                );
+                                            } else {
+                                                self.set_toast(
+                                                    format!(
+                                                        "Deleted {} of {} volumes ({})",
+                                                        deleted,
+                                                        volumes.len(),
+                                                        errors.join("; ")
+                                                    ),
+                                                    true,
+                                                );
                                             }
-                                            Err(e) => self.set_toast(format!("Delete failed: {}", e), true),
+                                        } else {
+                                            match fs::remove_file(ap) {
+                                                Ok(()) => {
+                                                    self.recent_archives.retain(|p| p != ap);
+                                                    save_recent_archives(&self.recent_archives);
+                                                    self.plan = None;
+                                                    self.volumes = list_volumes();
+                                                    self.set_toast(format!("Deleted {}", name), false);
+                                                }
+                                                Err(e) => self.set_toast(format!("Delete failed: {}", e), true),
+                                            }
                                         }
                                         self.confirm_delete_skeleton = false;
                                     }

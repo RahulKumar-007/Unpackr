@@ -344,8 +344,8 @@ pub fn archive_map(
                 CellState::ReadKept => "Read & verified (source kept)",
                 CellState::Active => "Decompressing (active read)",
                 CellState::PausedAt => "Paused at this offset",
-                CellState::ZipIndex => "ZIP Central Directory (kept)",
-                CellState::ZipIndexWithPayload => "ZIP index + trailing payload (kept)",
+                CellState::ZipIndex => "Archive metadata (kept)",
+                CellState::ZipIndexWithPayload => "Archive metadata + trailing payload (kept)",
                 CellState::Unread => "Unread payload",
             };
             egui::show_tooltip_at_pointer(ui.ctx(), egui::Id::new("archive_map_tip"), |ui| {
@@ -376,7 +376,7 @@ pub fn archive_map(
 }
 
 fn render_map_legend(ui: &mut egui::Ui, t: &Theme, reclaim_enabled: bool, is_paused: bool) {
-    legend_item(ui, t, "ZIP index (kept)", t.amber, true);
+    legend_item(ui, t, "Archive metadata (kept)", t.amber, true);
     ui.add_space(SP_12);
     legend_item(ui, t, "Unread", t.unread, true);
     ui.add_space(SP_12);
@@ -725,4 +725,54 @@ pub fn path_bar<T: Clone>(
         });
     });
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_cell_metadata_and_reclaim_states() {
+        // Non-reclaimable archive: completed cells are ReadKept, never Reclaimed.
+        assert_eq!(
+            classify_cell(0, 100, 100, 1000, 900, &[], None, false, false, true),
+            CellState::ReadKept
+        );
+        // Active & paused cells take priority over unread/reclaimed payloads.
+        assert_eq!(
+            classify_cell(100, 200, 100, 1000, 900, &[], Some((150, 180)), false, false, false),
+            CellState::Active
+        );
+        assert_eq!(
+            classify_cell(100, 200, 100, 1000, 900, &[], Some((150, 180)), false, true, false),
+            CellState::PausedAt
+        );
+        // Reclaimed & partially reclaimed cells.
+        assert_eq!(
+            classify_cell(0, 100, 100, 1000, 900, &[(0, 95)], None, true, false, false),
+            CellState::Reclaimed
+        );
+        assert_eq!(
+            classify_cell(0, 100, 100, 1000, 900, &[(0, 25)], None, true, false, false),
+            CellState::PartialReclaimed
+        );
+        // Trailing archive metadata (ZIP CD or RAR QO/RR/end blocks) is always kept.
+        assert_eq!(
+            classify_cell(850, 950, 100, 1000, 900, &[], None, true, false, false),
+            CellState::ZipIndexWithPayload
+        );
+        assert_eq!(
+            classify_cell(900, 1000, 100, 1000, 900, &[], None, true, false, false),
+            CellState::ZipIndex
+        );
+        // RAR without trailing metadata (ceiling == file size) marks cells as payload.
+        assert_eq!(
+            classify_cell(900, 1000, 100, 1000, 1000, &[], None, false, false, false),
+            CellState::Unread
+        );
+        assert_eq!(
+            classify_cell(900, 1000, 100, 1000, 0, &[], None, false, false, false),
+            CellState::Unread
+        );
+    }
 }

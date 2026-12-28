@@ -1,6 +1,7 @@
 use eframe::egui::{self, Align, Frame, Margin, RichText, Rounding, ScrollArea, Stroke, Vec2};
 use std::path::PathBuf;
 
+use crate::archive::ArchiveInspection;
 use crate::cli::inspect::format_bytes;
 use crate::cli::plan::{ExtractionPlan, PlanVerdict};
 use crate::extraction::EntryOrder;
@@ -9,6 +10,7 @@ use crate::gui::theme::{
     Theme, FS_11, FS_12, FS_14, FS_22, RADIUS_BTN, RADIUS_CARD, RADIUS_CARD_LG, SP_12, SP_16, SP_4,
     SP_8,
 };
+use crate::gui::views_browser::format_badge_label;
 use crate::gui::widgets;
 
 pub struct PlanPanelAction {
@@ -24,6 +26,7 @@ pub struct PlanPanelAction {
 pub fn render_plan_panel(
     ui: &mut egui::Ui,
     t: &Theme,
+    inspection: Option<&ArchiveInspection>,
     plan: Option<&ExtractionPlan>,
     dest_path: &str,
     entry_order: EntryOrder,
@@ -42,16 +45,47 @@ pub fn render_plan_panel(
         reclaim_toggled: false,
     };
 
+    let format_label = inspection.map(format_badge_label).unwrap_or("archive");
+    let reclaim_allowed = inspection.map(|i| i.reclaim_supported).unwrap_or(false);
+    let stream_allowed = inspection
+        .map(|i| i.reclaim_supported && i.stream_reclaim_supported)
+        .unwrap_or(false);
+    let is_solid = inspection.map(|i| i.is_solid).unwrap_or(false);
+    let reclaim_blocked_msg = inspection
+        .and_then(|i| i.reclaim_blocked_reason.as_deref())
+        .unwrap_or("In-place reclamation is unavailable for this archive.");
+
+    // Fail closed: never allow reclaim toggles to stay enabled when unsupported.
+    if !reclaim_allowed {
+        *reclaim_archive = false;
+        *stream_reclaim = false;
+    } else if !stream_allowed {
+        *stream_reclaim = false;
+    }
+
     let (verdict_title, verdict_note, verdict_color, is_ok, can_extract, needs_stream_highlight) =
         match plan {
-            None => (
-                "No plan yet".to_string(),
-                "Open a ZIP archive to calculate exact disk requirements.".to_string(),
-                t.muted,
-                false,
-                false,
-                false,
-            ),
+            None => match inspection {
+                Some(_) => (
+                    "No plan yet".to_string(),
+                    format!(
+                        "Disk space planning is not yet available for this {} archive.",
+                        format_label
+                    ),
+                    t.muted,
+                    false,
+                    false,
+                    false,
+                ),
+                None => (
+                    "No plan yet".to_string(),
+                    "Open a ZIP or RAR archive to calculate exact disk requirements.".to_string(),
+                    t.muted,
+                    false,
+                    false,
+                    false,
+                ),
+            },
             Some(p) => {
                 let floor = p.recommended_min_free_bytes;
                 let usable = p.dest_free_bytes.map(|f| f.saturating_sub(floor));
@@ -80,7 +114,20 @@ pub fn render_plan_panel(
                         false,
                     ),
                     PlanVerdict::EntryReclaimOk => {
-                        if *reclaim_archive {
+                        if !reclaim_allowed {
+                            (
+                                "Does not fit".to_string(),
+                                format!(
+                                    "Standard extraction is {} short, and reclamation is blocked: {}",
+                                    format_bytes(short_std),
+                                    reclaim_blocked_msg,
+                                ),
+                                t.red,
+                                false,
+                                false,
+                                false,
+                            )
+                        } else if *reclaim_archive {
                             (
                                 "It fits".to_string(),
                                 format!(
@@ -108,7 +155,32 @@ pub fn render_plan_panel(
                         }
                     }
                     PlanVerdict::StreamReclaimRequired => {
-                        if *reclaim_archive && *stream_reclaim {
+                        if !reclaim_allowed {
+                            (
+                                "Does not fit".to_string(),
+                                format!(
+                                    "Standard extraction is {} short, and reclamation is blocked: {}",
+                                    format_bytes(short_std),
+                                    reclaim_blocked_msg,
+                                ),
+                                t.red,
+                                false,
+                                false,
+                                false,
+                            )
+                        } else if !stream_allowed {
+                            (
+                                "Does not fit".to_string(),
+                                format!(
+                                    "Entry-level reclaim is {} short. Intra-entry streaming reclamation is unavailable for this archive format.",
+                                    format_bytes(short_entry),
+                                ),
+                                t.red,
+                                false,
+                                false,
+                                false,
+                            )
+                        } else if *reclaim_archive && *stream_reclaim {
                             (
                             "It fits".to_string(),
                             format!(
@@ -189,6 +261,30 @@ pub fn render_plan_panel(
                     .font(Theme::ui_semibold(FS_11))
                     .color(t.muted),
             );
+            if let Some(insp) = inspection {
+                ui.add_space(SP_4);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(SP_4, SP_4);
+                    format_pill(ui, t, format_label, t.blue);
+                    if insp.is_solid {
+                        format_pill(ui, t, "SOLID", t.amber);
+                    }
+                    if insp.is_multi_volume {
+                        let vol_label = if insp.volumes.len() > 1 {
+                            format!("{} VOLUMES", insp.volumes.len())
+                        } else {
+                            "MULTI-VOLUME".to_string()
+                        };
+                        format_pill(ui, t, &vol_label, t.amber);
+                    }
+                    if insp.has_encrypted_headers {
+                        format_pill(ui, t, "ENCRYPTED HEADERS", t.amber);
+                    }
+                    if insp.has_overlapping_entries {
+                        format_pill(ui, t, "OVERLAPPING", t.red);
+                    }
+                });
+            }
             ui.add_space(SP_8);
 
             // Verdict heading row with crisp vector check/cross icon
@@ -228,21 +324,30 @@ pub fn render_plan_panel(
             );
             divider(ui, t);
 
-            // Entry order selector
+            // Entry order selector (locked to offset for solid archives)
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Order").font(Theme::ui_medium(FS_12)).color(t.text));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let mut order_sel = entry_order;
-                    egui::ComboBox::from_id_source("plan_order_cb")
-                        .width(124.0)
-                        .selected_text(RichText::new(order_label(order_sel)).font(Theme::mono(FS_12)).color(t.muted))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut order_sel, EntryOrder::Offset, "offset");
-                            ui.selectable_value(&mut order_sel, EntryOrder::SmallestFirst, "smallest-first");
-                            ui.selectable_value(&mut order_sel, EntryOrder::BestRatio, "best-ratio");
-                        });
-                    if order_sel != entry_order {
-                        act.change_order = Some(order_sel);
+                    if is_solid {
+                        ui.label(
+                            RichText::new("offset (solid)")
+                                .font(Theme::mono(FS_12))
+                                .color(t.amber),
+                        )
+                        .on_hover_text("Solid archives must be extracted sequentially in archive order.");
+                    } else {
+                        let mut order_sel = entry_order;
+                        egui::ComboBox::from_id_source("plan_order_cb")
+                            .width(124.0)
+                            .selected_text(RichText::new(order_label(order_sel)).font(Theme::mono(FS_12)).color(t.muted))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut order_sel, EntryOrder::Offset, "offset");
+                                ui.selectable_value(&mut order_sel, EntryOrder::SmallestFirst, "smallest-first");
+                                ui.selectable_value(&mut order_sel, EntryOrder::BestRatio, "best-ratio");
+                            });
+                        if order_sel != entry_order {
+                            act.change_order = Some(order_sel);
+                        }
                     }
                 });
             });
@@ -252,30 +357,32 @@ pub fn render_plan_panel(
             divider(ui, t);
             kv_row(ui, t, "Max overhead", if max_overhead_label.trim().is_empty() { "None" } else { max_overhead_label });
 
-            if let Some(p) = plan {
-                if let Some(ref peaks) = p.entry_order_peaks {
-                    if peaks.best_order != entry_order {
-                        let best_val = match peaks.best_order {
-                            EntryOrder::Offset => peaks.offset,
-                            EntryOrder::SmallestFirst => peaks.smallest_first,
-                            EntryOrder::BestRatio => peaks.best_ratio,
-                        };
-                        let cur_val = match entry_order {
-                            EntryOrder::Offset => peaks.offset,
-                            EntryOrder::SmallestFirst => peaks.smallest_first,
-                            EntryOrder::BestRatio => peaks.best_ratio,
-                        };
-                        if best_val < cur_val {
-                            ui.add_space(SP_8);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Tip: {} lowers peak to {}",
-                                    order_label(peaks.best_order),
-                                    format_bytes(best_val)
-                                ))
-                                .font(Theme::ui_font(FS_11))
-                                .color(t.blue),
-                            );
+            if !is_solid {
+                if let Some(p) = plan {
+                    if let Some(ref peaks) = p.entry_order_peaks {
+                        if peaks.best_order != entry_order {
+                            let best_val = match peaks.best_order {
+                                EntryOrder::Offset => peaks.offset,
+                                EntryOrder::SmallestFirst => peaks.smallest_first,
+                                EntryOrder::BestRatio => peaks.best_ratio,
+                            };
+                            let cur_val = match entry_order {
+                                EntryOrder::Offset => peaks.offset,
+                                EntryOrder::SmallestFirst => peaks.smallest_first,
+                                EntryOrder::BestRatio => peaks.best_ratio,
+                            };
+                            if best_val < cur_val {
+                                ui.add_space(SP_8);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Tip: {} lowers peak to {}",
+                                        order_label(peaks.best_order),
+                                        format_bytes(best_val)
+                                    ))
+                                    .font(Theme::ui_font(FS_11))
+                                    .color(t.blue),
+                                );
+                            }
                         }
                     }
                 }
@@ -283,7 +390,7 @@ pub fn render_plan_panel(
 
             ui.add_space(SP_16);
 
-            // Reclaim switch box (OFF by default, amber border & warning when ON)
+            // Reclaim switch box (OFF by default, disabled when unsupported, amber border & warning when ON)
             let box_stroke = if *reclaim_archive {
                 Stroke::new(1.0_f32, t.amber)
             } else {
@@ -301,10 +408,16 @@ pub fn render_plan_panel(
                         ui.label(
                             RichText::new("Reclaim space in place")
                                 .font(Theme::ui_semibold(FS_12))
-                                .color(t.text),
+                                .color(if reclaim_allowed { t.text } else { t.muted }),
                         );
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::toggle_switch(ui, t, reclaim_archive, t.blue, t.on_blue).changed() {
+                            let changed = ui
+                                .add_enabled_ui(reclaim_allowed, |ui| {
+                                    widgets::toggle_switch(ui, t, reclaim_archive, t.blue, t.on_blue)
+                                })
+                                .inner
+                                .changed();
+                            if changed && reclaim_allowed {
                                 act.reclaim_toggled = true;
                                 if !*reclaim_archive {
                                     *stream_reclaim = false;
@@ -313,33 +426,71 @@ pub fn render_plan_panel(
                         });
                     });
                     ui.add_space(SP_4);
-                    if *reclaim_archive {
+                    if !reclaim_allowed {
                         ui.label(
-                            RichText::new("Consumes the source ZIP. Its extracted data cannot be read from it again.")
+                            RichText::new(reclaim_blocked_msg)
                                 .font(Theme::ui_font(FS_11))
                                 .color(t.amber),
+                        );
+                    } else if *reclaim_archive {
+                        ui.label(
+                            RichText::new(format!(
+                                "Consumes the source {} archive. Its extracted data cannot be read from it again.",
+                                format_label
+                            ))
+                            .font(Theme::ui_font(FS_11))
+                            .color(t.amber),
                         );
                         ui.add_space(SP_8);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(if needs_stream_highlight && !*stream_reclaim {
+                                RichText::new(if !stream_allowed {
+                                    "Mid-entry streaming (unavailable)"
+                                } else if needs_stream_highlight && !*stream_reclaim {
                                     "Mid-entry streaming (required)"
                                 } else {
                                     "Mid-entry streaming"
                                 })
                                 .font(Theme::ui_semibold(FS_11))
-                                .color(if needs_stream_highlight && !*stream_reclaim { t.amber } else { t.text }),
+                                .color(if !stream_allowed {
+                                    t.muted
+                                } else if needs_stream_highlight && !*stream_reclaim {
+                                    t.amber
+                                } else {
+                                    t.text
+                                }),
                             );
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                widgets::toggle_switch(ui, t, stream_reclaim, t.amber, t.on_amber);
+                                ui.add_enabled_ui(stream_allowed, |ui| {
+                                    widgets::toggle_switch(ui, t, stream_reclaim, t.amber, t.on_amber)
+                                });
                             });
                         });
+                        if !stream_allowed {
+                            ui.add_space(SP_4);
+                            ui.label(
+                                RichText::new("Intra-entry streaming reclamation is unavailable for this archive format.")
+                                    .font(Theme::ui_font(FS_11))
+                                    .color(t.muted),
+                            );
+                        }
                     } else {
                         ui.label(
-                            RichText::new("Off by default. Source ZIP stays untouched.")
-                                .font(Theme::ui_font(FS_11))
-                                .color(t.muted),
+                            RichText::new(format!(
+                                "Off by default. Source {} archive stays untouched.",
+                                format_label
+                            ))
+                            .font(Theme::ui_font(FS_11))
+                            .color(t.muted),
                         );
+                        if !stream_allowed {
+                            ui.add_space(SP_4);
+                            ui.label(
+                                RichText::new("Intra-entry streaming reclamation is unavailable for this archive format.")
+                                    .font(Theme::ui_font(FS_11))
+                                    .color(t.muted),
+                            );
+                        }
                     }
                 });
 
@@ -386,6 +537,7 @@ pub fn render_reclaim_confirm_modal(
     ctx: &egui::Context,
     t: &Theme,
     archive_name: &str,
+    format_label: &str,
     stream_reclaim: bool,
 ) -> Option<bool> {
     let mut decision = None;
@@ -423,9 +575,12 @@ pub fn render_reclaim_confirm_modal(
         );
         ui.add_space(SP_8);
         ui.label(
-            RichText::new("Extracted payload data in the source archive will be zeroed/hole-punched and cannot be read from this ZIP again. Make sure you have a backup if needed.")
-                .font(Theme::ui_font(FS_12))
-                .color(t.muted),
+            RichText::new(format!(
+                "Extracted payload data in the source archive will be zeroed/hole-punched and cannot be read from this {} archive again. Make sure you have a backup if needed.",
+                format_label
+            ))
+            .font(Theme::ui_font(FS_12))
+            .color(t.muted),
         );
         ui.add_space(SP_16);
         ui.horizontal(|ui| {
@@ -563,6 +718,17 @@ fn divider(ui: &mut egui::Ui, t: &Theme) {
         Stroke::new(1.0_f32, t.line),
     );
     ui.add_space(SP_4);
+}
+
+fn format_pill(ui: &mut egui::Ui, t: &Theme, label: &str, color: egui::Color32) {
+    Frame::none()
+        .fill(color.gamma_multiply(if t.is_dark { 0.16 } else { 0.10 }))
+        .stroke(Stroke::new(1.0_f32, color))
+        .rounding(Rounding::same(RADIUS_BTN))
+        .inner_margin(Margin::symmetric(SP_8, 2.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).font(Theme::mono(FS_11)).color(color));
+        });
 }
 
 pub fn order_label(order: EntryOrder) -> &'static str {

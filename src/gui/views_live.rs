@@ -34,6 +34,8 @@ pub fn render_live_view(
     cd_offset_fallback: u64,
     source_archive_exists: bool,
     crc_failures_total: usize,
+    format_label: &str,
+    volume_count: usize,
 ) -> LiveAction {
     let mut act = LiveAction {
         toggle_pause: false,
@@ -284,7 +286,7 @@ pub fn render_live_view(
 
             ui.add_space(SP_16);
 
-            // Row 3: 4 stat cards (Reclaimed, Free now, RAM, CRC-32 failures)
+            // Row 3: 4 stat cards (Reclaimed, Free now, RAM, Integrity failures)
             let ram_str = rss_bytes.map(format_bytes).unwrap_or_else(|| "—".to_string());
             let free_str = free_now.map(format_bytes).unwrap_or_else(|| "—".to_string());
             let crc_color = if crc_fails == 0 { t.text } else { t.red };
@@ -297,7 +299,7 @@ pub fn render_live_view(
                 widgets::stat_card(&mut cols[0], t, "Reclaimed", &format_bytes(reclaimed), t.green);
                 widgets::stat_card(&mut cols[1], t, "Free now", &free_str, free_color);
                 widgets::stat_card(&mut cols[2], t, "RAM", &ram_str, t.text);
-                widgets::stat_card(&mut cols[3], t, "CRC-32 failures", &crc_fails.to_string(), crc_color);
+                widgets::stat_card(&mut cols[3], t, "Integrity failures", &crc_fails.to_string(), crc_color);
             });
 
             ui.add_space(SP_16);
@@ -325,15 +327,30 @@ pub fn render_live_view(
                 if let Some(s) = summary {
                     if crc_fails == 0 && s.skipped_files == 0 && !s.archive_deleted && source_archive_exists {
                         let is_skeleton = s.reclaimed_archive_bytes > 0;
-                        let msg = if is_skeleton {
-                            "All entries extracted and verified with 0 CRC-32 failures. You may safely remove the source ZIP skeleton."
+                        let (msg, btn_text) = if volume_count > 1 {
+                            (
+                                format!(
+                                    "All entries extracted and verified with 0 integrity failures. Removing this {} archive will delete all {} volumes.",
+                                    format_label, volume_count
+                                ),
+                                format!("Delete all {} volumes", volume_count),
+                            )
+                        } else if is_skeleton {
+                            (
+                                format!(
+                                    "All entries extracted and verified with 0 integrity failures. You may safely remove the source {} skeleton.",
+                                    format_label
+                                ),
+                                "Delete source skeleton".to_string(),
+                            )
                         } else {
-                            "All entries extracted and verified with 0 CRC-32 failures. You may remove the source ZIP to free space."
-                        };
-                        let btn_text = if is_skeleton {
-                            "Delete source skeleton"
-                        } else {
-                            "Delete source ZIP"
+                            (
+                                format!(
+                                    "All entries extracted and verified with 0 integrity failures. You may remove the source {} archive to free space.",
+                                    format_label
+                                ),
+                                format!("Delete source {}", format_label),
+                            )
                         };
                         ui.add_space(SP_12);
                         widgets::card_frame(t).show(ui, |ui| {

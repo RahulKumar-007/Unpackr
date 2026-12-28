@@ -227,7 +227,7 @@ pub fn render_queue_view(
                         ui.add_space(SP_4);
                         if failures.is_empty() {
                             ui.label(
-                                RichText::new("CRC-32 verification passed (0 failures).")
+                                RichText::new("Integrity verification passed (0 failures).")
                                     .font(Theme::ui_font(FS_12))
                                     .color(t.green),
                             );

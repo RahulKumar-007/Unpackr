@@ -4,12 +4,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::archive::{CompressionMethod, ZipArchiveInspection, ZipEntryMetadata};
+use crate::archive::{
+    detect_archive_format_from_bytes, ArchiveEntryMetadata, ArchiveFormat, ArchiveInspection,
+    CompressionMethod,
+};
 use crate::cli::inspect::format_bytes;
 use crate::gui::icons;
 use crate::gui::theme::{
     Theme, FS_11, FS_12, FS_14, LIST_ROW_HEIGHT, RADIUS_BTN, RADIUS_CARD, SP_12, SP_16, SP_4, SP_8,
 };
+use std::io::Read;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -37,10 +41,84 @@ pub struct DisplayRow {
     pub is_expanded: bool,
 }
 
+/// Human-readable archive format badge label (`"ZIP"`, `"Zip64"`, `"RAR4"`, or `"RAR5"`).
+pub fn format_badge_label(inspection: &ArchiveInspection) -> &'static str {
+    if inspection.is_zip64 && inspection.format == ArchiveFormat::Zip {
+        "Zip64"
+    } else {
+        inspection.format.display_name()
+    }
+}
+
+/// Returns `true` for secondary multi-volume RAR files like `.part2.rar` or `.part003.rar`.
+/// First volumes (`.part1.rar`, `.part01.rar`, `.part001.rar`) return `false`.
+pub fn is_secondary_rar_volume(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix(".rar") {
+        if let Some(idx) = stem.rfind(".part") {
+            let num = &stem[idx + 5..];
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = num.parse::<u64>() {
+                    return n > 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `name` should be listed as an openable archive in the filesystem browser.
+pub fn is_archive_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        true
+    } else if lower.ends_with(".rar") {
+        !is_secondary_rar_volume(&lower)
+    } else {
+        false
+    }
+}
+
+/// Returns `true` if `name` has a known archive extension accepted for drag-and-drop
+/// (including legacy split RAR parts `.r00`..`.r99`).
+pub fn is_archive_drop_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".zip") || lower.ends_with(".rar") {
+        return true;
+    }
+    if let Some((_, ext)) = lower.rsplit_once('.') {
+        let bytes = ext.as_bytes();
+        if bytes.len() == 3
+            && bytes[0] == b'r'
+            && bytes[1].is_ascii_digit()
+            && bytes[2].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_kind_label(path: &Path, name: &str) -> &'static str {
+    if let Ok(mut file) = fs::File::open(path) {
+        let mut head = [0u8; 8];
+        if let Ok(n) = file.read(&mut head) {
+            if let Some(fmt) = detect_archive_format_from_bytes(&head[..n]) {
+                return fmt.display_name();
+            }
+        }
+    }
+    if name.to_ascii_lowercase().ends_with(".rar") {
+        "RAR"
+    } else {
+        "ZIP"
+    }
+}
+
 /// Builds a Finder-style visible row list for the current archive folder & search query.
 /// Supports both folder disclosure expansion and double-clicking into a folder.
 pub fn build_archive_rows(
-    inspection: &ZipArchiveInspection,
+    inspection: &ArchiveInspection,
     current_prefix: &str,
     expanded_folders: &HashSet<String>,
     search: &str,
@@ -86,7 +164,7 @@ pub fn build_archive_rows(
     }
 
     let mut subdirs: BTreeMap<String, DirAgg> = BTreeMap::new();
-    let mut files_here: Vec<&ZipEntryMetadata> = Vec::new();
+    let mut files_here: Vec<&ArchiveEntryMetadata> = Vec::new();
 
     for entry in &inspection.entries {
         if !entry.name.starts_with(&prefix) {
@@ -169,7 +247,7 @@ pub fn build_archive_rows(
 }
 
 fn append_expanded_children(
-    entries: &[ZipEntryMetadata],
+    entries: &[ArchiveEntryMetadata],
     folder_prefix: &str,
     depth: usize,
     expanded_folders: &HashSet<String>,
@@ -181,7 +259,7 @@ fn append_expanded_children(
         return;
     }
     let mut subdirs: BTreeMap<String, (u64, u64, usize)> = BTreeMap::new();
-    let mut files: Vec<&ZipEntryMetadata> = Vec::new();
+    let mut files: Vec<&ArchiveEntryMetadata> = Vec::new();
     for e in entries {
         if !e.name.starts_with(folder_prefix) {
             continue;
@@ -727,7 +805,8 @@ pub struct FsBrowserItem {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
-    pub is_zip: bool,
+    pub is_archive: bool,
+    pub kind_label: &'static str,
     pub size: u64,
 }
 
@@ -750,13 +829,19 @@ pub fn list_directory_items(dir: &Path, search: &str) -> Vec<FsBrowserItem> {
             continue;
         };
         let is_dir = meta.is_dir();
-        let is_zip = !is_dir && name.to_ascii_lowercase().ends_with(".zip");
-        if is_dir || is_zip {
+        let is_archive = !is_dir && is_archive_filename(&name);
+        if is_dir || is_archive {
+            let kind_label = if is_dir {
+                "Folder"
+            } else {
+                detect_kind_label(&p, &name)
+            };
             items.push(FsBrowserItem {
                 path: p,
                 name,
                 is_dir,
-                is_zip,
+                is_archive,
+                kind_label,
                 size: if is_dir { 0 } else { meta.len() },
             });
         }
@@ -773,7 +858,7 @@ pub fn list_directory_items(dir: &Path, search: &str) -> Vec<FsBrowserItem> {
 
 pub struct FsBrowserAction {
     pub open_dir: Option<PathBuf>,
-    pub open_zip: Option<PathBuf>,
+    pub open_archive: Option<PathBuf>,
     pub browse_dialog: bool,
 }
 
@@ -787,7 +872,7 @@ pub fn render_fs_browser(
 ) -> FsBrowserAction {
     let mut act = FsBrowserAction {
         open_dir: None,
-        open_zip: None,
+        open_archive: None,
         browse_dialog: false,
     };
 
@@ -800,7 +885,7 @@ pub fn render_fs_browser(
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Drop a ZIP archive onto this window or select one below")
+                        RichText::new("Drop a ZIP or RAR archive onto this window or select one below")
                             .font(Theme::ui_semibold(FS_14))
                             .color(t.text),
                     );
@@ -814,14 +899,14 @@ pub fn render_fs_browser(
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Open ZIP…")
+                                RichText::new("Open Archive…")
                                     .font(Theme::ui_semibold(FS_12))
                                     .color(t.on_green),
                             )
                             .fill(t.green)
                             .stroke(Stroke::NONE)
                             .rounding(Rounding::same(RADIUS_BTN))
-                            .min_size(Vec2::new(104.0, 32.0)),
+                            .min_size(Vec2::new(124.0, 32.0)),
                         )
                         .clicked()
                     {
@@ -857,7 +942,7 @@ pub fn render_fs_browser(
                 .min_size(Vec2::new(ui.available_width(), LIST_ROW_HEIGHT)),
             );
             if btn.clicked() {
-                act.open_zip = Some(p.clone());
+                act.open_archive = Some(p.clone());
             }
         }
         return act;
@@ -871,7 +956,7 @@ pub fn render_fs_browser(
             .inner_margin(Margin::same(SP_16))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("No folders or .zip archives found in this location.")
+                    RichText::new("No folders, .zip, or .rar archives found in this location.")
                         .font(Theme::ui_font(FS_12))
                         .color(t.muted),
                 );
@@ -947,8 +1032,8 @@ pub fn render_fs_browser(
                             if resp.double_clicked() {
                                 if item.is_dir {
                                     act.open_dir = Some(item.path.clone());
-                                } else if item.is_zip {
-                                    act.open_zip = Some(item.path.clone());
+                                } else if item.is_archive {
+                                    act.open_archive = Some(item.path.clone());
                                 }
                             }
                         };
@@ -1012,7 +1097,7 @@ pub fn render_fs_browser(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add_space(SP_12);
                                 ui.label(
-                                    RichText::new(if item.is_dir { "Folder" } else { "ZIP" })
+                                    RichText::new(item.kind_label)
                                         .font(Theme::mono(FS_11))
                                         .color(muted),
                                 );
@@ -1037,4 +1122,187 @@ pub fn truncate_middle(s: &str, max_chars: usize) -> String {
     out.push('…');
     out.extend(&chars[chars.len() - tail..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::EntryState;
+
+    fn make_entry(
+        index: usize,
+        name: &str,
+        is_dir: bool,
+        uncompressed_size: u64,
+        compressed_size: u64,
+        compression_method: CompressionMethod,
+    ) -> ArchiveEntryMetadata {
+        ArchiveEntryMetadata {
+            index,
+            name: name.to_string(),
+            compressed_size,
+            uncompressed_size,
+            compression_method,
+            crc32: 0,
+            local_header_offset: 0,
+            data_offset: 0,
+            is_dir,
+            is_symlink: false,
+            external_attributes: 0,
+            general_purpose_flags: 0,
+            state: EntryState::Pending,
+            is_encrypted: false,
+            has_crc32: true,
+            is_solid_continuation: false,
+            is_split: false,
+            unix_mode: None,
+            reclaimable: false,
+            symlink_target: None,
+            blake2sp: None,
+            header_end_offset: None,
+            reclaim_ceiling_offset: None,
+        }
+    }
+
+    fn make_inspection(
+        format: ArchiveFormat,
+        is_zip64: bool,
+        is_solid: bool,
+        reclaim_supported: bool,
+        entries: Vec<ArchiveEntryMetadata>,
+    ) -> ArchiveInspection {
+        let total_uncompressed_size = entries.iter().map(|e| e.uncompressed_size).sum();
+        let total_compressed_size = entries.iter().map(|e| e.compressed_size).sum();
+        ArchiveInspection {
+            path: PathBuf::from("test.rar"),
+            file_size: total_compressed_size + 128,
+            identity: "id".to_string(),
+            total_entries: entries.len(),
+            total_uncompressed_size,
+            total_compressed_size,
+            central_directory_offset: total_compressed_size + 64,
+            central_directory_size: 64,
+            is_zip64,
+            has_overlapping_entries: false,
+            entries,
+            format,
+            is_solid,
+            is_multi_volume: false,
+            has_encrypted_headers: false,
+            reclaim_supported,
+            stream_reclaim_supported: false,
+            reclaim_blocked_reason: if reclaim_supported {
+                None
+            } else {
+                Some("Solid RAR archives cannot be reclaimed in place.".to_string())
+            },
+            volumes: vec![PathBuf::from("test.rar")],
+            reclaim_ceiling_offset: Some(total_compressed_size + 64),
+        }
+    }
+
+    #[test]
+    fn test_archive_filename_and_drop_filters() {
+        assert!(is_archive_filename("data.zip"));
+        assert!(is_archive_filename("DATA.ZIP"));
+        assert!(is_archive_filename("backup.rar"));
+        assert!(is_archive_filename("BACKUP.RAR"));
+        assert!(is_archive_filename("split.part1.rar"));
+        assert!(is_archive_filename("split.part01.rar"));
+        assert!(is_archive_filename("split.part001.rar"));
+        assert!(!is_archive_filename("split.part2.rar"));
+        assert!(!is_archive_filename("split.part02.rar"));
+        assert!(!is_archive_filename("split.part003.rar"));
+        assert!(!is_archive_filename("split.r00"));
+        assert!(!is_archive_filename("notes.txt"));
+        assert!(!is_archive_filename("archive.tar.gz"));
+
+        assert!(is_secondary_rar_volume("movie.part2.rar"));
+        assert!(is_secondary_rar_volume("movie.PART10.RAR"));
+        assert!(!is_secondary_rar_volume("movie.part1.rar"));
+        assert!(!is_secondary_rar_volume("movie.part.rar"));
+        assert!(!is_secondary_rar_volume("movie.rar"));
+
+        assert!(is_archive_drop_extension("a.zip"));
+        assert!(is_archive_drop_extension("a.rar"));
+        assert!(is_archive_drop_extension("a.r00"));
+        assert!(is_archive_drop_extension("a.R99"));
+        assert!(!is_archive_drop_extension("r00"));
+        assert!(!is_archive_drop_extension("a.r0"));
+        assert!(!is_archive_drop_extension("a.txt"));
+    }
+
+    #[test]
+    fn test_format_badge_label() {
+        let zip = make_inspection(ArchiveFormat::Zip, false, false, true, vec![]);
+        let zip64 = make_inspection(ArchiveFormat::Zip, true, false, true, vec![]);
+        let rar4 = make_inspection(ArchiveFormat::Rar4, false, false, false, vec![]);
+        let rar5 = make_inspection(ArchiveFormat::Rar5, false, true, false, vec![]);
+
+        assert_eq!(format_badge_label(&zip), "ZIP");
+        assert_eq!(format_badge_label(&zip64), "Zip64");
+        assert_eq!(format_badge_label(&rar4), "RAR4");
+        assert_eq!(format_badge_label(&rar5), "RAR5");
+    }
+
+    #[test]
+    fn test_build_archive_rows_rar4_and_solid_rar5() {
+        let rar4 = make_inspection(
+            ArchiveFormat::Rar4,
+            false,
+            false,
+            true,
+            vec![
+                make_entry(0, "readme.txt", false, 100, 100, CompressionMethod::Stored),
+                make_entry(
+                    1,
+                    "docs/manual.pdf",
+                    false,
+                    2000,
+                    800,
+                    CompressionMethod::from_rar4_method(3),
+                ),
+            ],
+        );
+        let mut expanded = HashSet::new();
+        let rows = build_archive_rows(&rar4, "", &expanded, "", SortCol::Name, true);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].is_dir);
+        assert_eq!(rows[0].display_name, "docs");
+        assert_eq!(rows[0].size, 2000);
+        assert_eq!(rows[0].packed, 800);
+        assert_eq!(rows[0].codec, "1 items");
+        assert_eq!(rows[1].display_name, "readme.txt");
+        assert_eq!(rows[1].codec, "Stored");
+
+        expanded.insert("docs/".to_string());
+        let rows_exp = build_archive_rows(&rar4, "", &expanded, "", SortCol::Name, true);
+        assert_eq!(rows_exp.len(), 3);
+        assert_eq!(rows_exp[1].depth, 1);
+        assert_eq!(rows_exp[1].display_name, "manual.pdf");
+        assert_eq!(rows_exp[1].codec, "RAR4-m3");
+
+        // Solid non-reclaimable RAR5 still browses and searches cleanly with RAR5 codec labels.
+        let rar5 = make_inspection(
+            ArchiveFormat::Rar5,
+            false,
+            true,
+            false,
+            vec![
+                make_entry(0, "assets/", true, 0, 0, CompressionMethod::Stored),
+                make_entry(
+                    1,
+                    "assets/data.bin",
+                    false,
+                    4096,
+                    1024,
+                    CompressionMethod::from_rar5_method(5),
+                ),
+            ],
+        );
+        let search_rows = build_archive_rows(&rar5, "", &HashSet::new(), "data", SortCol::Name, true);
+        assert_eq!(search_rows.len(), 1);
+        assert_eq!(search_rows[0].path, "assets/data.bin");
+        assert_eq!(search_rows[0].codec, "RAR5-m5");
+    }
 }
