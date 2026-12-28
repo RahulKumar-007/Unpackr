@@ -6,9 +6,13 @@ use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::archive::{EntryState, ZipArchiveInspection};
+use crate::archive::{ArchiveFormat, EntryState, ZipArchiveInspection};
 
 pub const MANIFEST_VERSION: u32 = 1;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveManifestInfo {
@@ -16,6 +20,16 @@ pub struct ArchiveManifestInfo {
     pub size: u64,
     pub modified_time_unix: u64,
     pub identity: String,
+    #[serde(default)]
+    pub format: ArchiveFormat,
+    #[serde(default)]
+    pub is_solid: bool,
+    #[serde(default)]
+    pub is_multi_volume: bool,
+    #[serde(default = "default_true")]
+    pub reclaim_supported: bool,
+    #[serde(default)]
+    pub volumes: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +45,12 @@ pub struct EntryManifestRecord {
     pub output_path: Option<PathBuf>,
     #[serde(default)]
     pub last_punched_offset: Option<u64>,
+    #[serde(default = "default_true")]
+    pub has_crc32: bool,
+    #[serde(default)]
+    pub blake3: Option<String>,
+    #[serde(default = "default_true")]
+    pub reclaimable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +105,9 @@ impl ExtractionManifest {
                     is_dir: entry.is_dir,
                     output_path: None,
                     last_punched_offset: None,
+                    has_crc32: entry.has_crc32,
+                    blake3: None,
+                    reclaimable: entry.reclaimable,
                 },
             );
         }
@@ -99,6 +122,11 @@ impl ExtractionManifest {
                 size: inspection.file_size,
                 modified_time_unix: archive_mtime,
                 identity: inspection.identity.clone(),
+                format: inspection.format,
+                is_solid: inspection.is_solid,
+                is_multi_volume: inspection.is_multi_volume,
+                reclaim_supported: inspection.reclaim_supported,
+                volumes: inspection.volumes.clone(),
             },
             destination: destination.to_path_buf(),
             stream_reclaim: None,
@@ -271,6 +299,13 @@ impl ExtractionManifest {
             .sum()
     }
 
+    /// Records the lowercase hexadecimal BLAKE3 digest for an entry.
+    pub fn set_entry_blake3(&mut self, name: &str, blake3_hex: impl AsRef<str>) {
+        if let Some(record) = self.entries.get_mut(name) {
+            record.blake3 = Some(blake3_hex.as_ref().to_ascii_lowercase());
+        }
+    }
+
     pub fn progress_percent(&self) -> f64 {
         if self.entries.is_empty() {
             100.0
@@ -287,5 +322,133 @@ impl ExtractionManifest {
                 .count();
             (completed as f64 / self.entries.len() as f64) * 100.0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{ArchiveEntryMetadata, ArchiveInspection, CompressionMethod};
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_legacy_v1_zip_manifest_json_defaults() {
+        let legacy_json = r#"{
+            "version": 1,
+            "job_id": "sample_12345678",
+            "created_at_unix": 1700000000,
+            "updated_at_unix": 1700000001,
+            "archive": {
+                "path": "/tmp/sample.zip",
+                "size": 1024,
+                "modified_time_unix": 1700000000,
+                "identity": "abcdef0123456789"
+            },
+            "destination": "/tmp/out",
+            "entries": {
+                "hello.txt": {
+                    "index": 0,
+                    "state": "Verified",
+                    "compressed_size": 10,
+                    "uncompressed_size": 12,
+                    "crc32": 305419896,
+                    "local_header_offset": 0,
+                    "data_offset": 39,
+                    "is_dir": false,
+                    "output_path": "/tmp/out/hello.txt"
+                }
+            }
+        }"#;
+
+        let manifest: ExtractionManifest = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(manifest.version, MANIFEST_VERSION);
+        assert_eq!(manifest.archive.format, ArchiveFormat::Zip);
+        assert!(!manifest.archive.is_solid);
+        assert!(!manifest.archive.is_multi_volume);
+        assert!(manifest.archive.reclaim_supported);
+        assert!(manifest.archive.volumes.is_empty());
+
+        let entry = manifest.entries.get("hello.txt").unwrap();
+        assert!(entry.has_crc32);
+        assert!(entry.blake3.is_none());
+        assert!(entry.reclaimable);
+        assert_eq!(entry.crc32, 305419896);
+    }
+
+    #[test]
+    fn test_rar_manifest_round_trip() {
+        let dir = tempdir().unwrap();
+        let part1 = dir.path().join("set.part1.rar");
+        let part2 = dir.path().join("set.part2.rar");
+        fs::write(&part1, b"Rar!\x1a\x07\x01\x00part1").unwrap();
+        fs::write(&part2, b"Rar!\x1a\x07\x01\x00part2").unwrap();
+
+        let inspection = ArchiveInspection {
+            path: part1.clone(),
+            file_size: 26,
+            identity: "deadbeef12345678".to_string(),
+            total_entries: 1,
+            total_uncompressed_size: 42,
+            total_compressed_size: 20,
+            central_directory_offset: 26,
+            central_directory_size: 0,
+            is_zip64: false,
+            has_overlapping_entries: false,
+            entries: vec![ArchiveEntryMetadata {
+                index: 0,
+                name: "data.bin".to_string(),
+                compressed_size: 20,
+                uncompressed_size: 42,
+                compression_method: CompressionMethod::from_rar5_method(3),
+                crc32: 0,
+                local_header_offset: 8,
+                data_offset: 40,
+                is_dir: false,
+                is_symlink: false,
+                external_attributes: 0o100644 << 16,
+                general_purpose_flags: 0,
+                state: EntryState::Pending,
+                is_encrypted: false,
+                has_crc32: false,
+                is_solid_continuation: false,
+                is_split: true,
+                unix_mode: Some(0o100644),
+                reclaimable: false,
+                symlink_target: None,
+                blake2sp: Some([0xAB; 32]),
+                header_end_offset: Some(40),
+                reclaim_ceiling_offset: None,
+            }],
+            format: ArchiveFormat::Rar5,
+            is_solid: false,
+            is_multi_volume: true,
+            has_encrypted_headers: false,
+            reclaim_supported: false,
+            stream_reclaim_supported: false,
+            reclaim_blocked_reason: Some("Multi-volume archive".to_string()),
+            volumes: vec![part1.clone(), part2.clone()],
+            reclaim_ceiling_offset: None,
+        };
+
+        let mut manifest =
+            ExtractionManifest::create_new("setpart1_deadbeef", &inspection, dir.path()).unwrap();
+        let upper_hex = "AABBCCDD".repeat(8);
+        manifest.set_entry_blake3("data.bin", &upper_hex);
+
+        let manifest_path = dir.path().join(".unpackr/manifest.json");
+        manifest.save_atomic(&manifest_path).unwrap();
+
+        let reloaded = ExtractionManifest::load(&manifest_path).unwrap();
+        assert_eq!(reloaded.version, MANIFEST_VERSION);
+        assert_eq!(reloaded.archive.format, ArchiveFormat::Rar5);
+        assert!(!reloaded.archive.is_solid);
+        assert!(reloaded.archive.is_multi_volume);
+        assert!(!reloaded.archive.reclaim_supported);
+        assert_eq!(reloaded.archive.volumes, vec![part1, part2]);
+
+        let entry = reloaded.entries.get("data.bin").unwrap();
+        assert!(!entry.has_crc32);
+        assert!(!entry.reclaimable);
+        assert_eq!(entry.blake3.as_deref(), Some("aabbccdd".repeat(8).as_str()));
     }
 }

@@ -6,7 +6,10 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::archive::{compute_archive_identity, EntryState, ZipArchiveInspection, ZipInspector};
+use crate::archive::{
+    compute_archive_identity, compute_multivolume_identity, ArchiveInspector, EntryState,
+    ZipArchiveInspection, ZipInspector,
+};
 use crate::state::manifest::ExtractionManifest;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,30 +67,60 @@ impl StateTracker {
     }
 
     /// Verifies that the source archive on disk still matches the cryptographic
-    /// identity stored in the manifest.
-    /// Verifies that the source archive on disk still matches the cryptographic
-    /// identity stored in the manifest. Returns cached inspection if central directory was read.
+    /// identity stored in the manifest. Returns cached inspection if metadata was parsed.
     pub fn verify_archive_identity_with_inspection(
         &self,
         current_archive_path: &Path,
     ) -> Result<Option<ZipArchiveInspection>> {
-        let metadata = std::fs::metadata(current_archive_path)
-            .with_context(|| format!("Failed to read metadata for {:?}", current_archive_path))?;
+        let is_rar = self.manifest.archive.format.is_rar();
+        let is_multi_volume_rar = is_rar
+            && self.manifest.archive.is_multi_volume
+            && !self.manifest.archive.volumes.is_empty();
 
-        if metadata.len() != self.manifest.archive.size {
-            bail!(
-                "Archive size mismatch! Expected: {} bytes, Current: {} bytes",
-                self.manifest.archive.size,
-                metadata.len()
-            );
+        if is_multi_volume_rar {
+            let mut total_size = 0u64;
+            for vol in &self.manifest.archive.volumes {
+                let vol_meta = std::fs::metadata(vol)
+                    .with_context(|| format!("Failed to read metadata for volume {:?}", vol))?;
+                total_size = total_size
+                    .checked_add(vol_meta.len())
+                    .ok_or_else(|| anyhow::anyhow!("Total multi-volume archive size overflows u64"))?;
+            }
+            if total_size != self.manifest.archive.size {
+                bail!(
+                    "Archive size mismatch! Expected: {} bytes, Current: {} bytes",
+                    self.manifest.archive.size,
+                    total_size
+                );
+            }
+        } else {
+            let metadata = std::fs::metadata(current_archive_path).with_context(|| {
+                format!("Failed to read metadata for {:?}", current_archive_path)
+            })?;
+
+            if metadata.len() != self.manifest.archive.size {
+                bail!(
+                    "Archive size mismatch! Expected: {} bytes, Current: {} bytes",
+                    self.manifest.archive.size,
+                    metadata.len()
+                );
+            }
         }
 
         // If no entries have been reclaimed yet, the archive must match the exact initial hash.
         if self.manifest.reclaimed_count() == 0 {
-            let current_identity =
+            let current_identity = if is_multi_volume_rar {
+                compute_multivolume_identity(&self.manifest.archive.volumes).with_context(|| {
+                    format!(
+                        "Failed to compute multi-volume identity for {:?}",
+                        self.manifest.archive.volumes
+                    )
+                })?
+            } else {
                 compute_archive_identity(current_archive_path).with_context(|| {
                     format!("Failed to compute identity for {:?}", current_archive_path)
-                })?;
+                })?
+            };
 
             if current_identity != self.manifest.archive.identity {
                 bail!(
@@ -100,8 +133,44 @@ impl StateTracker {
         }
 
         // If entries have already been reclaimed, in-place hole punching has legally altered
-        // the payload blocks and filesystem mtime. We verify structural archive identity:
-        // 1. Central directory entries must match all manifest records
+        // the payload blocks and filesystem mtime. We verify structural archive identity.
+        if is_rar {
+            let inspection = ArchiveInspector::inspect(current_archive_path)
+                .with_context(|| "Failed to inspect headers of reclaimed RAR archive")?;
+
+            if inspection.format != self.manifest.archive.format {
+                bail!(
+                    "Archive format mismatch! Expected {:?}, found {:?}",
+                    self.manifest.archive.format,
+                    inspection.format
+                );
+            }
+
+            if inspection.entries.len() != self.manifest.entries.len() {
+                bail!(
+                    "Archive entry count mismatch! Manifest has {}, archive has {}",
+                    self.manifest.entries.len(),
+                    inspection.entries.len()
+                );
+            }
+
+            for entry in &inspection.entries {
+                let record = match self.manifest.entries.get(&entry.name) {
+                    Some(r) => r,
+                    None => bail!("Archive contains unexpected entry: {}", entry.name),
+                };
+                if record.uncompressed_size != entry.uncompressed_size
+                    || record.has_crc32 != entry.has_crc32
+                    || (record.has_crc32 && record.crc32 != entry.crc32)
+                {
+                    bail!("Entry metadata mismatch for: {}", entry.name);
+                }
+            }
+
+            return Ok(Some(inspection));
+        }
+
+        // ZIP: 1. Central directory entries must match all manifest records
         let inspection = ZipInspector::inspect(current_archive_path)
             .with_context(|| "Failed to parse Central Directory of reclaimed archive")?;
 
@@ -155,6 +224,14 @@ impl StateTracker {
     pub fn set_entry_last_punched_offset(&mut self, name: &str, offset: u64) {
         if let Some(record) = self.manifest.entries.get_mut(name) {
             record.last_punched_offset = Some(offset);
+            self.touch();
+            self.manifest_needs_save = true;
+        }
+    }
+
+    pub fn set_entry_blake3(&mut self, name: &str, blake3_hex: impl AsRef<str>) {
+        if let Some(record) = self.manifest.entries.get_mut(name) {
+            record.blake3 = Some(blake3_hex.as_ref().to_ascii_lowercase());
             self.touch();
             self.manifest_needs_save = true;
         }
@@ -282,7 +359,8 @@ impl StateTracker {
             .unwrap_or(0);
     }
 
-    /// Verifies all previously extracted files on disk against their manifest CRC-32 and sizes.
+    /// Verifies all previously extracted files on disk against their manifest sizes,
+    /// CRC-32 (when `has_crc32` is true), and BLAKE3 (when recorded).
     pub fn verify_extracted_output(&self) -> Vec<VerificationFailure> {
         self.verify_extracted_output_with_progress(|_| {})
     }
@@ -366,26 +444,47 @@ impl StateTracker {
                 continue;
             }
 
-            if !output_path.is_file() {
-                failures.push(VerificationFailure {
-                    entry_name: name.clone(),
-                    path: output_path.clone(),
-                    reason: "File does not exist on disk".to_string(),
-                });
-                on_progress(VerifyProgress {
-                    entry_index,
-                    total_entries,
-                    current_entry_name: name.clone(),
-                    bytes_verified,
-                    total_bytes,
-                    passed_count,
-                    failed_count: failures.len(),
-                    elapsed_secs: start.elapsed().as_secs_f64(),
-                });
-                continue;
+            match std::fs::symlink_metadata(output_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    failures.push(VerificationFailure {
+                        entry_name: name.clone(),
+                        path: output_path.clone(),
+                        reason: "Expected regular file on disk, found symlink".to_string(),
+                    });
+                    on_progress(VerifyProgress {
+                        entry_index,
+                        total_entries,
+                        current_entry_name: name.clone(),
+                        bytes_verified,
+                        total_bytes,
+                        passed_count,
+                        failed_count: failures.len(),
+                        elapsed_secs: start.elapsed().as_secs_f64(),
+                    });
+                    continue;
+                }
+                Ok(meta) if meta.file_type().is_file() => {}
+                _ => {
+                    failures.push(VerificationFailure {
+                        entry_name: name.clone(),
+                        path: output_path.clone(),
+                        reason: "File does not exist on disk".to_string(),
+                    });
+                    on_progress(VerifyProgress {
+                        entry_index,
+                        total_entries,
+                        current_entry_name: name.clone(),
+                        bytes_verified,
+                        total_bytes,
+                        passed_count,
+                        failed_count: failures.len(),
+                        elapsed_secs: start.elapsed().as_secs_f64(),
+                    });
+                    continue;
+                }
             }
 
-            // Stream file to verify size and CRC
+            // Stream file to verify size, CRC-32 (when present), and BLAKE3 (when present)
             match File::open(output_path) {
                 Err(e) => {
                     failures.push(VerificationFailure {
@@ -396,7 +495,8 @@ impl StateTracker {
                 }
                 Ok(file) => {
                     let mut reader = BufReader::with_capacity(256 * 1024, file);
-                    let mut hasher = Hasher::new();
+                    let mut crc_hasher = record.has_crc32.then(Hasher::new);
+                    let mut blake3_hasher = record.blake3.as_deref().map(|_| blake3::Hasher::new());
                     let mut total_file_bytes = 0u64;
                     let mut since_emit = 0u64;
                     let mut buf = vec![0u8; 256 * 1024];
@@ -406,7 +506,12 @@ impl StateTracker {
                         match reader.read(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
-                                hasher.update(&buf[..n]);
+                                if let Some(h) = crc_hasher.as_mut() {
+                                    h.update(&buf[..n]);
+                                }
+                                if let Some(h) = blake3_hasher.as_mut() {
+                                    h.update(&buf[..n]);
+                                }
                                 total_file_bytes += n as u64;
                                 bytes_verified = bytes_verified.saturating_add(n as u64);
                                 since_emit += n as u64;
@@ -447,17 +552,40 @@ impl StateTracker {
                                 ),
                             });
                         } else {
-                            let computed_crc = hasher.finalize();
-                            if computed_crc != record.crc32 {
-                                failures.push(VerificationFailure {
-                                    entry_name: name.clone(),
-                                    path: output_path.clone(),
-                                    reason: format!(
-                                        "CRC-32 mismatch (disk: 0x{:08X}, expected: 0x{:08X})",
-                                        computed_crc, record.crc32
-                                    ),
-                                });
-                            } else {
+                            let mut entry_failed = false;
+                            if let Some(h) = crc_hasher {
+                                let computed_crc = h.finalize();
+                                if computed_crc != record.crc32 {
+                                    failures.push(VerificationFailure {
+                                        entry_name: name.clone(),
+                                        path: output_path.clone(),
+                                        reason: format!(
+                                            "CRC-32 mismatch (disk: 0x{:08X}, expected: 0x{:08X})",
+                                            computed_crc, record.crc32
+                                        ),
+                                    });
+                                    entry_failed = true;
+                                }
+                            }
+                            if !entry_failed {
+                                if let (Some(h), Some(expected_b3)) =
+                                    (blake3_hasher, record.blake3.as_deref())
+                                {
+                                    let computed_b3 = h.finalize().to_hex();
+                                    if !computed_b3.as_str().eq_ignore_ascii_case(expected_b3) {
+                                        failures.push(VerificationFailure {
+                                            entry_name: name.clone(),
+                                            path: output_path.clone(),
+                                            reason: format!(
+                                                "BLAKE3 mismatch (disk: {}, expected: {})",
+                                                computed_b3, expected_b3
+                                            ),
+                                        });
+                                        entry_failed = true;
+                                    }
+                                }
+                            }
+                            if !entry_failed {
                                 passed_count += 1;
                             }
                         }
@@ -526,12 +654,20 @@ impl StateTracker {
                             summary.interrupted_entries_reset += 1;
                         }
                     } else if expected_path.is_file() {
-                        match verify_single_file(
-                            &expected_path,
-                            record.uncompressed_size,
-                            record.crc32,
-                        ) {
-                            Ok(true) => {
+                        let has_checksum = record.has_crc32 || record.blake3.is_some();
+                        match has_checksum
+                            .then(|| {
+                                verify_single_file_with_hashes(
+                                    &expected_path,
+                                    record.uncompressed_size,
+                                    record.has_crc32,
+                                    record.crc32,
+                                    record.blake3.as_deref(),
+                                )
+                            })
+                            .transpose()
+                        {
+                            Ok(Some(true)) => {
                                 record.state = EntryState::Verified;
                                 record.output_path = Some(expected_path);
                                 summary.recovered_verified_entries += 1;
@@ -553,7 +689,9 @@ impl StateTracker {
                     let exists = if record.is_dir {
                         expected_path.is_dir()
                     } else {
-                        expected_path.is_file()
+                        std::fs::symlink_metadata(&expected_path)
+                            .map(|m| m.file_type().is_file())
+                            .unwrap_or(false)
                     };
 
                     if !exists {
@@ -561,10 +699,12 @@ impl StateTracker {
                         record.output_path = None;
                         summary.missing_verified_reset += 1;
                     } else if verify_existing && !record.is_dir {
-                        match verify_single_file(
+                        match verify_single_file_with_hashes(
                             &expected_path,
                             record.uncompressed_size,
+                            record.has_crc32,
                             record.crc32,
+                            record.blake3.as_deref(),
                         ) {
                             Ok(true) => {}
                             _ => {
@@ -584,7 +724,7 @@ impl StateTracker {
                     }
                 }
                 EntryState::Pending => {
-                    // Check if file already exists and matches expected CRC/size
+                    // Check if file already exists and matches expected checksum/size
                     // (e.g. process was killed right after rename but before manifest was flushed)
                     if record.is_dir {
                         if expected_path.is_dir() {
@@ -592,11 +732,15 @@ impl StateTracker {
                             record.output_path = Some(expected_path);
                             summary.recovered_verified_entries += 1;
                         }
-                    } else if expected_path.is_file() {
-                        if let Ok(true) = verify_single_file(
+                    } else if (record.has_crc32 || record.blake3.is_some())
+                        && expected_path.is_file()
+                    {
+                        if let Ok(true) = verify_single_file_with_hashes(
                             &expected_path,
                             record.uncompressed_size,
+                            record.has_crc32,
                             record.crc32,
+                            record.blake3.as_deref(),
                         ) {
                             record.state = EntryState::Verified;
                             record.output_path = Some(expected_path);
@@ -674,22 +818,409 @@ pub fn find_orphaned_temp_files(dir: &Path) -> Vec<PathBuf> {
     temp_files
 }
 
-/// Helper to verify a single file's size and CRC-32 in streaming chunks.
+/// Helper to verify a single regular file's size and CRC-32 in streaming chunks.
+///
+/// Does not follow symlinks or read directories as regular files.
 pub fn verify_single_file(path: &Path, expected_size: u64, expected_crc: u32) -> Result<bool> {
-    let metadata = std::fs::metadata(path)?;
-    if metadata.len() != expected_size {
+    verify_single_file_with_hashes(path, expected_size, true, expected_crc, None)
+}
+
+/// Verifies a single regular file against its expected size, optional CRC-32,
+/// and optional lowercase hexadecimal BLAKE3 digest in streaming chunks.
+///
+/// Never compares `expected_crc` when `has_crc32` is `false`. Does not follow
+/// symlinks or hash directories as regular files.
+pub fn verify_single_file_with_hashes(
+    path: &Path,
+    expected_size: u64,
+    has_crc32: bool,
+    expected_crc: u32,
+    expected_blake3: Option<&str>,
+) -> Result<bool> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() || metadata.len() != expected_size {
         return Ok(false);
+    }
+    if !has_crc32 && expected_blake3.is_none() {
+        return Ok(true);
     }
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(65536, file);
-    let mut hasher = Hasher::new();
+    let mut crc_hasher = has_crc32.then(Hasher::new);
+    let mut blake3_hasher = expected_blake3.map(|_| blake3::Hasher::new());
     let mut buf = [0u8; 65536];
+    let mut total_bytes = 0u64;
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        if let Some(h) = crc_hasher.as_mut() {
+            h.update(&buf[..n]);
+        }
+        if let Some(h) = blake3_hasher.as_mut() {
+            h.update(&buf[..n]);
+        }
+        total_bytes += n as u64;
     }
-    Ok(hasher.finalize() == expected_crc)
+    if total_bytes != expected_size {
+        return Ok(false);
+    }
+    if let Some(h) = crc_hasher {
+        if h.finalize() != expected_crc {
+            return Ok(false);
+        }
+    }
+    if let (Some(h), Some(expected_hex)) = (blake3_hasher, expected_blake3) {
+        let actual_hex = h.finalize().to_hex();
+        if !actual_hex.as_str().eq_ignore_ascii_case(expected_hex) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{ArchiveEntryMetadata, ArchiveFormat, ArchiveInspection, CompressionMethod};
+    use std::collections::BTreeMap;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_verify_single_file_with_blake3_without_crc32() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("payload.bin");
+        let data = b"blake3-verified content without crc32";
+        std::fs::write(&file_path, data).unwrap();
+        let blake3_hex = blake3::hash(data).to_hex().to_string();
+        let real_crc = crc32fast::hash(data);
+
+        // Passing fake CRC-32 must be ignored when has_crc32 = false
+        assert!(verify_single_file_with_hashes(
+            &file_path,
+            data.len() as u64,
+            false,
+            0xDEAD_BEEF,
+            Some(&blake3_hex),
+        )
+        .unwrap());
+
+        // Legacy verify_single_file still enforces CRC-32
+        assert!(verify_single_file(&file_path, data.len() as u64, real_crc).unwrap());
+        assert!(!verify_single_file(&file_path, data.len() as u64, real_crc ^ 1).unwrap());
+
+        // Tamper with a single byte while keeping length identical
+        let mut tampered = data.to_vec();
+        tampered[0] ^= 0xFF;
+        std::fs::write(&file_path, &tampered).unwrap();
+        assert!(!verify_single_file_with_hashes(
+            &file_path,
+            data.len() as u64,
+            false,
+            0xDEAD_BEEF,
+            Some(&blake3_hex),
+        )
+        .unwrap());
+
+        // Directory and symlink are never hashed as regular files
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(!verify_single_file_with_hashes(&subdir, 0, false, 0, None).unwrap());
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.bin");
+            std::fs::write(&target, data).unwrap();
+            let link = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(!verify_single_file_with_hashes(
+                &link,
+                data.len() as u64,
+                false,
+                0,
+                Some(&blake3_hex),
+            )
+            .unwrap());
+        }
+    }
+
+    #[test]
+    fn test_verify_extracted_output_with_blake3_and_no_crc32() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("item.bin");
+        let data = b"verify_extracted_output blake3 test";
+        std::fs::write(&file_path, data).unwrap();
+        let blake3_hex = blake3::hash(data).to_hex().to_string();
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "item.bin".to_string(),
+            crate::state::manifest::EntryManifestRecord {
+                index: 0,
+                state: EntryState::Verified,
+                compressed_size: data.len() as u64,
+                uncompressed_size: data.len() as u64,
+                crc32: 0xBAD0_0000,
+                local_header_offset: 0,
+                data_offset: 0,
+                is_dir: false,
+                output_path: Some(file_path.clone()),
+                last_punched_offset: None,
+                has_crc32: false,
+                blake3: Some(blake3_hex),
+                reclaimable: false,
+            },
+        );
+
+        let manifest = ExtractionManifest {
+            version: crate::state::manifest::MANIFEST_VERSION,
+            job_id: "b3_test".to_string(),
+            created_at_unix: 0,
+            updated_at_unix: 0,
+            archive: crate::state::manifest::ArchiveManifestInfo {
+                path: dir.path().join("dummy.rar"),
+                size: 0,
+                modified_time_unix: 0,
+                identity: "id".to_string(),
+                format: ArchiveFormat::Rar5,
+                is_solid: false,
+                is_multi_volume: false,
+                reclaim_supported: false,
+                volumes: Vec::new(),
+            },
+            destination: dir.path().to_path_buf(),
+            stream_reclaim: None,
+            min_free_bytes: None,
+            max_disk_overhead: None,
+            stream_reclaim_interval_bytes: None,
+            entries,
+        };
+
+        let tracker = StateTracker::new(manifest, dir.path().join(".unpackr/manifest.json"));
+        assert!(tracker.verify_extracted_output().is_empty());
+
+        let mut tampered = data.to_vec();
+        tampered[5] ^= 0x01;
+        std::fs::write(&file_path, &tampered).unwrap();
+        let failures = tracker.verify_extracted_output();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].reason.contains("BLAKE3 mismatch"));
+
+        #[cfg(unix)]
+        {
+            let real_file = dir.path().join("real.bin");
+            std::fs::write(&real_file, data).unwrap();
+            std::fs::remove_file(&file_path).unwrap();
+            std::os::unix::fs::symlink(&real_file, &file_path).unwrap();
+            let sym_failures = tracker.verify_extracted_output();
+            assert_eq!(sym_failures.len(), 1);
+            assert!(sym_failures[0].reason.contains("symlink"));
+        }
+    }
+
+    #[test]
+    fn test_reconcile_does_not_recover_pending_without_checksums() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("unhashed.bin");
+        std::fs::write(&file_path, b"12345").unwrap();
+
+        let inspection = ArchiveInspection {
+            path: dir.path().join("dummy.rar"),
+            file_size: 100,
+            identity: "id".to_string(),
+            total_entries: 1,
+            total_uncompressed_size: 5,
+            total_compressed_size: 5,
+            central_directory_offset: 100,
+            central_directory_size: 0,
+            is_zip64: false,
+            has_overlapping_entries: false,
+            entries: vec![ArchiveEntryMetadata {
+                index: 0,
+                name: "unhashed.bin".to_string(),
+                compressed_size: 5,
+                uncompressed_size: 5,
+                compression_method: CompressionMethod::Stored,
+                crc32: 0,
+                local_header_offset: 0,
+                data_offset: 16,
+                is_dir: false,
+                is_symlink: false,
+                external_attributes: 0,
+                general_purpose_flags: 0,
+                state: EntryState::Pending,
+                is_encrypted: false,
+                has_crc32: false,
+                is_solid_continuation: false,
+                is_split: false,
+                unix_mode: None,
+                reclaimable: false,
+                symlink_target: None,
+                blake2sp: None,
+                header_end_offset: None,
+                reclaim_ceiling_offset: None,
+            }],
+            format: ArchiveFormat::Rar5,
+            is_solid: false,
+            is_multi_volume: false,
+            has_encrypted_headers: false,
+            reclaim_supported: false,
+            stream_reclaim_supported: false,
+            reclaim_blocked_reason: None,
+            volumes: Vec::new(),
+            reclaim_ceiling_offset: None,
+        };
+
+        let manifest = ExtractionManifest::create_new("reconcile_test", &inspection, dir.path())
+            .unwrap();
+        let mut tracker = StateTracker::new(manifest, dir.path().join(".unpackr/manifest.json"));
+        let summary = tracker.reconcile_and_clean(false, false).unwrap();
+        assert_eq!(summary.recovered_verified_entries, 0);
+        assert_eq!(summary.pending_entries, 1);
+    }
+
+    #[test]
+    fn test_rar_multivolume_identity_verification() {
+        let dir = tempdir().unwrap();
+        let v1 = dir.path().join("archive.part1.rar");
+        let v2 = dir.path().join("archive.part2.rar");
+        std::fs::write(&v1, b"Rar!\x1a\x07\x01\x00volume1-content").unwrap();
+        std::fs::write(&v2, b"Rar!\x1a\x07\x01\x00volume2-content").unwrap();
+
+        let volumes = vec![v1.clone(), v2.clone()];
+        let total_size = std::fs::metadata(&v1).unwrap().len() + std::fs::metadata(&v2).unwrap().len();
+        let identity = compute_multivolume_identity(&volumes).unwrap();
+
+        let manifest = ExtractionManifest {
+            version: crate::state::manifest::MANIFEST_VERSION,
+            job_id: "mv_test".to_string(),
+            created_at_unix: 0,
+            updated_at_unix: 0,
+            archive: crate::state::manifest::ArchiveManifestInfo {
+                path: v1.clone(),
+                size: total_size,
+                modified_time_unix: 0,
+                identity,
+                format: ArchiveFormat::Rar5,
+                is_solid: false,
+                is_multi_volume: true,
+                reclaim_supported: false,
+                volumes: volumes.clone(),
+            },
+            destination: dir.path().to_path_buf(),
+            stream_reclaim: None,
+            min_free_bytes: None,
+            max_disk_overhead: None,
+            stream_reclaim_interval_bytes: None,
+            entries: BTreeMap::new(),
+        };
+
+        let tracker = StateTracker::new(manifest, dir.path().join(".unpackr/manifest.json"));
+        assert!(tracker.verify_archive_identity(&v1).is_ok());
+
+        // Tamper with volume 2 keeping identical byte length
+        let mut v2_bytes = std::fs::read(&v2).unwrap();
+        let last = v2_bytes.len() - 1;
+        v2_bytes[last] ^= 0x01;
+        std::fs::write(&v2, &v2_bytes).unwrap();
+        assert!(tracker.verify_archive_identity(&v1).is_err());
+
+        // Tamper with volume 2 changing total size
+        v2_bytes.push(0x99);
+        std::fs::write(&v2, &v2_bytes).unwrap();
+        assert!(tracker.verify_archive_identity(&v1).is_err());
+    }
+
+    #[cfg(feature = "rar")]
+    #[test]
+    fn test_rar5_reclaimed_identity_verification_without_zip_magic() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::process::Command;
+
+        let has_rar = Command::new("rar")
+            .arg("-?")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_rar {
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let payload = vec![0x42u8; 64 * 1024];
+        std::fs::write(dir.path().join("first.bin"), &payload).unwrap();
+        std::fs::write(dir.path().join("second.txt"), b"surviving entry").unwrap();
+
+        let archive_path = dir.path().join("reclaimed.rar");
+        let out = Command::new("rar")
+            .args(["a", "-ma5", "-s-", "-m0", "reclaimed.rar", "first.bin", "second.txt"])
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to execute rar CLI");
+        assert!(out.status.success());
+
+        let inspection = ArchiveInspector::inspect(&archive_path).unwrap();
+        assert_eq!(inspection.format, ArchiveFormat::Rar5);
+        assert!(inspection.reclaim_supported);
+
+        let mut manifest =
+            ExtractionManifest::create_new("rarreclaimed", &inspection, dir.path()).unwrap();
+        let first = inspection
+            .entries
+            .iter()
+            .find(|e| e.name == "first.bin")
+            .unwrap();
+        assert!(first.reclaimable);
+
+        // Simulate in-place hole punch (zero payload bytes, keep file size unchanged)
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&archive_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(first.data_offset)).unwrap();
+            f.write_all(&vec![0u8; first.compressed_size as usize])
+                .unwrap();
+            f.flush().unwrap();
+        }
+
+        // Confirm header does NOT carry ZIP local file header signature 0x04034b50
+        let mut head = [0u8; 4];
+        File::open(&archive_path).unwrap().read_exact(&mut head).unwrap();
+        assert_ne!(u32::from_le_bytes(head), 0x04034b50);
+
+        manifest.entries.get_mut("first.bin").unwrap().state = EntryState::Reclaimed;
+        let tracker = StateTracker::new(manifest, dir.path().join(".unpackr/manifest.json"));
+
+        let verified = tracker
+            .verify_archive_identity_with_inspection(&archive_path)
+            .expect("reclaimed RAR5 identity verification should pass without ZIP magic");
+        let verified_insp = verified.expect("expected inspection to be returned");
+        assert_eq!(verified_insp.format, ArchiveFormat::Rar5);
+        assert_eq!(verified_insp.entries.len(), 2);
+
+        // Tampering with expected metadata in manifest fails verification
+        let mut bad_manifest = tracker.manifest.clone();
+        bad_manifest
+            .entries
+            .get_mut("second.txt")
+            .unwrap()
+            .uncompressed_size += 1;
+        let bad_tracker =
+            StateTracker::new(bad_manifest, dir.path().join(".unpackr/manifest.json"));
+        assert!(bad_tracker
+            .verify_archive_identity_with_inspection(&archive_path)
+            .is_err());
+
+        // Format mismatch fails verification
+        let mut wrong_fmt_manifest = tracker.manifest.clone();
+        wrong_fmt_manifest.archive.format = ArchiveFormat::Rar4;
+        let wrong_fmt_tracker =
+            StateTracker::new(wrong_fmt_manifest, dir.path().join(".unpackr/manifest.json"));
+        assert!(wrong_fmt_tracker
+            .verify_archive_identity_with_inspection(&archive_path)
+            .is_err());
+    }
 }
