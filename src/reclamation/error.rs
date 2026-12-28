@@ -13,7 +13,7 @@ pub enum ReclamationError {
     )]
     SafetyBoundaryViolation { start: u64, end: u64 },
 
-    #[error("Safety violation: attempted to punch into Central Directory at offset 0x{offset:X}")]
+    #[error("Safety violation: attempted to punch into protected archive metadata at offset 0x{offset:X}")]
     CentralDirectoryViolation { offset: u64 },
 
     #[error("I/O error during reclamation: {0}")]

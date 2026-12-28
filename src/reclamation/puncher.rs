@@ -1,4 +1,4 @@
-use crate::archive::ZipEntryMetadata;
+use crate::archive::{ArchiveEntryMetadata, ZipEntryMetadata};
 use crate::reclamation::error::ReclamationError;
 use std::fs::File;
 
@@ -273,6 +273,62 @@ impl ArchiveHolePuncher {
             .map(|(reclaimed, _)| reclaimed)
     }
 
+    /// Punches an inward block-aligned hole for a verified non-solid single-volume RAR entry.
+    ///
+    /// Fails closed unless `entry.reclaimable` is true, payload bounds do not overlap the
+    /// entry header, and `entry.reclaim_ceiling_offset` is present and not exceeded.
+    /// Delegates to [`Self::punch_range_bounded`] so interleaved RAR headers, quick-open
+    /// (`QO`), recovery record (`RR`), and end blocks stay untouched.
+    pub fn punch_rar_entry(&mut self, entry: &ArchiveEntryMetadata) -> Result<u64, ReclamationError> {
+        let raw_end = entry.data_end_offset();
+        if !entry.reclaimable
+            || entry.is_dir
+            || entry.is_symlink
+            || entry.is_encrypted()
+            || entry.is_split
+            || entry.is_solid_continuation
+        {
+            return Err(ReclamationError::SafetyBoundaryViolation {
+                start: entry.data_offset,
+                end: raw_end,
+            });
+        }
+
+        if entry.compressed_size == 0 {
+            return Ok(0);
+        }
+
+        let entry_end = entry.checked_data_end_offset().ok_or(
+            ReclamationError::SafetyBoundaryViolation {
+                start: entry.data_offset,
+                end: u64::MAX,
+            },
+        )?;
+
+        if let Some(header_end) = entry.header_end_offset {
+            if entry.data_offset < header_end {
+                return Err(ReclamationError::SafetyBoundaryViolation {
+                    start: entry.data_offset,
+                    end: entry_end,
+                });
+            }
+        }
+
+        let ceiling = entry.reclaim_ceiling_offset.ok_or(
+            ReclamationError::SafetyBoundaryViolation {
+                start: entry.data_offset,
+                end: entry_end,
+            },
+        )?;
+
+        if entry_end > ceiling || entry_end > self.central_directory_offset {
+            return Err(ReclamationError::CentralDirectoryViolation { offset: entry_end });
+        }
+
+        self.punch_range_bounded(entry.data_offset, entry_end, entry.data_offset, entry_end)
+            .map(|(reclaimed, _)| reclaimed)
+    }
+
     pub fn total_reclaimed_bytes(&self) -> u64 {
         self.total_reclaimed_bytes
     }
@@ -469,5 +525,161 @@ mod tests {
         assert_eq!(&buf[..65_536], &pattern[..65_536]);
         assert!(buf[65_536..524_288].iter().all(|&b| b == 0));
         assert_eq!(&buf[524_288..], &pattern[524_288..]);
+    }
+
+    fn make_rar_entry(
+        data_offset: u64,
+        compressed_size: u64,
+        header_end_offset: Option<u64>,
+        reclaim_ceiling_offset: Option<u64>,
+    ) -> ArchiveEntryMetadata {
+        ArchiveEntryMetadata {
+            index: 0,
+            name: "file.bin".to_string(),
+            compressed_size,
+            uncompressed_size: compressed_size,
+            compression_method: crate::archive::CompressionMethod::Stored,
+            crc32: 0,
+            local_header_offset: 0,
+            data_offset,
+            is_dir: false,
+            is_symlink: false,
+            external_attributes: 0o100644 << 16,
+            general_purpose_flags: 0,
+            state: crate::archive::EntryState::Pending,
+            is_encrypted: false,
+            has_crc32: true,
+            is_solid_continuation: false,
+            is_split: false,
+            unix_mode: Some(0o644),
+            reclaimable: true,
+            symlink_target: None,
+            blake2sp: None,
+            header_end_offset,
+            reclaim_ceiling_offset,
+        }
+    }
+
+    #[test]
+    fn test_punch_rar_entry_fail_closed_guards_and_interleaved_headers() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use tempfile::NamedTempFile;
+
+        let bs: u64 = 4096;
+        // Simulated RAR5 layout with interleaved header and trailing QO/RR/end blocks:
+        // [0, 100)            -> RAR5 sig + main + file1 header (must stay intact)
+        // [100, 16_500)       -> file1 payload (reclaimable, ceiling = 16_500)
+        // [16_500, 16_700)    -> file2 header (must stay intact)
+        // [16_700, 33_000)    -> file2 payload (reclaimable, ceiling = 33_000)
+        // [33_000, 40_960)    -> trailing QO / RR / end blocks (archive ceiling = 33_000)
+        let total_size: u64 = 40_960;
+        let archive_ceiling: u64 = 33_000;
+
+        let mut tmp = NamedTempFile::new().unwrap();
+        let pattern: Vec<u8> = (0..total_size as usize)
+            .map(|i| ((i.wrapping_mul(29) % 251) as u8) | 1)
+            .collect();
+        tmp.write_all(&pattern).unwrap();
+        tmp.flush().unwrap();
+
+        let mut puncher = ArchiveHolePuncher::with_block_size(
+            tmp.reopen().unwrap(),
+            total_size,
+            archive_ceiling,
+            bs,
+        );
+
+        // 1. Non-reclaimable entry fails closed
+        let mut e_non_rec = make_rar_entry(100, 16_400, Some(100), Some(16_500));
+        e_non_rec.reclaimable = false;
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_non_rec),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+
+        // 2. Missing ceiling fails closed
+        let e_no_ceiling = make_rar_entry(100, 16_400, Some(100), None);
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_no_ceiling),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+
+        // 3. Payload extending past entry ceiling fails closed
+        let e_past_ceiling = make_rar_entry(100, 16_401, Some(100), Some(16_500));
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_past_ceiling),
+            Err(ReclamationError::CentralDirectoryViolation { offset: 16_501 })
+        ));
+
+        // 4. Payload extending past archive ceiling fails closed even if entry ceiling is higher
+        let e_past_arch = make_rar_entry(16_700, 16_301, Some(16_700), Some(40_960));
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_past_arch),
+            Err(ReclamationError::CentralDirectoryViolation { offset: 33_001 })
+        ));
+
+        // 5. Payload overlapping its own header fails closed
+        let e_hdr_overlap = make_rar_entry(99, 16_401, Some(100), Some(16_500));
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_hdr_overlap),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+
+        // 6. Encrypted / split / solid continuation / dir / symlink fail closed even if reclaimable=true
+        let mut e_enc = make_rar_entry(100, 16_400, Some(100), Some(16_500));
+        e_enc.is_encrypted = true;
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_enc),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+        let mut e_split = make_rar_entry(100, 16_400, Some(100), Some(16_500));
+        e_split.is_split = true;
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_split),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+        let mut e_solid = make_rar_entry(100, 16_400, Some(100), Some(16_500));
+        e_solid.is_solid_continuation = true;
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_solid),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+        let mut e_dir = make_rar_entry(100, 16_400, Some(100), Some(16_500));
+        e_dir.is_dir = true;
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_dir),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+        let mut e_sym = make_rar_entry(100, 16_400, Some(100), Some(16_500));
+        e_sym.is_symlink = true;
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_sym),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+
+        // 7. Overflow fails closed
+        let e_overflow = make_rar_entry(u64::MAX - 10, 20, Some(0), Some(u64::MAX));
+        assert!(matches!(
+            puncher.punch_rar_entry(&e_overflow),
+            Err(ReclamationError::SafetyBoundaryViolation { .. })
+        ));
+
+        // 8. Valid entries punch inward only: interleaved header [16_384, 20_480) and tail [32_768, 40_960) stay intact
+        let e1 = make_rar_entry(100, 16_400, Some(100), Some(16_500)); // punches [4096, 16384) = 12288 B
+        let e2 = make_rar_entry(16_700, 16_300, Some(16_700), Some(33_000)); // punches [20480, 32768) = 12288 B
+        assert_eq!(puncher.punch_rar_entry(&e1).unwrap(), 12_288);
+        assert_eq!(puncher.punch_rar_entry(&e2).unwrap(), 12_288);
+        assert_eq!(puncher.total_reclaimed_bytes(), 24_576);
+        drop(puncher);
+
+        let mut reader = tmp.reopen().unwrap();
+        let mut buf = vec![0u8; total_size as usize];
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[..4096], &pattern[..4096]);
+        assert!(buf[4096..16_384].iter().all(|&b| b == 0));
+        assert_eq!(&buf[16_384..20_480], &pattern[16_384..20_480]);
+        assert!(buf[20_480..32_768].iter().all(|&b| b == 0));
+        assert_eq!(&buf[32_768..], &pattern[32_768..]);
     }
 }

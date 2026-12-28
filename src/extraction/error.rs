@@ -60,6 +60,18 @@ pub enum ExtractionError {
     #[error("Encrypted entry '{entry}' is not supported")]
     EncryptedEntry { entry: String },
 
+    #[error("Encrypted archive headers (-hp) are not supported: {message}")]
+    EncryptedHeaders { message: String },
+
+    #[error("In-place reclamation is not supported for this archive: {reason}")]
+    UnsupportedReclaim { reason: String },
+
+    #[error("Streaming mid-entry reclamation is not supported for this archive: {reason}")]
+    UnsupportedStreamReclaim { reason: String },
+
+    #[error("RAR archive support is not enabled in this build; rebuild with --features rar")]
+    RarFeatureDisabled,
+
     #[error("Archive error: {0}")]
     Archive(String),
 }

@@ -1,13 +1,13 @@
 use crc32fast::Hasher;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crate::archive::ZipEntryMetadata;
+use crate::archive::{ArchiveEntryMetadata, ZipEntryMetadata};
 use crate::extraction::collision::CollisionPolicy;
 use crate::extraction::decoder::create_decoder;
 use crate::extraction::error::ExtractionError;
@@ -265,6 +265,711 @@ pub fn check_disk_space_guardrails(
     }
 
     Ok(())
+}
+
+/// Returns the tiered maximum allowed compression ratio for an entry size.
+/// Preserves compatibility with small, legitimately compressible files (<= 10 MiB)
+/// while enforcing `max_compression_ratio` strictly on larger payloads.
+pub fn effective_max_compression_ratio(uncompressed_size: u64, max_compression_ratio: f64) -> f64 {
+    if uncompressed_size <= 10 * 1024 * 1024 {
+        max_compression_ratio.max(1500.0)
+    } else {
+        max_compression_ratio
+    }
+}
+
+/// Builds the temporary filename used for atomic extraction and resume cleanup.
+fn temp_file_path_for(resolved_target: &Path, entry_index: usize, is_symlink: bool) -> PathBuf {
+    let label = if is_symlink { "symlink" } else { "file" };
+    let temp_filename = if is_symlink {
+        format!(
+            ".{}.unpackr_tmp_symlink_{}",
+            resolved_target
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| label.to_string()),
+            entry_index
+        )
+    } else {
+        format!(
+            ".{}.unpackr_tmp_{}",
+            resolved_target
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| label.to_string()),
+            entry_index
+        )
+    };
+    resolved_target
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(temp_filename)
+}
+
+/// Validates a symlink target path against `dest_root` and atomically creates the symlink.
+/// Matches ZIP's exact symlink security guarantees.
+pub fn create_safe_symlink(
+    dest_root: &Path,
+    entry: &ArchiveEntryMetadata,
+    resolved_target: PathBuf,
+    target_bytes: &[u8],
+) -> Result<PathBuf, ExtractionError> {
+    if target_bytes.len() > 4096 {
+        return Err(ExtractionError::Archive(format!(
+            "Symlink target path too long ({} bytes) for entry '{}'",
+            target_bytes.len(),
+            entry.name
+        )));
+    }
+
+    let target_str = std::str::from_utf8(target_bytes).map_err(|_| {
+        ExtractionError::Archive(format!(
+            "Symlink target for entry '{}' is not valid UTF-8",
+            entry.name
+        ))
+    })?;
+
+    let symlink_dir = resolved_target.parent().unwrap_or(dest_root);
+    validate_symlink_target(dest_root, symlink_dir, target_str).map_err(|e| {
+        ExtractionError::Security {
+            entry: entry.name.clone(),
+            source: e,
+        }
+    })?;
+
+    #[cfg(unix)]
+    {
+        let temp_path = temp_file_path_for(&resolved_target, entry.index, true);
+        let _ = fs::remove_file(&temp_path);
+        std::os::unix::fs::symlink(target_str, &temp_path).map_err(|e| ExtractionError::Io {
+            entry: entry.name.clone(),
+            source: e,
+        })?;
+        fs::rename(&temp_path, &resolved_target).map_err(|e| {
+            let _ = fs::remove_file(&temp_path);
+            ExtractionError::Io {
+                entry: entry.name.clone(),
+                source: e,
+            }
+        })?;
+        Ok(resolved_target)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = resolved_target;
+        Err(ExtractionError::Archive(
+            "Symlink creation is not supported on this platform".to_string(),
+        ))
+    }
+}
+
+/// Owned guardrails and runtime tokens enforced live by [`SafeEntrySink`].
+#[derive(Clone)]
+pub struct EntrySinkLimits {
+    pub max_compression_ratio: f64,
+    pub max_file_size: Option<u64>,
+    pub remaining_total_bytes: Option<u64>,
+    pub enable_sparse: bool,
+    pub free_check_path: PathBuf,
+    pub archive_free_check_path: Option<PathBuf>,
+    pub min_free_bytes: Option<u64>,
+    pub max_disk_overhead: Option<u64>,
+    pub initial_free_bytes: Option<u64>,
+    pub initial_archive_free_bytes: Option<u64>,
+    pub cancel_token: Option<Arc<AtomicBool>>,
+    pub pause_token: Option<Arc<AtomicBool>>,
+}
+
+/// Metadata returned after [`SafeEntrySinkHandle::finalize`] fsyncs and atomically renames a file.
+#[derive(Debug, Clone)]
+pub struct FinalizedEntry {
+    pub path: PathBuf,
+    pub uncompressed_bytes: u64,
+    pub sparse_bytes_saved: u64,
+    pub crc32: u32,
+    pub blake3_hex: String,
+}
+
+/// Outcome of validating and preparing an archive entry before streaming payload bytes.
+pub enum PreparedEntry {
+    Directory {
+        path: PathBuf,
+    },
+    Skipped {
+        path: PathBuf,
+    },
+    Symlink {
+        target_path: PathBuf,
+    },
+    File {
+        sink: SafeEntrySink,
+        handle: SafeEntrySinkHandle,
+    },
+}
+
+struct SafeEntrySinkInner {
+    entry_name: String,
+    expected_size: u64,
+    compressed_size: u64,
+    has_crc32: bool,
+    expected_crc32: u32,
+    external_attributes: u32,
+    resolved_target: PathBuf,
+    temp_path: Option<PathBuf>,
+    sparse_writer: Option<SparseWriter>,
+    crc_hasher: Option<Hasher>,
+    blake3_hasher: Option<blake3::Hasher>,
+    bytes_written: u64,
+    last_guardrail_check: u64,
+    limits: EntrySinkLimits,
+    committed: bool,
+    error: Option<ExtractionError>,
+}
+
+impl SafeEntrySinkInner {
+    fn cleanup_temp(&mut self) {
+        self.sparse_writer.take();
+        if !self.committed {
+            if let Some(path) = self.temp_path.take() {
+                let _ = fs::remove_file(&path);
+            }
+            self.committed = true;
+        }
+    }
+}
+
+impl Drop for SafeEntrySinkInner {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.sparse_writer.take();
+            if let Some(path) = self.temp_path.take() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// Reusable `'static` streaming-write sink for externally decoded entries (e.g. RAR4/RAR5).
+///
+/// Enforces live decompression bomb ratio, max single-file size, max remaining total size,
+/// disk-space guardrails, pause/cancel tokens, sparse zero-run writing, CRC-32 (when present),
+/// and BLAKE3 hashing into a temporary file finalized atomically via [`SafeEntrySinkHandle`].
+pub struct SafeEntrySink {
+    inner: Arc<Mutex<SafeEntrySinkInner>>,
+    live_bytes: Arc<AtomicU64>,
+}
+
+/// Controller handle paired with a [`SafeEntrySink`] for finalization or error cleanup.
+pub struct SafeEntrySinkHandle {
+    inner: Arc<Mutex<SafeEntrySinkInner>>,
+    live_bytes: Arc<AtomicU64>,
+}
+
+impl SafeEntrySinkHandle {
+    /// Returns bytes written so far to this entry's temporary file.
+    pub fn bytes_written(&self) -> u64 {
+        self.live_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Finalizes verification (size, CRC-32 when present), computes BLAKE3, flushes and
+    /// fsyncs the temp file, applies sanitized permissions, and atomically renames it into place.
+    pub fn finalize(self) -> Result<FinalizedEntry, ExtractionError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| ExtractionError::Archive("Entry sink lock poisoned".to_string()))?;
+
+        if let Some(err) = inner.error.take() {
+            inner.cleanup_temp();
+            return Err(err);
+        }
+
+        if inner.bytes_written != inner.expected_size {
+            let err = ExtractionError::SizeMismatch {
+                entry: inner.entry_name.clone(),
+                expected: inner.expected_size,
+                actual: inner.bytes_written,
+            };
+            inner.cleanup_temp();
+            return Err(err);
+        }
+
+        let computed_crc = inner.crc_hasher.take().map(|h| h.finalize()).unwrap_or(0);
+        if inner.has_crc32 && computed_crc != inner.expected_crc32 {
+            let err = ExtractionError::CrcMismatch {
+                entry: inner.entry_name.clone(),
+                expected: inner.expected_crc32,
+                actual: computed_crc,
+            };
+            inner.cleanup_temp();
+            return Err(err);
+        }
+
+        let blake3_hex = inner
+            .blake3_hasher
+            .take()
+            .map(|h| h.finalize().to_hex().to_string())
+            .unwrap_or_default();
+
+        let sparse_writer = match inner.sparse_writer.take() {
+            Some(sw) => sw,
+            None => {
+                inner.cleanup_temp();
+                return Err(ExtractionError::Archive(format!(
+                    "Entry sink for '{}' was already finalized",
+                    inner.entry_name
+                )));
+            }
+        };
+
+        let sparse_saved = match sparse_writer.finish(inner.expected_size) {
+            Ok(saved) => saved,
+            Err(e) => {
+                let err = ExtractionError::Io {
+                    entry: inner.entry_name.clone(),
+                    source: e,
+                };
+                inner.cleanup_temp();
+                return Err(err);
+            }
+        };
+
+        let temp_path = match inner.temp_path.clone() {
+            Some(p) => p,
+            None => {
+                return Err(ExtractionError::Archive(format!(
+                    "Temp path missing for entry '{}'",
+                    inner.entry_name
+                )));
+            }
+        };
+
+        let _ = apply_safe_permissions(&temp_path, inner.external_attributes, false);
+
+        // Full metadata + data fsync before atomic rename.
+        if let Err(e) = File::open(&temp_path).and_then(|f| f.sync_all()) {
+            let err = ExtractionError::Io {
+                entry: inner.entry_name.clone(),
+                source: e,
+            };
+            inner.cleanup_temp();
+            return Err(err);
+        }
+
+        if let Err(e) = fs::rename(&temp_path, &inner.resolved_target) {
+            let err = ExtractionError::Io {
+                entry: inner.entry_name.clone(),
+                source: e,
+            };
+            inner.cleanup_temp();
+            return Err(err);
+        }
+
+        inner.committed = true;
+        inner.temp_path = None;
+
+        Ok(FinalizedEntry {
+            path: inner.resolved_target.clone(),
+            uncompressed_bytes: inner.bytes_written,
+            sparse_bytes_saved: sparse_saved,
+            crc32: computed_crc,
+            blake3_hex,
+        })
+    }
+
+    /// Removes the temporary file if uncommitted and returns any recorded sink error.
+    pub fn cleanup_on_error(self) -> Option<ExtractionError> {
+        let mut inner = self.inner.lock().ok()?;
+        let err = inner.error.take();
+        inner.cleanup_temp();
+        err
+    }
+}
+
+impl Write for SafeEntrySink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("Entry sink lock poisoned"))?;
+
+        if let Some(ref existing) = inner.error {
+            return Err(std::io::Error::other(existing.to_string()));
+        }
+
+        if let Some(ref cancel) = inner.limits.cancel_token {
+            if cancel.load(Ordering::Relaxed) {
+                let err = ExtractionError::Archive("Extraction cancelled by user".to_string());
+                let io_err = std::io::Error::new(std::io::ErrorKind::Interrupted, err.to_string());
+                inner.error = Some(err);
+                return Err(io_err);
+            }
+        }
+
+        if let Some(ref pause) = inner.limits.pause_token {
+            while pause.load(Ordering::Relaxed) {
+                if let Some(ref cancel) = inner.limits.cancel_token {
+                    if cancel.load(Ordering::Relaxed) {
+                        let err =
+                            ExtractionError::Archive("Extraction cancelled by user".to_string());
+                        let io_err =
+                            std::io::Error::new(std::io::ErrorKind::Interrupted, err.to_string());
+                        inner.error = Some(err);
+                        return Err(io_err);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        let next_total = match inner.bytes_written.checked_add(buf.len() as u64) {
+            Some(v) => v,
+            None => {
+                let err = ExtractionError::SizeMismatch {
+                    entry: inner.entry_name.clone(),
+                    expected: inner.expected_size,
+                    actual: u64::MAX,
+                };
+                let io_err = std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string());
+                inner.error = Some(err);
+                return Err(io_err);
+            }
+        };
+
+        if next_total > inner.expected_size {
+            let err = ExtractionError::SizeMismatch {
+                entry: inner.entry_name.clone(),
+                expected: inner.expected_size,
+                actual: next_total,
+            };
+            let io_err = std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string());
+            inner.error = Some(err);
+            return Err(io_err);
+        }
+
+        if let Some(max_file) = inner.limits.max_file_size {
+            if next_total > max_file {
+                let err = ExtractionError::ResourceLimitExceeded(format!(
+                    "Entry '{}' exceeded max file size limit of {} bytes while extracting",
+                    inner.entry_name, max_file
+                ));
+                let io_err = std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string());
+                inner.error = Some(err);
+                return Err(io_err);
+            }
+        }
+
+        if let Some(rem_total) = inner.limits.remaining_total_bytes {
+            if next_total > rem_total {
+                let err = ExtractionError::ResourceLimitExceeded(format!(
+                    "Entry '{}' exceeded configured total extraction size limit while extracting",
+                    inner.entry_name
+                ));
+                let io_err = std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string());
+                inner.error = Some(err);
+                return Err(io_err);
+            }
+        }
+
+        if inner.compressed_size > 0 && inner.limits.max_compression_ratio > 0.0 {
+            let ratio = next_total as f64 / inner.compressed_size as f64;
+            let limit =
+                effective_max_compression_ratio(next_total, inner.limits.max_compression_ratio);
+            if ratio > limit {
+                let err = ExtractionError::SuspiciousCompressionRatio {
+                    entry: inner.entry_name.clone(),
+                    ratio,
+                    limit,
+                };
+                let io_err = std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string());
+                inner.error = Some(err);
+                return Err(io_err);
+            }
+        }
+
+        if let Some(ref mut sw) = inner.sparse_writer {
+            if let Err(e) = sw.write_chunk(buf) {
+                let msg = e.to_string();
+                inner.error = Some(ExtractionError::Io {
+                    entry: inner.entry_name.clone(),
+                    source: e,
+                });
+                return Err(std::io::Error::other(msg));
+            }
+        } else {
+            return Err(std::io::Error::other("Entry sink writer is closed"));
+        }
+
+        if let Some(ref mut crc) = inner.crc_hasher {
+            crc.update(buf);
+        }
+        if let Some(ref mut b3) = inner.blake3_hasher {
+            b3.update(buf);
+        }
+
+        inner.bytes_written = next_total;
+        self.live_bytes.store(next_total, Ordering::Relaxed);
+
+        if next_total.saturating_sub(inner.last_guardrail_check) >= GUARDRAIL_CHECK_INTERVAL_BYTES {
+            inner.last_guardrail_check = next_total;
+            if let Err(err) = check_disk_space_guardrails(
+                &inner.limits.free_check_path,
+                inner.limits.archive_free_check_path.as_deref(),
+                inner.limits.min_free_bytes,
+                inner.limits.max_disk_overhead,
+                inner.limits.initial_free_bytes,
+                inner.limits.initial_archive_free_bytes,
+            ) {
+                let io_err = std::io::Error::other(err.to_string());
+                inner.error = Some(err);
+                return Err(io_err);
+            }
+        }
+
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // Keep SparseWriter's 4096-byte zero-block buffering intact until finalize().
+        Ok(())
+    }
+}
+
+/// Bounded in-memory `Write` sink used to read RAR4 symlink target payloads (max 4096 B).
+pub struct BoundedSymlinkWriter {
+    buf: Arc<Mutex<Vec<u8>>>,
+    max_bytes: usize,
+}
+
+pub struct BoundedSymlinkHandle {
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl BoundedSymlinkWriter {
+    pub fn new(max_bytes: usize) -> (Self, BoundedSymlinkHandle) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                buf: Arc::clone(&buf),
+                max_bytes,
+            },
+            BoundedSymlinkHandle { buf },
+        )
+    }
+}
+
+impl BoundedSymlinkHandle {
+    pub fn into_bytes(self) -> Result<Vec<u8>, ExtractionError> {
+        let guard = self
+            .buf
+            .lock()
+            .map_err(|_| ExtractionError::Archive("Symlink buffer lock poisoned".to_string()))?;
+        Ok(guard.clone())
+    }
+}
+
+impl Write for BoundedSymlinkWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .buf
+            .lock()
+            .map_err(|_| std::io::Error::other("Symlink buffer lock poisoned"))?;
+        let next = guard.len().saturating_add(data.len());
+        if next > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Symlink target exceeds {} byte limit", self.max_bytes),
+            ));
+        }
+        guard.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs Unpackr's full pre-extraction security, collision, and resource-limit checks
+/// and opens a temporary-file-backed [`SafeEntrySink`] for regular file entries.
+pub fn prepare_safe_entry(
+    entry: &ArchiveEntryMetadata,
+    dest_root: &Path,
+    collision_policy: CollisionPolicy,
+    limits: EntrySinkLimits,
+) -> Result<PreparedEntry, ExtractionError> {
+    // 0. Reject encrypted entries before touching disk
+    if entry.is_encrypted() {
+        return Err(ExtractionError::EncryptedEntry {
+            entry: entry.name.clone(),
+        });
+    }
+
+    // 0b. Reject forbidden special device nodes (block, char, FIFO, socket)
+    if let Err(reason) = check_forbidden_device_type(entry.external_attributes) {
+        return Err(ExtractionError::ForbiddenDeviceType {
+            entry: entry.name.clone(),
+            reason,
+        });
+    }
+
+    // 1. Path sanitization (traversal, absolute, Windows reserved, ADS, .unpackr/)
+    let sanitized = sanitize_entry_path(&entry.name).map_err(|e| ExtractionError::Security {
+        entry: entry.name.clone(),
+        source: e,
+    })?;
+
+    let target_path =
+        resolve_safe_dest(dest_root, &sanitized).map_err(|e| ExtractionError::Security {
+            entry: entry.name.clone(),
+            source: e,
+        })?;
+
+    // 2. Symlink traversal & poisoning defense on destination filesystem
+    check_symlink_traversal(dest_root, &sanitized).map_err(|e| ExtractionError::Security {
+        entry: entry.name.clone(),
+        source: e,
+    })?;
+
+    // 3. Directories
+    if entry.is_dir {
+        fs::create_dir_all(&target_path).map_err(|e| ExtractionError::Io {
+            entry: entry.name.clone(),
+            source: e,
+        })?;
+        let _ = apply_safe_permissions(&target_path, entry.external_attributes, true);
+        return Ok(PreparedEntry::Directory { path: target_path });
+    }
+
+    // 4. Symlinks (validated before creation; RAR4 target arrives in payload, RAR5 in metadata)
+    if entry.is_symlink {
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| ExtractionError::Io {
+                entry: entry.name.clone(),
+                source: e,
+            })?;
+        }
+
+        let resolved_target = match collision_policy.resolve_collision(&target_path) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(PreparedEntry::Skipped { path: target_path }),
+            Err(_) => {
+                return Err(ExtractionError::DestinationCollision {
+                    entry: entry.name.clone(),
+                    path: target_path,
+                });
+            }
+        };
+
+        if entry.uncompressed_size > 4096 {
+            return Err(ExtractionError::Archive(format!(
+                "Symlink target path too long ({} bytes) for entry '{}'",
+                entry.uncompressed_size, entry.name
+            )));
+        }
+
+        return Ok(PreparedEntry::Symlink {
+            target_path: resolved_target,
+        });
+    }
+
+    // 5. Resource limits and decompression bomb ratio pre-check
+    if let Some(max_file) = limits.max_file_size {
+        if entry.uncompressed_size > max_file {
+            return Err(ExtractionError::ResourceLimitExceeded(format!(
+                "Entry '{}' uncompressed size is {} bytes, exceeding configured limit of {} bytes",
+                entry.name, entry.uncompressed_size, max_file
+            )));
+        }
+    }
+
+    if let Some(rem_total) = limits.remaining_total_bytes {
+        if entry.uncompressed_size > rem_total {
+            return Err(ExtractionError::ResourceLimitExceeded(format!(
+                "Entry '{}' uncompressed size ({} bytes) exceeds remaining total size limit ({} bytes)",
+                entry.name, entry.uncompressed_size, rem_total
+            )));
+        }
+    }
+
+    if entry.compressed_size > 0 && limits.max_compression_ratio > 0.0 {
+        let ratio = entry.uncompressed_size as f64 / entry.compressed_size as f64;
+        let limit =
+            effective_max_compression_ratio(entry.uncompressed_size, limits.max_compression_ratio);
+        if ratio > limit {
+            return Err(ExtractionError::SuspiciousCompressionRatio {
+                entry: entry.name.clone(),
+                ratio,
+                limit,
+            });
+        }
+    }
+
+    // 6. Ensure parent directory exists
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| ExtractionError::Io {
+            entry: entry.name.clone(),
+            source: e,
+        })?;
+    }
+
+    // 7. Collision policy (Fail, Skip, Overwrite, Rename)
+    let resolved_target = match collision_policy.resolve_collision(&target_path) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Ok(PreparedEntry::Skipped { path: target_path }),
+        Err(_) => {
+            return Err(ExtractionError::DestinationCollision {
+                entry: entry.name.clone(),
+                path: target_path,
+            });
+        }
+    };
+
+    // 8. Temporary file path for atomic swap & crash-recovery cleanup
+    let temp_path = temp_file_path_for(&resolved_target, entry.index, false);
+    let temp_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temp_path)
+        .map_err(|e| ExtractionError::Io {
+            entry: entry.name.clone(),
+            source: e,
+        })?;
+
+    let enable_sparse = limits.enable_sparse;
+    let live_bytes = Arc::new(AtomicU64::new(0));
+    let inner = Arc::new(Mutex::new(SafeEntrySinkInner {
+        entry_name: entry.name.clone(),
+        expected_size: entry.uncompressed_size,
+        compressed_size: entry.compressed_size,
+        has_crc32: entry.has_crc32,
+        expected_crc32: entry.crc32,
+        external_attributes: entry.external_attributes,
+        resolved_target,
+        temp_path: Some(temp_path),
+        sparse_writer: Some(SparseWriter::new(temp_file, enable_sparse)),
+        crc_hasher: entry.has_crc32.then(Hasher::new),
+        blake3_hasher: Some(blake3::Hasher::new()),
+        bytes_written: 0,
+        last_guardrail_check: 0,
+        limits,
+        committed: false,
+        error: None,
+    }));
+
+    Ok(PreparedEntry::File {
+        sink: SafeEntrySink {
+            inner: Arc::clone(&inner),
+            live_bytes: Arc::clone(&live_bytes),
+        },
+        handle: SafeEntrySinkHandle { inner, live_bytes },
+    })
 }
 
 #[derive(Debug)]
@@ -987,5 +1692,348 @@ impl EntryWorker {
         }
 
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{CompressionMethod, EntryState};
+    use tempfile::TempDir;
+
+    fn make_entry(name: &str, size: u64, compressed: u64, data: &[u8]) -> ArchiveEntryMetadata {
+        let mut h = Hasher::new();
+        h.update(data);
+        ArchiveEntryMetadata {
+            index: 0,
+            name: name.to_string(),
+            compressed_size: compressed,
+            uncompressed_size: size,
+            compression_method: CompressionMethod::Stored,
+            crc32: h.finalize(),
+            local_header_offset: 0,
+            data_offset: 0,
+            is_dir: false,
+            is_symlink: false,
+            external_attributes: 0o100644 << 16,
+            general_purpose_flags: 0,
+            state: EntryState::Pending,
+            is_encrypted: false,
+            has_crc32: true,
+            is_solid_continuation: false,
+            is_split: false,
+            unix_mode: Some(0o644),
+            reclaimable: false,
+            symlink_target: None,
+            blake2sp: None,
+            header_end_offset: None,
+            reclaim_ceiling_offset: None,
+        }
+    }
+
+    fn default_limits(dest: &Path) -> EntrySinkLimits {
+        EntrySinkLimits {
+            max_compression_ratio: 100.0,
+            max_file_size: None,
+            remaining_total_bytes: None,
+            enable_sparse: true,
+            free_check_path: dest.to_path_buf(),
+            archive_free_check_path: None,
+            min_free_bytes: None,
+            max_disk_overhead: None,
+            initial_free_bytes: None,
+            initial_archive_free_bytes: None,
+            cancel_token: None,
+            pause_token: None,
+        }
+    }
+
+    #[test]
+    fn test_safe_entry_sink_blocks_traversal_and_special_paths() {
+        let dir = TempDir::new().unwrap();
+        let bad_names = [
+            "../evil.txt",
+            "/etc/passwd",
+            "CON.txt",
+            "file.txt:ads",
+            ".unpackr/manifest.json",
+        ];
+        for name in bad_names {
+            let entry = make_entry(name, 4, 4, b"test");
+            let res = prepare_safe_entry(
+                &entry,
+                dir.path(),
+                CollisionPolicy::Fail,
+                default_limits(dir.path()),
+            );
+            assert!(
+                matches!(res, Err(ExtractionError::Security { .. })),
+                "expected Security error for '{}'",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn test_safe_entry_sink_blocks_device_nodes_and_escaping_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let device_modes = [0o060666u32, 0o020666, 0o010666, 0o140666];
+        for mode in device_modes {
+            let mut entry = make_entry("devnode", 0, 0, b"");
+            entry.external_attributes = mode << 16;
+            let res = prepare_safe_entry(
+                &entry,
+                dir.path(),
+                CollisionPolicy::Fail,
+                default_limits(dir.path()),
+            );
+            assert!(
+                matches!(res, Err(ExtractionError::ForbiddenDeviceType { .. })),
+                "expected ForbiddenDeviceType for mode 0o{:o}",
+                mode
+            );
+        }
+
+        let mut sym = make_entry("sub/escape_link", 11, 11, b"../../etc/x");
+        sym.is_symlink = true;
+        sym.external_attributes = 0o120777 << 16;
+        let prep = prepare_safe_entry(
+            &sym,
+            dir.path(),
+            CollisionPolicy::Fail,
+            default_limits(dir.path()),
+        )
+        .unwrap();
+        match prep {
+            PreparedEntry::Symlink { target_path } => {
+                let err = create_safe_symlink(dir.path(), &sym, target_path, b"../../etc/x")
+                    .unwrap_err();
+                assert!(matches!(err, ExtractionError::Security { .. }));
+            }
+            _ => panic!("expected PreparedEntry::Symlink"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_safe_entry_sink_strips_suid_sgid_world_writable_and_records_blake3() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let payload = b"hello safe rar sink!";
+        let mut entry = make_entry("bin/tool", payload.len() as u64, payload.len() as u64, payload);
+        entry.external_attributes = 0o106777 << 16; // SUID + SGID + 0o777
+        entry.unix_mode = Some(0o6777);
+
+        let PreparedEntry::File { mut sink, handle } = prepare_safe_entry(
+            &entry,
+            dir.path(),
+            CollisionPolicy::Fail,
+            default_limits(dir.path()),
+        )
+        .unwrap()
+        else {
+            panic!("expected PreparedEntry::File");
+        };
+
+        sink.write_all(payload).unwrap();
+        drop(sink);
+        let finalized = handle.finalize().unwrap();
+        assert_eq!(std::fs::read(&finalized.path).unwrap(), payload);
+        assert_eq!(
+            finalized.blake3_hex,
+            blake3::hash(payload).to_hex().to_string()
+        );
+        let mode = std::fs::metadata(&finalized.path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode & 0o7022, 0, "SUID/SGID/sticky/g+w/o+w must be stripped");
+        assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn test_safe_entry_sink_bomb_ratio_and_live_limits() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Pre-check rejects declared bomb ratio > 100x on > 10 MiB payload
+        let big = 20 * 1024 * 1024u64;
+        let bomb = make_entry("bomb.bin", big, 1024, b"");
+        let res = prepare_safe_entry(
+            &bomb,
+            dir.path(),
+            CollisionPolicy::Fail,
+            default_limits(dir.path()),
+        );
+        assert!(matches!(
+            res,
+            Err(ExtractionError::SuspiciousCompressionRatio { .. })
+        ));
+
+        // 2. Live size / limit checks abort mid-stream and clean up temp file
+        let mut live_entry = make_entry("limit.bin", 500, 100, b"");
+        live_entry.has_crc32 = false;
+        let mut limits_small = default_limits(dir.path());
+        limits_small.max_file_size = Some(600);
+        limits_small.remaining_total_bytes = Some(400);
+        // Pre-check catches remaining_total_bytes (500 > 400)
+        assert!(matches!(
+            prepare_safe_entry(&live_entry, dir.path(), CollisionPolicy::Fail, limits_small),
+            Err(ExtractionError::ResourceLimitExceeded(_))
+        ));
+
+        // Live overflow past expected_size aborts write() and cleans temp file
+        let mut entry = make_entry("overflow.bin", 10, 10, b"0123456789");
+        entry.has_crc32 = false;
+        let PreparedEntry::File { mut sink, handle } = prepare_safe_entry(
+            &entry,
+            dir.path(),
+            CollisionPolicy::Fail,
+            default_limits(dir.path()),
+        )
+        .unwrap()
+        else {
+            panic!("expected PreparedEntry::File");
+        };
+        assert!(sink.write_all(b"0123456789X").is_err());
+        drop(sink);
+        assert!(matches!(
+            handle.finalize(),
+            Err(ExtractionError::SizeMismatch { .. })
+        ));
+        assert!(!dir.path().join(".overflow.bin.unpackr_tmp_0").exists());
+
+        // Live cancel token aborts write() and cleans temp file
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut cancel_limits = default_limits(dir.path());
+        cancel_limits.cancel_token = Some(cancel);
+        let entry_c = make_entry("cancel.bin", 4, 4, b"abcd");
+        let PreparedEntry::File { mut sink, handle } =
+            prepare_safe_entry(&entry_c, dir.path(), CollisionPolicy::Fail, cancel_limits).unwrap()
+        else {
+            panic!("expected PreparedEntry::File");
+        };
+        assert!(sink.write_all(b"abcd").is_err());
+        drop(sink);
+        assert!(matches!(handle.finalize(), Err(ExtractionError::Archive(_))));
+        assert!(!dir.path().join(".cancel.bin.unpackr_tmp_0").exists());
+
+        // Live decompression bomb check when max_compression_ratio triggers at write time
+        // (10 MiB + 1 byte written against a tiny compressed_size with high pre-check bypassed via
+        // smaller declared size? Wait: instead verify exact live ratio check helper directly).
+        assert_eq!(effective_max_compression_ratio(1024, 100.0), 1500.0);
+        assert_eq!(
+            effective_max_compression_ratio(10 * 1024 * 1024 + 1, 100.0),
+            100.0
+        );
+        // Also verify `has_crc32 = false` skips CRC-32 mismatch while still computing BLAKE3
+        let mut no_crc = make_entry("nocrc.bin", 5, 5, b"hello");
+        no_crc.has_crc32 = false;
+        no_crc.crc32 = 0xDEAD_BEEF;
+        let PreparedEntry::File { mut sink, handle } = prepare_safe_entry(
+            &no_crc,
+            dir.path(),
+            CollisionPolicy::Fail,
+            default_limits(dir.path()),
+        )
+        .unwrap()
+        else {
+            panic!("expected PreparedEntry::File");
+        };
+        sink.write_all(b"hello").unwrap();
+        drop(sink);
+        let fin = handle.finalize().unwrap();
+        assert_eq!(fin.blake3_hex, blake3::hash(b"hello").to_hex().to_string());
+
+        // CRC-32 mismatch when has_crc32 = true fails and removes temp file
+        let mut bad_crc = make_entry("badcrc.bin", 5, 5, b"hello");
+        bad_crc.crc32 = 0x1234_5678;
+        let PreparedEntry::File { mut sink, handle } = prepare_safe_entry(
+            &bad_crc,
+            dir.path(),
+            CollisionPolicy::Fail,
+            default_limits(dir.path()),
+        )
+        .unwrap()
+        else {
+            panic!("expected PreparedEntry::File");
+        };
+        sink.write_all(b"hello").unwrap();
+        drop(sink);
+        assert!(matches!(
+            handle.finalize(),
+            Err(ExtractionError::CrcMismatch { .. })
+        ));
+        assert!(!dir.path().join(".badcrc.bin.unpackr_tmp_0").exists());
+        assert!(!dir.path().join("badcrc.bin").exists());
+    }
+
+    #[test]
+    fn test_safe_entry_sink_all_collision_policies() {
+        let dir = TempDir::new().unwrap();
+        let existing = dir.path().join("doc.txt");
+        std::fs::write(&existing, b"old").unwrap();
+
+        let entry = make_entry("doc.txt", 3, 3, b"new");
+
+        // 1. Fail
+        assert!(matches!(
+            prepare_safe_entry(
+                &entry,
+                dir.path(),
+                CollisionPolicy::Fail,
+                default_limits(dir.path()),
+            ),
+            Err(ExtractionError::DestinationCollision { .. })
+        ));
+
+        // 2. Skip
+        assert!(matches!(
+            prepare_safe_entry(
+                &entry,
+                dir.path(),
+                CollisionPolicy::Skip,
+                default_limits(dir.path()),
+            )
+            .unwrap(),
+            PreparedEntry::Skipped { .. }
+        ));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+
+        // 3. Rename
+        let PreparedEntry::File { mut sink, handle } = prepare_safe_entry(
+            &entry,
+            dir.path(),
+            CollisionPolicy::Rename,
+            default_limits(dir.path()),
+        )
+        .unwrap()
+        else {
+            panic!("expected PreparedEntry::File");
+        };
+        sink.write_all(b"new").unwrap();
+        drop(sink);
+        let fin = handle.finalize().unwrap();
+        assert_ne!(fin.path, existing);
+        assert_eq!(std::fs::read(&fin.path).unwrap(), b"new");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+
+        // 4. Overwrite
+        let PreparedEntry::File { mut sink, handle } = prepare_safe_entry(
+            &entry,
+            dir.path(),
+            CollisionPolicy::Overwrite,
+            default_limits(dir.path()),
+        )
+        .unwrap()
+        else {
+            panic!("expected PreparedEntry::File");
+        };
+        sink.write_all(b"new").unwrap();
+        drop(sink);
+        let fin_ov = handle.finalize().unwrap();
+        assert_eq!(fin_ov.path, existing);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"new");
     }
 }

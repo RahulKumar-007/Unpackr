@@ -5,13 +5,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::archive::{EntryState, ZipInspector};
+use crate::archive::{ArchiveInspection, ArchiveInspector, EntryState};
+#[cfg(feature = "rar")]
+use crate::archive::{RarArchiveSession, RarEntryDecision, RarExtractor, RarPassOutcome};
 use crate::extraction::collision::CollisionPolicy;
 use crate::extraction::error::ExtractionError;
 use crate::extraction::worker::{
     check_disk_space_guardrails, clamp_io_buffer_bytes, AsyncPunchWorker, EntryWorker,
     StreamReclaimContext, WorkerResult, DEFAULT_IO_BUFFER_BYTES,
     DEFAULT_STREAM_RECLAIM_INTERVAL_BYTES, DEFAULT_STREAM_SAFETY_MARGIN_BYTES,
+};
+#[cfg(feature = "rar")]
+use crate::extraction::worker::{
+    create_safe_symlink, prepare_safe_entry, BoundedSymlinkHandle, BoundedSymlinkWriter,
+    EntrySinkLimits, PreparedEntry, SafeEntrySinkHandle,
 };
 use crate::reclamation::{
     check_reclaim_writable, get_free_disk_bytes, get_physical_allocated_bytes,
@@ -1048,6 +1055,868 @@ fn process_entries<F: FnMut(ExtractionProgress)>(
 
 pub struct ExtractionEngine;
 
+fn map_inspect_error(err: anyhow::Error) -> ExtractionError {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not enabled in this build") && lower.contains("rar") {
+        ExtractionError::RarFeatureDisabled
+    } else if lower.contains("encrypted headers") || lower.contains("(-hp)") {
+        ExtractionError::EncryptedHeaders { message: msg }
+    } else {
+        ExtractionError::Archive(format!("Failed to inspect archive: {}", msg))
+    }
+}
+
+fn validate_extraction_preflight(
+    inspection: &ArchiveInspection,
+    reclaim_archive: bool,
+    stream_reclaim: bool,
+    effective_stream_reclaim: bool,
+    max_entries: Option<usize>,
+    max_total_size: Option<u64>,
+) -> Result<(), ExtractionError> {
+    // Security check: stream_reclaim requires reclaim_archive
+    if stream_reclaim && !reclaim_archive {
+        return Err(ExtractionError::Archive(
+            "--stream-reclaim requires --reclaim-archive to be enabled".to_string(),
+        ));
+    }
+
+    // Security check: encrypted archive headers (-hp)
+    if inspection.has_encrypted_headers {
+        let message = inspection
+            .reclaim_blocked_reason
+            .clone()
+            .unwrap_or_else(|| "Archive has encrypted headers (-hp)".to_string());
+        return Err(ExtractionError::EncryptedHeaders { message });
+    }
+
+    // For RAR, fail closed before creating destination files or manifests if any entry is encrypted.
+    if inspection.format.is_rar() {
+        if let Some(enc_entry) = inspection.entries.iter().find(|e| e.is_encrypted()) {
+            return Err(ExtractionError::EncryptedEntry {
+                entry: enc_entry.name.clone(),
+            });
+        }
+    }
+
+    // Security check: entry-level in-place reclamation safety gate
+    if reclaim_archive && !inspection.reclaim_supported {
+        let reason = if inspection.has_overlapping_entries && !inspection.format.is_rar() {
+            "Archive contains overlapping compressed data streams (e.g. Fifield non-linear zip bomb). In-place reclamation cannot be safely performed on overlapping entries.".to_string()
+        } else {
+            inspection.reclaim_blocked_reason.clone().unwrap_or_else(|| {
+                if inspection.has_overlapping_entries {
+                    "Archive contains overlapping compressed data streams (e.g. Fifield non-linear zip bomb). In-place reclamation cannot be safely performed on overlapping entries.".to_string()
+                } else {
+                    "In-place reclamation is not supported for this archive".to_string()
+                }
+            })
+        };
+        return Err(ExtractionError::UnsupportedReclaim { reason });
+    }
+
+    // Security check: intra-entry streaming reclamation safety gate
+    if effective_stream_reclaim && !inspection.stream_reclaim_supported {
+        let reason = if inspection.format.is_rar() {
+            if inspection.reclaim_supported {
+                "Streaming mid-entry reclamation is not supported for RAR archives; use entry-level --reclaim-archive instead.".to_string()
+            } else {
+                format!(
+                    "Streaming mid-entry reclamation is not supported for RAR archives ({}).",
+                    inspection
+                        .reclaim_blocked_reason
+                        .as_deref()
+                        .unwrap_or("reclamation disabled")
+                )
+            }
+        } else {
+            inspection
+                .reclaim_blocked_reason
+                .clone()
+                .unwrap_or_else(|| {
+                    "Streaming mid-entry reclamation is not supported for this archive.".to_string()
+                })
+        };
+        return Err(ExtractionError::UnsupportedStreamReclaim { reason });
+    }
+
+    // Security check: Resource limits
+    if let Some(max_entries) = max_entries {
+        if inspection.total_entries > max_entries {
+            return Err(ExtractionError::ResourceLimitExceeded(format!(
+                "Archive contains {} entries, exceeding configured limit of {}",
+                inspection.total_entries, max_entries
+            )));
+        }
+    }
+
+    if let Some(max_total) = max_total_size {
+        if inspection.total_uncompressed_size > max_total {
+            return Err(ExtractionError::ResourceLimitExceeded(format!(
+                "Total uncompressed archive size is {} bytes, exceeding configured limit of {} bytes",
+                inspection.total_uncompressed_size, max_total
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "rar")]
+struct RarProcessParams<'a> {
+    archive_path: &'a Path,
+    volumes: &'a [PathBuf],
+    destination: &'a Path,
+    manifest_path: &'a Path,
+    entries: &'a [crate::archive::ArchiveEntryMetadata],
+    total_uncompressed_archive_size: u64,
+    total_compressed_archive_size: u64,
+    collision_policy: CollisionPolicy,
+    enable_sparse: bool,
+    max_compression_ratio: f64,
+    max_file_size: Option<u64>,
+    max_total_size: Option<u64>,
+    verbose: bool,
+    quiet: bool,
+    start_time: Instant,
+    initial_archive_phys: u64,
+    already_extracted_bytes: u64,
+    already_reclaimed_bytes: u64,
+    delete_archive_after_verify: bool,
+    min_free_bytes: Option<u64>,
+    max_disk_overhead: Option<u64>,
+    initial_dest_free_bytes: Option<u64>,
+    initial_archive_free_bytes: Option<u64>,
+    archive_file_size: u64,
+    central_directory_offset: u64,
+    central_directory_size: u64,
+    initial_reclaimed_ranges: Vec<(u64, u64)>,
+    cancel_token: Option<Arc<AtomicBool>>,
+    pause_token: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(feature = "rar")]
+enum ActiveRarEntry {
+    File {
+        idx: usize,
+        handle: SafeEntrySinkHandle,
+    },
+    Symlink {
+        idx: usize,
+        target_path: PathBuf,
+        handle: BoundedSymlinkHandle,
+    },
+}
+
+#[cfg(feature = "rar")]
+impl ActiveRarEntry {
+    fn idx(&self) -> usize {
+        match self {
+            ActiveRarEntry::File { idx, .. } | ActiveRarEntry::Symlink { idx, .. } => *idx,
+        }
+    }
+
+    fn cleanup_on_error(self) -> Option<ExtractionError> {
+        match self {
+            ActiveRarEntry::File { handle, .. } => handle.cleanup_on_error(),
+            ActiveRarEntry::Symlink { .. } => None,
+        }
+    }
+}
+
+#[cfg(feature = "rar")]
+struct RarRunState {
+    current_extracted_bytes: u64,
+    current_reclaimed_bytes: u64,
+    peak_disk_footprint: u64,
+    baseline_free_bytes: Option<u64>,
+    min_free_observed: Option<u64>,
+    extracted_files: usize,
+    skipped_files: usize,
+    created_directories: usize,
+    crc_failures: usize,
+    total_uncompressed_bytes: u64,
+    sparse_bytes_saved: u64,
+    warned_reclamation_unsupported: bool,
+    all_reclaimed_ranges: Vec<(u64, u64)>,
+}
+
+#[cfg(feature = "rar")]
+impl RarRunState {
+    fn record_free(&mut self, avail: u64) {
+        match self.min_free_observed {
+            Some(prev) if avail < prev => self.min_free_observed = Some(avail),
+            None => self.min_free_observed = Some(avail),
+            _ => {}
+        }
+    }
+
+    fn emit_progress<F: FnMut(ExtractionProgress)>(
+        &mut self,
+        params: &RarProcessParams<'_>,
+        idx: usize,
+        entry: &crate::archive::ArchiveEntryMetadata,
+        current_entry_bytes: u64,
+        is_paused: bool,
+        active_range: Option<(u64, u64)>,
+        on_progress: &mut F,
+    ) {
+        let elapsed_secs = params.start_time.elapsed().as_secs_f64();
+        let newly = self
+            .current_extracted_bytes
+            .saturating_sub(params.already_extracted_bytes);
+        let live_mb_s = if elapsed_secs > 0.0 {
+            (newly as f64 / 1_048_576.0) / elapsed_secs
+        } else {
+            0.0
+        };
+        let free_now = get_free_disk_bytes(params.destination).ok();
+        if let Some(avail) = free_now {
+            self.record_free(avail);
+        }
+        let net_overhead = match (self.baseline_free_bytes, free_now) {
+            (Some(base), Some(avail)) => Some(base.saturating_sub(avail)),
+            _ => None,
+        };
+        on_progress(ExtractionProgress {
+            current_entry_index: idx + 1,
+            total_entries: params.entries.len(),
+            current_entry_name: entry.name.clone(),
+            bytes_extracted: self.current_extracted_bytes,
+            total_uncompressed_bytes: params.total_uncompressed_archive_size,
+            sparse_bytes_saved: self.sparse_bytes_saved,
+            reclaimed_archive_bytes: params.already_reclaimed_bytes + self.current_reclaimed_bytes,
+            peak_disk_footprint_bytes: self.peak_disk_footprint,
+            throughput_mb_per_sec: live_mb_s,
+            total_compressed_bytes: params.total_compressed_archive_size,
+            archive_physical_bytes: params
+                .initial_archive_phys
+                .saturating_sub(self.current_reclaimed_bytes),
+            current_entry_bytes,
+            current_entry_total_bytes: entry.uncompressed_size,
+            free_bytes: free_now,
+            net_overhead_bytes: net_overhead,
+            min_free_bytes: params.min_free_bytes,
+            max_disk_overhead: params.max_disk_overhead,
+            elapsed_secs,
+            archive_file_size: params.archive_file_size,
+            central_directory_offset: params.central_directory_offset,
+            central_directory_size: params.central_directory_size,
+            active_read_range: active_range,
+            reclaimed_ranges: self.all_reclaimed_ranges.clone(),
+            crc_failures: self.crc_failures,
+            is_paused,
+        });
+    }
+}
+
+#[cfg(feature = "rar")]
+fn finalize_active_rar_entry<F: FnMut(ExtractionProgress)>(
+    active_entry: ActiveRarEntry,
+    params: &RarProcessParams<'_>,
+    state: &mut RarRunState,
+    tracker: &mut StateTracker,
+    puncher: &mut Option<ArchiveHolePuncher>,
+    on_progress: &mut F,
+) -> Result<(), ExtractionError> {
+    let idx = active_entry.idx();
+    let entry = &params.entries[idx];
+    let total_entries = params.entries.len();
+
+    match active_entry {
+        ActiveRarEntry::File { handle, .. } => {
+            let finalized = handle.finalize()?;
+
+            // Store BLAKE3 before persisting Verified state.
+            tracker.set_entry_blake3(&entry.name, &finalized.blake3_hex);
+            tracker.set_entry_extracted(&entry.name);
+
+            let can_punch = puncher.is_some() && entry.reclaimable;
+            if can_punch {
+                // Persist Verified transition BEFORE punching any bytes from the archive.
+                tracker
+                    .set_entry_verified(&entry.name, finalized.path.clone())
+                    .map_err(|e| ExtractionError::Archive(e.to_string()))?;
+            } else {
+                tracker
+                    .set_entry_verified_and_reclaimed(&entry.name, finalized.path.clone(), false)
+                    .map_err(|e| ExtractionError::Archive(e.to_string()))?;
+            }
+
+            let mut punched_bytes = 0u64;
+            if can_punch {
+                if let Some(p) = puncher.as_mut() {
+                    match p.punch_rar_entry(entry) {
+                        Ok(punched) if punched > 0 => {
+                            punched_bytes = punched;
+                            if let Some((rs, len)) =
+                                crate::reclamation::puncher::compute_inward_reclaim_range(
+                                    entry.data_offset,
+                                    entry.compressed_size,
+                                    p.block_size(),
+                                )
+                            {
+                                let r_end = rs.saturating_add(len);
+                                tracker.set_entry_last_punched_offset(&entry.name, r_end);
+                                merge_byte_range(&mut state.all_reclaimed_ranges, rs, r_end);
+                            }
+                            tracker
+                                .set_entry_reclaimed(&entry.name)
+                                .map_err(|e| ExtractionError::Archive(e.to_string()))?;
+                        }
+                        Ok(_) => {}
+                        Err(crate::reclamation::ReclamationError::UnsupportedFilesystem) => {
+                            if !state.warned_reclamation_unsupported {
+                                state.warned_reclamation_unsupported = true;
+                                if !params.quiet {
+                                    eprintln!("Warning: filesystem does not support sparse hole punching. Archive reclamation is disabled.");
+                                }
+                            }
+                            *puncher = None;
+                        }
+                        Err(e) => {
+                            if params.verbose {
+                                eprintln!(
+                                    "Warning: storage reclamation skipped for '{}': {}",
+                                    entry.name, e
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            state.extracted_files += 1;
+            state.total_uncompressed_bytes += finalized.uncompressed_bytes;
+            state.sparse_bytes_saved += finalized.sparse_bytes_saved;
+
+            // Footprint right before tail punch (matches ZIP peak footprint accounting).
+            let footprint_pre_punch = params
+                .initial_archive_phys
+                .saturating_sub(state.current_reclaimed_bytes)
+                .saturating_add(
+                    (state.current_extracted_bytes + finalized.uncompressed_bytes)
+                        .saturating_sub(state.sparse_bytes_saved),
+                );
+            if footprint_pre_punch > state.peak_disk_footprint {
+                state.peak_disk_footprint = footprint_pre_punch;
+            }
+
+            state.current_extracted_bytes += finalized.uncompressed_bytes;
+            state.current_reclaimed_bytes += punched_bytes;
+        }
+        ActiveRarEntry::Symlink {
+            target_path,
+            handle,
+            ..
+        } => {
+            let target_bytes = handle.into_bytes()?;
+            let created =
+                create_safe_symlink(params.destination, entry, target_path, &target_bytes)?;
+            tracker.set_entry_extracted(&entry.name);
+            tracker
+                .set_entry_verified_and_reclaimed(&entry.name, created, false)
+                .map_err(|e| ExtractionError::Archive(e.to_string()))?;
+            state.extracted_files += 1;
+            state.total_uncompressed_bytes += entry.uncompressed_size;
+            state.current_extracted_bytes += entry.uncompressed_size;
+        }
+    }
+
+    let next_range = if idx + 1 < total_entries {
+        let next_e = &params.entries[idx + 1];
+        if next_e.compressed_size > 0 {
+            Some((next_e.data_offset, next_e.data_end_offset()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    state.emit_progress(
+        params,
+        idx,
+        entry,
+        entry.uncompressed_size,
+        false,
+        next_range,
+        on_progress,
+    );
+    Ok(())
+}
+
+#[cfg(feature = "rar")]
+fn process_rar_entries<F: FnMut(ExtractionProgress)>(
+    session: RarArchiveSession,
+    mut puncher: Option<ArchiveHolePuncher>,
+    tracker: &mut StateTracker,
+    params: RarProcessParams<'_>,
+    mut on_progress: F,
+) -> Result<ExtractionSummary, ExtractionError> {
+    let mut state = RarRunState {
+        current_extracted_bytes: params.already_extracted_bytes,
+        current_reclaimed_bytes: 0,
+        peak_disk_footprint: params
+            .initial_archive_phys
+            .saturating_add(params.already_extracted_bytes),
+        baseline_free_bytes: params.initial_dest_free_bytes,
+        min_free_observed: params.initial_dest_free_bytes,
+        extracted_files: 0,
+        skipped_files: 0,
+        created_directories: 0,
+        crc_failures: 0,
+        total_uncompressed_bytes: 0,
+        sparse_bytes_saved: 0,
+        warned_reclamation_unsupported: false,
+        all_reclaimed_ranges: params.initial_reclaimed_ranges.clone(),
+    };
+
+    let total_entries = params.entries.len();
+    let mut active: Option<ActiveRarEntry> = None;
+    let mut fatal_error: Option<(Option<usize>, ExtractionError)> = None;
+
+    let pass_res = session.extract_pass(|idx, _name| {
+        if let Some(prev) = active.take() {
+            let prev_idx = prev.idx();
+            if let Err(err) = finalize_active_rar_entry(
+                prev,
+                &params,
+                &mut state,
+                tracker,
+                &mut puncher,
+                &mut on_progress,
+            ) {
+                fatal_error = Some((Some(prev_idx), err));
+                return Ok(RarEntryDecision::Stop);
+            }
+        }
+
+        if let Some(ref cancel) = params.cancel_token {
+            if cancel.load(Ordering::Relaxed) {
+                fatal_error = Some((
+                    None,
+                    ExtractionError::Archive("Extraction cancelled by user".to_string()),
+                ));
+                return Ok(RarEntryDecision::Stop);
+            }
+        }
+
+        let Some(entry) = params.entries.get(idx) else {
+            fatal_error = Some((
+                None,
+                ExtractionError::Archive(format!(
+                    "RAR archive entry index {} out of bounds (expected {})",
+                    idx, total_entries
+                )),
+            ));
+            return Ok(RarEntryDecision::Stop);
+        };
+
+        if let Some(ref pause) = params.pause_token {
+            if pause.load(Ordering::Relaxed) {
+                let _ = tracker.flush();
+                let active_range = if entry.compressed_size > 0 {
+                    Some((entry.data_offset, entry.data_end_offset()))
+                } else {
+                    None
+                };
+                state.emit_progress(&params, idx, entry, 0, true, active_range, &mut on_progress);
+                while pause.load(Ordering::Relaxed) {
+                    if let Some(ref cancel) = params.cancel_token {
+                        if cancel.load(Ordering::Relaxed) {
+                            fatal_error = Some((
+                                None,
+                                ExtractionError::Archive(
+                                    "Extraction cancelled by user".to_string(),
+                                ),
+                            ));
+                            return Ok(RarEntryDecision::Stop);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+
+        if params.collision_policy != CollisionPolicy::Overwrite
+            && params.collision_policy != CollisionPolicy::Rename
+        {
+            if let Some(record) = tracker.manifest.entries.get(&entry.name) {
+                if matches!(record.state, EntryState::Verified | EntryState::Reclaimed) {
+                    if params.verbose && !params.quiet {
+                        println!(
+                            "[{}/{}] (Verified) Skipping: {}",
+                            idx + 1,
+                            total_entries,
+                            entry.name
+                        );
+                    }
+                    if !entry.is_dir {
+                        state.extracted_files += 1;
+                        state.total_uncompressed_bytes += entry.uncompressed_size;
+                    } else {
+                        state.created_directories += 1;
+                    }
+                    return Ok(RarEntryDecision::Skip);
+                } else if matches!(record.state, EntryState::Skipped) {
+                    state.skipped_files += 1;
+                    return Ok(RarEntryDecision::Skip);
+                }
+            }
+        }
+
+        if params.verbose && !params.quiet {
+            println!("[{}/{}] Extracting: {}", idx + 1, total_entries, entry.name);
+        }
+
+        if let Err(err) = check_disk_space_guardrails(
+            params.destination,
+            Some(params.archive_path),
+            params.min_free_bytes,
+            params.max_disk_overhead,
+            params.initial_dest_free_bytes,
+            params.initial_archive_free_bytes,
+        ) {
+            fatal_error = Some((Some(idx), err));
+            return Ok(RarEntryDecision::Stop);
+        }
+
+        tracker.set_entry_extracting(&entry.name);
+
+        let remaining_total_bytes = params
+            .max_total_size
+            .map(|max_t| max_t.saturating_sub(state.total_uncompressed_bytes));
+
+        let limits = EntrySinkLimits {
+            max_compression_ratio: params.max_compression_ratio,
+            max_file_size: params.max_file_size,
+            remaining_total_bytes,
+            enable_sparse: params.enable_sparse,
+            free_check_path: params.destination.to_path_buf(),
+            archive_free_check_path: Some(params.archive_path.to_path_buf()),
+            min_free_bytes: params.min_free_bytes,
+            max_disk_overhead: params.max_disk_overhead,
+            initial_free_bytes: params.initial_dest_free_bytes,
+            initial_archive_free_bytes: params.initial_archive_free_bytes,
+            cancel_token: params.cancel_token.clone(),
+            pause_token: params.pause_token.clone(),
+        };
+
+        match prepare_safe_entry(entry, params.destination, params.collision_policy, limits) {
+            Ok(PreparedEntry::Directory { path }) => {
+                tracker.set_entry_extracted(&entry.name);
+                if let Err(e) = tracker.set_entry_verified_and_reclaimed(&entry.name, path, false) {
+                    fatal_error = Some((Some(idx), ExtractionError::Archive(e.to_string())));
+                    return Ok(RarEntryDecision::Stop);
+                }
+                state.created_directories += 1;
+                state.emit_progress(&params, idx, entry, 0, false, None, &mut on_progress);
+                Ok(RarEntryDecision::Skip)
+            }
+            Ok(PreparedEntry::Skipped { path }) => {
+                if let Err(e) = tracker.set_entry_skipped(&entry.name, path) {
+                    fatal_error = Some((Some(idx), ExtractionError::Archive(e.to_string())));
+                    return Ok(RarEntryDecision::Stop);
+                }
+                state.skipped_files += 1;
+                state.emit_progress(&params, idx, entry, 0, false, None, &mut on_progress);
+                Ok(RarEntryDecision::Skip)
+            }
+            Ok(PreparedEntry::Symlink { target_path }) => {
+                if let Some(ref target_str) = entry.symlink_target {
+                    // RAR5 redirection stores target directly in header metadata.
+                    match create_safe_symlink(
+                        params.destination,
+                        entry,
+                        target_path,
+                        target_str.as_bytes(),
+                    ) {
+                        Ok(created) => {
+                            tracker.set_entry_extracted(&entry.name);
+                            if let Err(e) = tracker.set_entry_verified_and_reclaimed(
+                                &entry.name,
+                                created,
+                                false,
+                            ) {
+                                fatal_error =
+                                    Some((Some(idx), ExtractionError::Archive(e.to_string())));
+                                return Ok(RarEntryDecision::Stop);
+                            }
+                            state.extracted_files += 1;
+                            state.total_uncompressed_bytes += entry.uncompressed_size;
+                            state.current_extracted_bytes += entry.uncompressed_size;
+                            state.emit_progress(
+                                &params,
+                                idx,
+                                entry,
+                                entry.uncompressed_size,
+                                false,
+                                None,
+                                &mut on_progress,
+                            );
+                            Ok(RarEntryDecision::Skip)
+                        }
+                        Err(err) => {
+                            fatal_error = Some((Some(idx), err));
+                            Ok(RarEntryDecision::Stop)
+                        }
+                    }
+                } else {
+                    // RAR4 symlink stores target bytes in entry payload.
+                    let (writer, handle) = BoundedSymlinkWriter::new(4096);
+                    active = Some(ActiveRarEntry::Symlink {
+                        idx,
+                        target_path,
+                        handle,
+                    });
+                    Ok(RarEntryDecision::Extract(Box::new(writer)))
+                }
+            }
+            Ok(PreparedEntry::File { sink, handle }) => {
+                active = Some(ActiveRarEntry::File { idx, handle });
+                Ok(RarEntryDecision::Extract(Box::new(sink)))
+            }
+            Err(err) => {
+                fatal_error = Some((Some(idx), err));
+                Ok(RarEntryDecision::Stop)
+            }
+        }
+    });
+
+    // If our callback stopped the pass with a specific error, clean up any temp file and return it.
+    if let Some((failed_idx_opt, err)) = fatal_error.take() {
+        if let Some(leftover) = active.take() {
+            let _ = leftover.cleanup_on_error();
+        }
+        if matches!(err, ExtractionError::CrcMismatch { .. }) {
+            state.crc_failures += 1;
+        }
+        if let Some(failed_idx) = failed_idx_opt {
+            if let Some(entry) = params.entries.get(failed_idx) {
+                if let Err(persist_err) = tracker.set_entry_failed(&entry.name, err.to_string()) {
+                    eprintln!(
+                        "Warning: failed to persist FAILED state for '{}': {}",
+                        entry.name, persist_err
+                    );
+                }
+                if state.crc_failures > 0 {
+                    state.emit_progress(&params, failed_idx, entry, 0, false, None, &mut on_progress);
+                }
+            }
+        }
+        let _ = tracker.flush();
+        return Err(err);
+    }
+
+    match pass_res {
+        Ok(RarPassOutcome::Complete) => {
+            if let Some(last) = active.take() {
+                let last_idx = last.idx();
+                if let Err(err) = finalize_active_rar_entry(
+                    last,
+                    &params,
+                    &mut state,
+                    tracker,
+                    &mut puncher,
+                    &mut on_progress,
+                ) {
+                    if matches!(err, ExtractionError::CrcMismatch { .. }) {
+                        state.crc_failures += 1;
+                    }
+                    if let Some(entry) = params.entries.get(last_idx) {
+                        if let Err(persist_err) =
+                            tracker.set_entry_failed(&entry.name, err.to_string())
+                        {
+                            eprintln!(
+                                "Warning: failed to persist FAILED state for '{}': {}",
+                                entry.name, persist_err
+                            );
+                        }
+                        if state.crc_failures > 0 {
+                            state.emit_progress(
+                                &params,
+                                last_idx,
+                                entry,
+                                0,
+                                false,
+                                None,
+                                &mut on_progress,
+                            );
+                        }
+                    }
+                    let _ = tracker.flush();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(RarPassOutcome::Stopped) => {
+            if let Some(leftover) = active.take() {
+                let _ = leftover.cleanup_on_error();
+            }
+            let _ = tracker.flush();
+            return Err(ExtractionError::Archive(
+                "RAR extraction stopped before completion".to_string(),
+            ));
+        }
+        Err(rars_err) => {
+            let mut failed_idx_opt = None;
+            let mut sink_err = None;
+            if let Some(leftover) = active.take() {
+                failed_idx_opt = Some(leftover.idx());
+                sink_err = leftover.cleanup_on_error();
+            }
+            let err = sink_err.unwrap_or_else(|| {
+                ExtractionError::Archive(format!("RAR extraction failed: {}", rars_err))
+            });
+            if matches!(err, ExtractionError::CrcMismatch { .. })
+                || err.to_string().to_ascii_lowercase().contains("crc")
+            {
+                state.crc_failures += 1;
+            }
+            if let Some(failed_idx) = failed_idx_opt {
+                if let Some(entry) = params.entries.get(failed_idx) {
+                    if let Err(persist_err) = tracker.set_entry_failed(&entry.name, err.to_string())
+                    {
+                        eprintln!(
+                            "Warning: failed to persist FAILED state for '{}': {}",
+                            entry.name, persist_err
+                        );
+                    }
+                    if state.crc_failures > 0 {
+                        state.emit_progress(
+                            &params,
+                            failed_idx,
+                            entry,
+                            0,
+                            false,
+                            None,
+                            &mut on_progress,
+                        );
+                    }
+                }
+            }
+            let _ = tracker.flush();
+            return Err(err);
+        }
+    }
+
+    tracker
+        .flush()
+        .map_err(|e| ExtractionError::Archive(e.to_string()))?;
+
+    let duration = params.start_time.elapsed();
+    let secs = duration.as_secs_f64();
+    let newly_extracted = state
+        .current_extracted_bytes
+        .saturating_sub(params.already_extracted_bytes);
+    let throughput_mb_per_sec = if secs > 0.0 {
+        (newly_extracted as f64 / 1_048_576.0) / secs
+    } else {
+        0.0
+    };
+    let reclaimed_archive_bytes = params.already_reclaimed_bytes
+        + puncher
+            .as_ref()
+            .map(|p| p.total_reclaimed_bytes())
+            .unwrap_or(0);
+    let final_free_bytes = get_free_disk_bytes(params.destination).ok();
+    if let Some(f) = final_free_bytes {
+        state.record_free(f);
+    }
+    let peak_net_overhead_bytes = match (state.baseline_free_bytes, state.min_free_observed) {
+        (Some(base), Some(min_f)) => Some(base.saturating_sub(min_f)),
+        _ => None,
+    };
+    let mut archive_deleted = false;
+    let mut diagnostic_hint = if secs >= 30.0 && throughput_mb_per_sec < 80.0 {
+        Some(format!(
+            "Average throughput was {:.1} MB/s over {:.0}s (likely I/O-bound).",
+            throughput_mb_per_sec, secs
+        ))
+    } else {
+        None
+    };
+
+    if params.delete_archive_after_verify {
+        if state.skipped_files > 0 {
+            let msg = format!(
+                "Archive was NOT deleted because {} entries were skipped.",
+                state.skipped_files
+            );
+            diagnostic_hint = Some(match diagnostic_hint {
+                Some(prev) => format!("{} {}", prev, msg),
+                None => msg,
+            });
+        } else {
+            let failures = tracker.verify_extracted_output();
+            if !failures.is_empty() {
+                return Err(ExtractionError::Archive(format!(
+                    "Post-extraction verification failed ({} failure(s)); source archive was NOT deleted.",
+                    failures.len()
+                )));
+            }
+            drop(puncher);
+            drop(session);
+            let volumes_to_delete: Vec<PathBuf> = if params.volumes.is_empty() {
+                vec![params.archive_path.to_path_buf()]
+            } else {
+                params.volumes.to_vec()
+            };
+            for vol in &volumes_to_delete {
+                if vol.exists() {
+                    std::fs::remove_file(vol).map_err(|e| ExtractionError::Io {
+                        entry: vol.to_string_lossy().to_string(),
+                        source: e,
+                    })?;
+                }
+            }
+            archive_deleted = true;
+        }
+    }
+
+    let final_archive_physical_bytes = if archive_deleted {
+        Some(0)
+    } else if !params.volumes.is_empty() {
+        let mut total_phys = 0u64;
+        let mut any_ok = false;
+        for vol in params.volumes {
+            if let Ok(b) = get_physical_allocated_bytes(vol) {
+                total_phys = total_phys.saturating_add(b);
+                any_ok = true;
+            }
+        }
+        any_ok.then_some(total_phys)
+    } else {
+        get_physical_allocated_bytes(params.archive_path).ok()
+    };
+
+    Ok(ExtractionSummary {
+        job_id: tracker.manifest.job_id.clone(),
+        archive_path: params.archive_path.to_path_buf(),
+        destination: params.destination.to_path_buf(),
+        manifest_path: params.manifest_path.to_path_buf(),
+        total_entries,
+        extracted_files: state.extracted_files,
+        skipped_files: state.skipped_files,
+        created_directories: state.created_directories,
+        total_uncompressed_bytes: state.total_uncompressed_bytes,
+        sparse_bytes_saved: state.sparse_bytes_saved,
+        reclaimed_archive_bytes,
+        peak_disk_footprint_bytes: state.peak_disk_footprint,
+        throughput_mb_per_sec,
+        duration,
+        baseline_free_bytes: state.baseline_free_bytes,
+        min_free_bytes_observed: state.min_free_observed,
+        final_free_bytes,
+        peak_net_overhead_bytes,
+        final_archive_physical_bytes,
+        elapsed_secs: secs,
+        archive_deleted,
+        diagnostic_hint,
+    })
+}
+
 impl ExtractionEngine {
     /// Extracts an archive to the destination directory with persistent manifest state tracking.
     pub fn extract(
@@ -1093,46 +1962,55 @@ impl ExtractionEngine {
         let start_time = Instant::now();
         let _sleep_guard = SleepGuard::acquire(!options.allow_sleep);
 
-        // 1. Inspect archive headers and resolve data offsets
-        let inspection = ZipInspector::inspect(archive_path)
-            .map_err(|e| ExtractionError::Archive(format!("Failed to inspect archive: {}", e)))?;
+        // 1. Inspect archive headers and resolve data offsets (format-dispatched ZIP/RAR4/RAR5)
+        let inspection = ArchiveInspector::inspect(archive_path).map_err(map_inspect_error)?;
 
-        // Security check: stream_reclaim requires reclaim_archive
-        if options.stream_reclaim && !options.reclaim_archive {
-            return Err(ExtractionError::Archive(
-                "--stream-reclaim requires --reclaim-archive to be enabled".to_string(),
-            ));
+        validate_extraction_preflight(
+            &inspection,
+            options.reclaim_archive,
+            options.stream_reclaim,
+            options.stream_reclaim,
+            options.max_entries,
+            options.max_total_size,
+        )?;
+
+        #[cfg(not(feature = "rar"))]
+        if inspection.format.is_rar() {
+            return Err(ExtractionError::RarFeatureDisabled);
         }
 
-        // Security check: Overlapping compressed data streams (e.g. Fifield non-linear zip bomb)
-        if options.reclaim_archive && inspection.has_overlapping_entries {
-            return Err(ExtractionError::Archive(
-                "Archive contains overlapping compressed data streams (e.g. Fifield non-linear zip bomb). In-place reclamation cannot be safely performed on overlapping entries.".to_string(),
-            ));
-        }
-
-        // Security check: Resource limits
-        if let Some(max_entries) = options.max_entries {
-            if inspection.total_entries > max_entries {
-                return Err(ExtractionError::ResourceLimitExceeded(format!(
-                    "Archive contains {} entries, exceeding configured limit of {}",
-                    inspection.total_entries, max_entries
-                )));
-            }
-        }
-
-        if let Some(max_total) = options.max_total_size {
-            if inspection.total_uncompressed_size > max_total {
-                return Err(ExtractionError::ResourceLimitExceeded(format!(
-                    "Total uncompressed archive size is {} bytes, exceeding configured limit of {} bytes",
-                    inspection.total_uncompressed_size, max_total
-                )));
-            }
-        }
-
-        // 2. Open archive for sequential streaming and separate RW handle for in-place reclamation
-        //    (independent handles ensure reader and background punch worker never share a file pointer).
-        let (archive_file, puncher) = if options.reclaim_archive {
+        // 2. Open archive handle(s) and optional separate RW handle for in-place reclamation
+        //    (independent handles ensure reader and puncher never share a file pointer).
+        let (zip_archive_file, puncher) = if inspection.format.is_rar() {
+            let puncher = if options.reclaim_archive {
+                check_reclaim_writable(archive_path).map_err(|e| {
+                    ExtractionError::Archive(format!(
+                        "Archive is not writable for in-place reclamation: {}",
+                        e
+                    ))
+                })?;
+                let puncher_file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(archive_path)
+                    .map_err(|e| {
+                        ExtractionError::Archive(format!(
+                            "Failed to open archive for read/write reclamation: {}",
+                            e
+                        ))
+                    })?;
+                let punch_block_size = get_sparse_granularity(archive_path);
+                Some(ArchiveHolePuncher::with_block_size(
+                    puncher_file,
+                    inspection.file_size,
+                    inspection.central_directory_offset,
+                    punch_block_size,
+                ))
+            } else {
+                None
+            };
+            (None, puncher)
+        } else if options.reclaim_archive {
             check_reclaim_writable(archive_path).map_err(|e| {
                 ExtractionError::Archive(format!(
                     "Archive is not writable for in-place reclamation: {}",
@@ -1162,12 +2040,12 @@ impl ExtractionEngine {
                 inspection.central_directory_offset,
                 punch_block_size,
             );
-            (file, Some(puncher))
+            (Some(file), Some(puncher))
         } else {
             let file = open_sequential_read(archive_path).map_err(|e| {
                 ExtractionError::Archive(format!("Failed to open archive for extraction: {}", e))
             })?;
-            (file, None)
+            (Some(file), None)
         };
 
         // 3. Ensure destination directory exists and canonicalize (P1-04)
@@ -1236,8 +2114,16 @@ impl ExtractionEngine {
             StateTracker::new(manifest, manifest_path.clone())
         };
 
-        let initial_archive_phys =
-            get_physical_allocated_bytes(archive_path).unwrap_or(inspection.file_size);
+        let initial_archive_phys = if inspection.is_multi_volume && !inspection.volumes.is_empty() {
+            inspection
+                .volumes
+                .iter()
+                .map(|v| get_physical_allocated_bytes(v).unwrap_or(0))
+                .fold(0u64, |acc, b| acc.saturating_add(b))
+                .max(inspection.file_size.min(1))
+        } else {
+            get_physical_allocated_bytes(archive_path).unwrap_or(inspection.file_size)
+        };
         let (initial_dest_free_bytes, initial_archive_free_bytes) =
             if options.max_disk_overhead.is_some() {
                 let d = get_free_disk_bytes(&destination).map_err(|e| {
@@ -1268,6 +2154,50 @@ impl ExtractionEngine {
                 )
             };
 
+        if inspection.format.is_rar() {
+            #[cfg(feature = "rar")]
+            {
+                let session = RarExtractor::open(archive_path, None).map_err(map_inspect_error)?;
+                let rar_params = RarProcessParams {
+                    archive_path,
+                    volumes: &inspection.volumes,
+                    destination: &destination,
+                    manifest_path: &manifest_path,
+                    entries: &inspection.entries,
+                    total_uncompressed_archive_size: inspection.total_uncompressed_size,
+                    total_compressed_archive_size: inspection.total_compressed_size,
+                    collision_policy: options.collision_policy,
+                    enable_sparse: options.enable_sparse,
+                    max_compression_ratio: options.max_compression_ratio,
+                    max_file_size: options.max_file_size,
+                    max_total_size: options.max_total_size,
+                    verbose: options.verbose,
+                    quiet: options.quiet,
+                    start_time,
+                    initial_archive_phys,
+                    already_extracted_bytes: 0,
+                    already_reclaimed_bytes: 0,
+                    delete_archive_after_verify: options.delete_archive_after_verify,
+                    min_free_bytes: options.min_free_bytes,
+                    max_disk_overhead: options.max_disk_overhead,
+                    initial_dest_free_bytes,
+                    initial_archive_free_bytes,
+                    archive_file_size: inspection.file_size,
+                    central_directory_offset: inspection.central_directory_offset,
+                    central_directory_size: inspection.central_directory_size,
+                    initial_reclaimed_ranges: Vec::new(),
+                    cancel_token,
+                    pause_token,
+                };
+                return process_rar_entries(session, puncher, &mut tracker, rar_params, on_progress);
+            }
+            #[cfg(not(feature = "rar"))]
+            {
+                return Err(ExtractionError::RarFeatureDisabled);
+            }
+        }
+
+        let archive_file = zip_archive_file.expect("ZIP archive file handle opened");
         let ordered_entries = sort_entries_by_order(&inspection.entries, options.entry_order);
         let params = ProcessEntriesParams {
             archive_path,
@@ -1417,50 +2347,30 @@ impl ExtractionEngine {
         // 7. Inspect archive for entry metadata (reuse cached inspection if available)
         let inspection = match maybe_inspection {
             Some(insp) => insp,
-            None => ZipInspector::inspect(&archive_path).map_err(|e| {
-                ExtractionError::Archive(format!("Failed to inspect archive: {}", e))
-            })?,
+            None => ArchiveInspector::inspect(&archive_path).map_err(map_inspect_error)?,
         };
 
-        // Security check: stream_reclaim requires reclaim_archive
-        if options.stream_reclaim && !options.reclaim_archive {
-            return Err(ExtractionError::Archive(
-                "--stream-reclaim requires --reclaim-archive to be enabled".to_string(),
-            ));
-        }
-
-        // Security check: Overlapping compressed data streams (e.g. Fifield non-linear zip bomb)
-        if options.reclaim_archive && inspection.has_overlapping_entries {
-            return Err(ExtractionError::Archive(
-                "Archive contains overlapping compressed data streams (e.g. Fifield non-linear zip bomb). In-place reclamation cannot be safely performed on overlapping entries.".to_string(),
-            ));
-        }
-
-        // Security check: Resource limits
-        if let Some(max_entries) = options.max_entries {
-            if inspection.total_entries > max_entries {
-                return Err(ExtractionError::ResourceLimitExceeded(format!(
-                    "Archive contains {} entries, exceeding configured limit of {}",
-                    inspection.total_entries, max_entries
-                )));
-            }
-        }
-
-        if let Some(max_total) = options.max_total_size {
-            if inspection.total_uncompressed_size > max_total {
-                return Err(ExtractionError::ResourceLimitExceeded(format!(
-                    "Total uncompressed archive size is {} bytes, exceeding configured limit of {} bytes",
-                    inspection.total_uncompressed_size, max_total
-                )));
-            }
-        }
-
-        // 8. Open archive for streaming decompression and optional in-place reclamation
         let effective_stream_reclaim = if options.reclaim_archive {
             options.stream_reclaim || tracker.manifest.stream_reclaim.unwrap_or(false)
         } else {
             false
         };
+
+        validate_extraction_preflight(
+            &inspection,
+            options.reclaim_archive,
+            options.stream_reclaim,
+            effective_stream_reclaim,
+            options.max_entries,
+            options.max_total_size,
+        )?;
+
+        #[cfg(not(feature = "rar"))]
+        if inspection.format.is_rar() {
+            return Err(ExtractionError::RarFeatureDisabled);
+        }
+
+        // 8. Open archive for streaming decompression and optional in-place reclamation
         let effective_min_free_bytes = options.min_free_bytes.or(tracker.manifest.min_free_bytes);
         let effective_max_disk_overhead = options
             .max_disk_overhead
@@ -1475,7 +2385,36 @@ impl ExtractionEngine {
                     .unwrap_or(DEFAULT_STREAM_RECLAIM_INTERVAL_BYTES)
             };
 
-        let (archive_file, puncher) = if options.reclaim_archive {
+        let (zip_archive_file, puncher) = if inspection.format.is_rar() {
+            let puncher = if options.reclaim_archive {
+                check_reclaim_writable(&archive_path).map_err(|e| {
+                    ExtractionError::Archive(format!(
+                        "Archive is not writable for in-place reclamation on resume: {}",
+                        e
+                    ))
+                })?;
+                let puncher_file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&archive_path)
+                    .map_err(|e| {
+                        ExtractionError::Archive(format!(
+                            "Failed to open archive for read/write reclamation on resume: {}",
+                            e
+                        ))
+                    })?;
+                let punch_block_size = get_sparse_granularity(&archive_path);
+                Some(ArchiveHolePuncher::with_block_size(
+                    puncher_file,
+                    inspection.file_size,
+                    inspection.central_directory_offset,
+                    punch_block_size,
+                ))
+            } else {
+                None
+            };
+            (None, puncher)
+        } else if options.reclaim_archive {
             check_reclaim_writable(&archive_path).map_err(|e| {
                 ExtractionError::Archive(format!(
                     "Archive is not writable for in-place reclamation on resume: {}",
@@ -1505,17 +2444,25 @@ impl ExtractionEngine {
                 inspection.central_directory_offset,
                 punch_block_size,
             );
-            (file, Some(puncher))
+            (Some(file), Some(puncher))
         } else {
             let file = open_sequential_read(&archive_path).map_err(|e| {
                 ExtractionError::Archive(format!("Failed to open archive for resume: {}", e))
             })?;
-            (file, None)
+            (Some(file), None)
         };
 
         let collision_policy = options.collision_policy.unwrap_or(CollisionPolicy::Fail);
-        let initial_archive_phys =
-            get_physical_allocated_bytes(&archive_path).unwrap_or(inspection.file_size);
+        let initial_archive_phys = if inspection.is_multi_volume && !inspection.volumes.is_empty() {
+            inspection
+                .volumes
+                .iter()
+                .map(|v| get_physical_allocated_bytes(v).unwrap_or(0))
+                .fold(0u64, |acc, b| acc.saturating_add(b))
+                .max(inspection.file_size.min(1))
+        } else {
+            get_physical_allocated_bytes(&archive_path).unwrap_or(inspection.file_size)
+        };
         let (initial_dest_free_bytes, initial_archive_free_bytes) =
             if effective_max_disk_overhead.is_some() {
                 let d = get_free_disk_bytes(&destination).map_err(|e| {
@@ -1580,6 +2527,50 @@ impl ExtractionEngine {
             }
         }
 
+        if inspection.format.is_rar() {
+            #[cfg(feature = "rar")]
+            {
+                let session = RarExtractor::open(&archive_path, None).map_err(map_inspect_error)?;
+                let rar_params = RarProcessParams {
+                    archive_path: &archive_path,
+                    volumes: &inspection.volumes,
+                    destination: &destination,
+                    manifest_path: &manifest_path,
+                    entries: &inspection.entries,
+                    total_uncompressed_archive_size: inspection.total_uncompressed_size,
+                    total_compressed_archive_size: inspection.total_compressed_size,
+                    collision_policy,
+                    enable_sparse: options.enable_sparse,
+                    max_compression_ratio: options.max_compression_ratio,
+                    max_file_size: options.max_file_size,
+                    max_total_size: options.max_total_size,
+                    verbose: options.verbose,
+                    quiet: options.quiet,
+                    start_time,
+                    initial_archive_phys,
+                    already_extracted_bytes,
+                    already_reclaimed_bytes,
+                    delete_archive_after_verify: options.delete_archive_after_verify,
+                    min_free_bytes: effective_min_free_bytes,
+                    max_disk_overhead: effective_max_disk_overhead,
+                    initial_dest_free_bytes,
+                    initial_archive_free_bytes,
+                    archive_file_size: inspection.file_size,
+                    central_directory_offset: inspection.central_directory_offset,
+                    central_directory_size: inspection.central_directory_size,
+                    initial_reclaimed_ranges,
+                    cancel_token,
+                    pause_token,
+                };
+                return process_rar_entries(session, puncher, &mut tracker, rar_params, on_progress);
+            }
+            #[cfg(not(feature = "rar"))]
+            {
+                return Err(ExtractionError::RarFeatureDisabled);
+            }
+        }
+
+        let archive_file = zip_archive_file.expect("ZIP archive file handle opened");
         let ordered_entries = sort_entries_by_order(&inspection.entries, options.entry_order);
         let params = ProcessEntriesParams {
             archive_path: &archive_path,
@@ -1836,7 +2827,7 @@ mod tests {
         );
 
         // Verify Central Directory / EOCD remain 100% readable after mid-entry reclamation
-        let re_inspected = ZipInspector::inspect(&zip_path).unwrap();
+        let re_inspected = crate::archive::ZipInspector::inspect(&zip_path).unwrap();
         assert_eq!(re_inspected.total_entries, 2);
     }
 
@@ -2035,7 +3026,7 @@ mod tests {
             ],
         );
 
-        let insp = ZipInspector::inspect(&zip_path).unwrap();
+        let insp = crate::archive::ZipInspector::inspect(&zip_path).unwrap();
         let by_offset = sort_entries_by_order(&insp.entries, EntryOrder::Offset);
         assert_eq!(by_offset[0].name, "a_large_comp.bin");
 
@@ -2067,7 +3058,249 @@ mod tests {
             stored_med
         );
         assert_eq!(std::fs::read(dest.join("c_tiny.txt")).unwrap(), tiny);
-        let re = ZipInspector::inspect(&zip_path).unwrap();
+        let re = crate::archive::ZipInspector::inspect(&zip_path).unwrap();
         assert_eq!(re.total_entries, 3);
+    }
+
+    #[cfg(feature = "rar")]
+    fn has_rar_cli() -> bool {
+        std::process::Command::new("rar")
+            .arg("-?")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(feature = "rar")]
+    fn run_rar(cwd: &Path, args: &[&str]) {
+        let out = std::process::Command::new("rar")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("failed to run rar CLI");
+        assert!(
+            out.status.success(),
+            "rar {:?} failed:\nstdout: {}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(feature = "rar")]
+    #[test]
+    fn test_rar_rejects_reclaim_on_solid_multivolume_encrypted_and_stream_reclaim() {
+        if !has_rar_cli() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let data_a: Vec<u8> = (0usize..128 * 1024).map(|i| ((i.wrapping_mul(17)) % 251) as u8).collect();
+        let data_b: Vec<u8> = b"second-rar-payload-".repeat(4096);
+        std::fs::write(dir.path().join("a.bin"), &data_a).unwrap();
+        std::fs::write(dir.path().join("b.txt"), &data_b).unwrap();
+
+        // 1. Solid RAR5: rejects --reclaim-archive and --stream-reclaim before creating dest
+        let solid_path = dir.path().join("solid.rar");
+        run_rar(dir.path(), &["a", "-ma5", "-s", "-m3", "solid.rar", "a.bin", "b.txt"]);
+        let solid_dest = dir.path().join("dest_solid_rec");
+        let err = ExtractionEngine::extract(
+            &solid_path,
+            &ExtractionOptions {
+                destination: solid_dest.clone(),
+                reclaim_archive: true,
+                allow_sleep: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExtractionError::UnsupportedReclaim { .. }),
+            "expected UnsupportedReclaim for solid RAR, got {:?}",
+            err
+        );
+        assert!(!solid_dest.exists());
+
+        // Solid RAR5 extracts cleanly even if caller requests EntryOrder::BestRatio (forced to Offset)
+        let solid_ok_dest = dir.path().join("dest_solid_ok");
+        let summary = ExtractionEngine::extract(
+            &solid_path,
+            &ExtractionOptions {
+                destination: solid_ok_dest.clone(),
+                entry_order: EntryOrder::BestRatio,
+                allow_sleep: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.extracted_files, 2);
+        assert_eq!(std::fs::read(solid_ok_dest.join("a.bin")).unwrap(), data_a);
+        assert_eq!(std::fs::read(solid_ok_dest.join("b.txt")).unwrap(), data_b);
+        let manifest =
+            crate::state::manifest::ExtractionManifest::load(&summary.manifest_path).unwrap();
+        assert_eq!(
+            manifest.entries["a.bin"].blake3.as_deref(),
+            Some(blake3::hash(&data_a).to_hex().as_str())
+        );
+
+        // 2. Non-solid RAR5: rejects --stream-reclaim, allows entry-level --reclaim-archive
+        let nonsolid_path = dir.path().join("nonsolid.rar");
+        run_rar(dir.path(), &["a", "-ma5", "-s-", "-m0", "nonsolid.rar", "a.bin", "b.txt"]);
+        let stream_dest = dir.path().join("dest_stream");
+        let err = ExtractionEngine::extract(
+            &nonsolid_path,
+            &ExtractionOptions {
+                destination: stream_dest.clone(),
+                reclaim_archive: true,
+                stream_reclaim: true,
+                allow_sleep: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExtractionError::UnsupportedStreamReclaim { .. }),
+            "expected UnsupportedStreamReclaim for RAR, got {:?}",
+            err
+        );
+        assert!(!stream_dest.exists());
+
+        let initial_phys = get_physical_allocated_bytes(&nonsolid_path).unwrap();
+        let nonsolid_dest = dir.path().join("dest_nonsolid");
+        let rec_summary = ExtractionEngine::extract(
+            &nonsolid_path,
+            &ExtractionOptions {
+                destination: nonsolid_dest.clone(),
+                reclaim_archive: true,
+                allow_sleep: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec_summary.extracted_files, 2);
+        assert!(rec_summary.reclaimed_archive_bytes > 0);
+        assert_eq!(std::fs::read(nonsolid_dest.join("a.bin")).unwrap(), data_a);
+        assert_eq!(std::fs::read(nonsolid_dest.join("b.txt")).unwrap(), data_b);
+        let after_phys = get_physical_allocated_bytes(&nonsolid_path).unwrap();
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(
+            after_phys < initial_phys,
+            "expected physical bytes ({}) to shrink below initial ({})",
+            after_phys,
+            initial_phys
+        );
+        // Re-inspecting headers and resuming must succeed without touching already-verified files
+        let tracker = StateTracker::load_from_file(&rec_summary.manifest_path).unwrap();
+        assert!(tracker.verify_extracted_output().is_empty());
+        let resumed = ExtractionEngine::resume(
+            rec_summary.manifest_path.to_str().unwrap(),
+            &ResumeOptions {
+                reclaim_archive: true,
+                allow_sleep: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resumed.extracted_files, 2);
+
+        // 3. Multi-volume RAR5: rejects --reclaim-archive, deletes ALL volumes on delete_archive_after_verify
+        let mv_path = dir.path().join("mv.part1.rar");
+        run_rar(dir.path(), &["a", "-ma5", "-s-", "-m0", "-v60k", "mv.rar", "a.bin", "b.txt"]);
+        let mv_insp = ArchiveInspector::inspect(&mv_path).unwrap();
+        assert!(mv_insp.is_multi_volume && mv_insp.volumes.len() > 1);
+        let mv_rec_dest = dir.path().join("dest_mv_rec");
+        let err = ExtractionEngine::extract(
+            &mv_path,
+            &ExtractionOptions {
+                destination: mv_rec_dest.clone(),
+                reclaim_archive: true,
+                allow_sleep: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExtractionError::UnsupportedReclaim { .. }),
+            "expected UnsupportedReclaim for multi-volume RAR, got {:?}",
+            err
+        );
+        assert!(!mv_rec_dest.exists());
+
+        let mv_ok_dest = dir.path().join("dest_mv_ok");
+        let mv_sum = ExtractionEngine::extract(
+            &mv_path,
+            &ExtractionOptions {
+                destination: mv_ok_dest.clone(),
+                delete_archive_after_verify: true,
+                allow_sleep: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(mv_sum.archive_deleted);
+        for vol in &mv_insp.volumes {
+            assert!(!vol.exists(), "expected volume {:?} to be deleted", vol);
+        }
+        assert_eq!(std::fs::read(mv_ok_dest.join("a.bin")).unwrap(), data_a);
+        assert_eq!(std::fs::read(mv_ok_dest.join("b.txt")).unwrap(), data_b);
+
+        // 4. Encrypted entry (-p) RAR5: rejects cleanly before creating dest
+        let enc_p_path = dir.path().join("enc_p.rar");
+        run_rar(dir.path(), &["a", "-ma5", "-psecret", "enc_p.rar", "a.bin"]);
+        let enc_p_dest = dir.path().join("dest_enc_p");
+        let err = ExtractionEngine::extract(
+            &enc_p_path,
+            &ExtractionOptions {
+                destination: enc_p_dest.clone(),
+                reclaim_archive: true,
+                allow_sleep: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExtractionError::EncryptedEntry { .. }),
+            "expected EncryptedEntry for -p RAR, got {:?}",
+            err
+        );
+        assert!(!enc_p_dest.exists());
+
+        // 5. Encrypted header (-hp) RAR5: rejects cleanly with EncryptedHeaders
+        let enc_hp_path = dir.path().join("enc_hp.rar");
+        run_rar(dir.path(), &["a", "-ma5", "-hpsecret", "enc_hp.rar", "a.bin"]);
+        let enc_hp_dest = dir.path().join("dest_enc_hp");
+        let err = ExtractionEngine::extract(
+            &enc_hp_path,
+            &ExtractionOptions {
+                destination: enc_hp_dest.clone(),
+                reclaim_archive: true,
+                allow_sleep: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExtractionError::EncryptedHeaders { .. }),
+            "expected EncryptedHeaders for -hp RAR, got {:?}",
+            err
+        );
+        assert!(!enc_hp_dest.exists());
+    }
+
+    #[cfg(not(feature = "rar"))]
+    #[test]
+    fn test_rar_feature_disabled_returns_clear_error() {
+        let dir = TempDir::new().unwrap();
+        let fake_rar = dir.path().join("sample.rar");
+        std::fs::write(&fake_rar, crate::archive::RAR5_SIGNATURE).unwrap();
+        let err = ExtractionEngine::extract(
+            &fake_rar,
+            &ExtractionOptions {
+                destination: dir.path().join("out"),
+                allow_sleep: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExtractionError::RarFeatureDisabled));
     }
 }
