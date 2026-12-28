@@ -740,11 +740,33 @@ mod tests {
         );
         // Active & paused cells take priority over unread/reclaimed payloads.
         assert_eq!(
-            classify_cell(100, 200, 100, 1000, 900, &[], Some((150, 180)), false, false, false),
+            classify_cell(
+                100,
+                200,
+                100,
+                1000,
+                900,
+                &[],
+                Some((150, 180)),
+                false,
+                false,
+                false
+            ),
             CellState::Active
         );
         assert_eq!(
-            classify_cell(100, 200, 100, 1000, 900, &[], Some((150, 180)), false, true, false),
+            classify_cell(
+                100,
+                200,
+                100,
+                1000,
+                900,
+                &[],
+                Some((150, 180)),
+                false,
+                true,
+                false
+            ),
             CellState::PausedAt
         );
         // Reclaimed & partially reclaimed cells.

@@ -42,7 +42,10 @@ pub fn run_verify(
     let mut crc32_verified_entries = 0usize;
     let mut blake3_verified_entries = 0usize;
     for record in tracker.manifest.entries.values() {
-        if !record.is_dir && matches!(record.state, EntryState::Verified | EntryState::Reclaimed) {
+        if !record.is_dir
+            && !record.is_symlink
+            && matches!(record.state, EntryState::Verified | EntryState::Reclaimed)
+        {
             if record.has_crc32 {
                 crc32_verified_entries += 1;
             }

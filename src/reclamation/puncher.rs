@@ -279,7 +279,10 @@ impl ArchiveHolePuncher {
     /// entry header, and `entry.reclaim_ceiling_offset` is present and not exceeded.
     /// Delegates to [`Self::punch_range_bounded`] so interleaved RAR headers, quick-open
     /// (`QO`), recovery record (`RR`), and end blocks stay untouched.
-    pub fn punch_rar_entry(&mut self, entry: &ArchiveEntryMetadata) -> Result<u64, ReclamationError> {
+    pub fn punch_rar_entry(
+        &mut self,
+        entry: &ArchiveEntryMetadata,
+    ) -> Result<u64, ReclamationError> {
         let raw_end = entry.data_end_offset();
         if !entry.reclaimable
             || entry.is_dir
@@ -298,12 +301,13 @@ impl ArchiveHolePuncher {
             return Ok(0);
         }
 
-        let entry_end = entry.checked_data_end_offset().ok_or(
-            ReclamationError::SafetyBoundaryViolation {
-                start: entry.data_offset,
-                end: u64::MAX,
-            },
-        )?;
+        let entry_end =
+            entry
+                .checked_data_end_offset()
+                .ok_or(ReclamationError::SafetyBoundaryViolation {
+                    start: entry.data_offset,
+                    end: u64::MAX,
+                })?;
 
         if let Some(header_end) = entry.header_end_offset {
             if entry.data_offset < header_end {
@@ -314,12 +318,13 @@ impl ArchiveHolePuncher {
             }
         }
 
-        let ceiling = entry.reclaim_ceiling_offset.ok_or(
-            ReclamationError::SafetyBoundaryViolation {
-                start: entry.data_offset,
-                end: entry_end,
-            },
-        )?;
+        let ceiling =
+            entry
+                .reclaim_ceiling_offset
+                .ok_or(ReclamationError::SafetyBoundaryViolation {
+                    start: entry.data_offset,
+                    end: entry_end,
+                })?;
 
         if entry_end > ceiling || entry_end > self.central_directory_offset {
             return Err(ReclamationError::CentralDirectoryViolation { offset: entry_end });

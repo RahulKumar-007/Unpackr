@@ -885,9 +885,11 @@ pub fn render_fs_browser(
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Drop a ZIP or RAR archive onto this window or select one below")
-                            .font(Theme::ui_semibold(FS_14))
-                            .color(t.text),
+                        RichText::new(
+                            "Drop a ZIP or RAR archive onto this window or select one below",
+                        )
+                        .font(Theme::ui_semibold(FS_14))
+                        .color(t.text),
                     );
                     ui.label(
                         RichText::new(current_dir.display().to_string())
@@ -1300,7 +1302,8 @@ mod tests {
                 ),
             ],
         );
-        let search_rows = build_archive_rows(&rar5, "", &HashSet::new(), "data", SortCol::Name, true);
+        let search_rows =
+            build_archive_rows(&rar5, "", &HashSet::new(), "data", SortCol::Name, true);
         assert_eq!(search_rows.len(), 1);
         assert_eq!(search_rows[0].path, "assets/data.bin");
         assert_eq!(search_rows[0].codec, "RAR5-m5");

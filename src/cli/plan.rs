@@ -786,11 +786,7 @@ pub fn run_plan(
     }
     println!(
         "Reclaim Support:      entry={}, stream={}",
-        if plan.reclaim_supported {
-            "Yes"
-        } else {
-            "No"
-        },
+        if plan.reclaim_supported { "Yes" } else { "No" },
         if plan.stream_reclaim_supported {
             "Yes"
         } else {
@@ -1080,7 +1076,6 @@ mod tests {
     }
 
     fn make_synthetic_entry(
-        index: usize,
         name: &str,
         method: CompressionMethod,
         compressed_size: u64,
@@ -1090,7 +1085,7 @@ mod tests {
         reclaim_ceiling_offset: Option<u64>,
     ) -> crate::archive::ArchiveEntryMetadata {
         crate::archive::ArchiveEntryMetadata {
-            index,
+            index: 0,
             name: name.to_string(),
             compressed_size,
             uncompressed_size,
@@ -1118,9 +1113,8 @@ mod tests {
 
     #[test]
     fn test_plan_solid_rar_forbids_reclaim_and_reordering() {
-        let entries = vec![
+        let mut entries = vec![
             make_synthetic_entry(
-                0,
                 "a_big_comp.bin",
                 CompressionMethod::from_rar5_method(3),
                 128 * 1024,
@@ -1130,7 +1124,6 @@ mod tests {
                 None,
             ),
             make_synthetic_entry(
-                1,
                 "b_small.bin",
                 CompressionMethod::from_rar5_method(3),
                 256 * 1024,
@@ -1140,6 +1133,9 @@ mod tests {
                 None,
             ),
         ];
+        for (i, e) in entries.iter_mut().enumerate() {
+            e.index = i;
+        }
         let total = 768 * 1024;
         let insp = ArchiveInspection {
             path: PathBuf::from("solid.rar"),
@@ -1217,9 +1213,8 @@ mod tests {
 
     #[test]
     fn test_plan_nonsolid_rar_respects_reclaimable_and_no_stream_reclaim() {
-        let entries = vec![
+        let mut entries = vec![
             make_synthetic_entry(
-                0,
                 "first.bin",
                 CompressionMethod::from_rar5_method(3),
                 512 * 1024,
@@ -1229,7 +1224,6 @@ mod tests {
                 Some(4096 + 512 * 1024),
             ),
             make_synthetic_entry(
-                1,
                 "second_non_reclaim.bin",
                 CompressionMethod::Stored,
                 256 * 1024,
@@ -1239,7 +1233,6 @@ mod tests {
                 Some(600 * 1024 + 256 * 1024),
             ),
             make_synthetic_entry(
-                2,
                 "third.bin",
                 CompressionMethod::from_rar5_method(3),
                 256 * 1024,
@@ -1249,6 +1242,9 @@ mod tests {
                 Some(900 * 1024 + 128 * 1024),
             ),
         ];
+        for (i, e) in entries.iter_mut().enumerate() {
+            e.index = i;
+        }
         let insp = ArchiveInspection {
             path: PathBuf::from("nonsolid.rar"),
             file_size: 1_200 * 1024,

@@ -394,8 +394,7 @@ pub(crate) fn scan_rar5_blocks(path: &Path, sig_offset: u64) -> Result<ScannedLa
             ));
         }
 
-        let is_split =
-            (header_flags & (RAR5_HFL_SPLIT_BEFORE | RAR5_HFL_SPLIT_AFTER)) != 0;
+        let is_split = (header_flags & (RAR5_HFL_SPLIT_BEFORE | RAR5_HFL_SPLIT_AFTER)) != 0;
 
         match header_type {
             RAR5_HDR_CRYPT => {
@@ -542,9 +541,9 @@ pub(crate) fn scan_rar5_blocks(path: &Path, sig_offset: u64) -> Result<ScannedLa
         .or(end_block_offset)
         .unwrap_or(file_size);
 
-    let verified = saw_end || !file_blocks.is_empty();
+    let verified = saw_end;
     let reason = if !verified {
-        Some("RAR5 archive ended without a valid end block or file headers".to_string())
+        Some("RAR5 archive ended without a valid end block".to_string())
     } else if has_encrypted_headers {
         Some("Archive has encrypted headers (-hp)".to_string())
     } else {
@@ -624,7 +623,10 @@ pub(crate) fn scan_rar4_blocks(path: &Path, sig_offset: u64) -> Result<ScannedLa
         if head_size < 7 {
             return Ok(ScannedLayout::unverified(
                 file_size,
-                format!("Invalid RAR4 head_size {} at offset {}", head_size, block_start),
+                format!(
+                    "Invalid RAR4 head_size {} at offset {}",
+                    head_size, block_start
+                ),
             ));
         }
         let header_end = match block_start.checked_add(head_size) {
@@ -657,12 +659,18 @@ pub(crate) fn scan_rar4_blocks(path: &Path, sig_offset: u64) -> Result<ScannedLa
         }
 
         let has_add_size = (head_flags & RAR4_LONG_BLOCK) != 0
-            || matches!(head_type, RAR4_HDR_FILE | RAR4_HDR_NEWSUB | RAR4_HDR_PROTECT | RAR4_HDR_SUB);
+            || matches!(
+                head_type,
+                RAR4_HDR_FILE | RAR4_HDR_NEWSUB | RAR4_HDR_PROTECT | RAR4_HDR_SUB
+            );
         let mut data_size = if has_add_size {
             if rest.len() < 4 {
                 return Ok(ScannedLayout::unverified(
                     file_size,
-                    format!("RAR4 block at offset {} missing add_size field", block_start),
+                    format!(
+                        "RAR4 block at offset {} missing add_size field",
+                        block_start
+                    ),
                 ));
             }
             u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as u64
@@ -721,7 +729,8 @@ pub(crate) fn scan_rar4_blocks(path: &Path, sig_offset: u64) -> Result<ScannedLa
             RAR4_HDR_FILE => {
                 let entry_solid = (head_flags & RAR4_LHD_SOLID) != 0;
                 let entry_encrypted = (head_flags & RAR4_LHD_PASSWORD) != 0;
-                let entry_split = (head_flags & (RAR4_LHD_SPLIT_BEFORE | RAR4_LHD_SPLIT_AFTER)) != 0;
+                let entry_split =
+                    (head_flags & (RAR4_LHD_SPLIT_BEFORE | RAR4_LHD_SPLIT_AFTER)) != 0;
                 if entry_solid {
                     is_solid = true;
                 }
@@ -763,9 +772,9 @@ pub(crate) fn scan_rar4_blocks(path: &Path, sig_offset: u64) -> Result<ScannedLa
         .or(end_block_offset)
         .unwrap_or(file_size);
 
-    let verified = saw_end || !file_blocks.is_empty();
+    let verified = saw_end;
     let reason = if !verified {
-        Some("RAR4 archive ended without a valid end block or file headers".to_string())
+        Some("RAR4 archive ended without a valid end block".to_string())
     } else {
         None
     };
@@ -869,8 +878,8 @@ impl RarInspector {
             .len();
 
         let opts = ArchiveReadOptions::with_optional_password(password);
-        let archive =
-            ArchiveReader::read_path_with_options(path, opts).map_err(|e| map_rars_open_error(e, path))?;
+        let archive = ArchiveReader::read_path_with_options(path, opts)
+            .map_err(|e| map_rars_open_error(e, path))?;
 
         let format = match archive.family() {
             ArchiveFamily::Rar15To40 => ArchiveFormat::Rar4,
@@ -900,42 +909,43 @@ impl RarInspector {
             compute_archive_identity(path)?
         };
 
+        type RarsMemberOffsets = Vec<(Option<u64>, std::ops::Range<u64>)>;
+
         let legacy_encoding = archive.detect_legacy_name_encoding();
         let mut all_volumes_total_size = file_size;
-        let (merged_members, rars_single_offsets): (
-            Vec<rars::ArchiveMember>,
-            Vec<(Option<u64>, std::ops::Range<u64>)>,
-        ) = if volumes.len() > 1 {
-            let mut vol_archives = Vec::with_capacity(volumes.len());
-            vol_archives.push(archive.clone());
-            for vol_path in &volumes[1..] {
-                all_volumes_total_size = all_volumes_total_size.saturating_add(
-                    std::fs::metadata(vol_path)
-                        .with_context(|| format!("Failed to stat RAR volume {:?}", vol_path))?
-                        .len(),
-                );
-                let vol_opts = ArchiveReadOptions::with_optional_password(password);
-                let vol_arch = ArchiveReader::read_path_with_options(vol_path, vol_opts)
-                    .map_err(|e| map_rars_open_error(e, vol_path))?;
-                vol_archives.push(vol_arch);
-            }
-            let merged = rars::volume_members(&vol_archives)
-                .map_err(|e| anyhow!("Failed to merge multi-volume RAR members: {}", e))?;
-            let dummy = vec![(None, 0..0); merged.len()];
-            (merged, dummy)
-        } else {
-            let refs: Vec<_> = archive.member_refs().collect();
-            let offs = refs
-                .iter()
-                .map(|m| (m.header_offset(), m.packed_range()))
-                .collect();
-            let owned = refs.into_iter().map(|m| m.to_owned()).collect();
-            (owned, offs)
-        };
+        let (merged_members, rars_single_offsets): (Vec<rars::ArchiveMember>, RarsMemberOffsets) =
+            if volumes.len() > 1 {
+                let mut vol_archives = Vec::with_capacity(volumes.len());
+                vol_archives.push(archive.clone());
+                for vol_path in &volumes[1..] {
+                    all_volumes_total_size = all_volumes_total_size.saturating_add(
+                        std::fs::metadata(vol_path)
+                            .with_context(|| format!("Failed to stat RAR volume {:?}", vol_path))?
+                            .len(),
+                    );
+                    let vol_opts = ArchiveReadOptions::with_optional_password(password);
+                    let vol_arch = ArchiveReader::read_path_with_options(vol_path, vol_opts)
+                        .map_err(|e| map_rars_open_error(e, vol_path))?;
+                    vol_archives.push(vol_arch);
+                }
+                let merged = rars::volume_members(&vol_archives)
+                    .map_err(|e| anyhow!("Failed to merge multi-volume RAR members: {}", e))?;
+                let dummy = vec![(None, 0..0); merged.len()];
+                (merged, dummy)
+            } else {
+                let refs: Vec<_> = archive.member_refs().collect();
+                let offs = refs
+                    .iter()
+                    .map(|m| (m.header_offset(), m.packed_range()))
+                    .collect();
+                let owned = refs.into_iter().map(|m| m.to_owned()).collect();
+                (owned, offs)
+            };
 
         let mut entries = Vec::with_capacity(merged_members.len());
         let mut any_solid = archive.has_solid_flag() || scan.is_solid;
         let mut any_encrypted = has_encrypted_headers || scan.has_encrypted_entries;
+        let mut any_split = false;
 
         let mut offsets_verified =
             !is_multi_volume && scan.verified && scan.file_blocks.len() == merged_members.len();
@@ -957,8 +967,11 @@ impl RarInspector {
                 .map(|cow| String::from_utf8_lossy(&cow).into_owned())
                 .unwrap_or_else(|_| member.meta.name_lossy());
 
-            let (external_attributes, unix_mode) =
-                normalize_attributes(member.meta.family, member.meta.host_os, member.meta.file_attr);
+            let (external_attributes, unix_mode) = normalize_attributes(
+                member.meta.family,
+                member.meta.host_os,
+                member.meta.file_attr,
+            );
 
             let (compression_method, blake2sp, symlink_target, is_redir_symlink) =
                 match &member.detail {
@@ -980,9 +993,10 @@ impl RarInspector {
                             _ => None,
                         };
                         let (target, redir_sym) = match redirection {
-                            Some(r) if r.is_supported() && matches!(r.redirection_type, 1 | 2) => {
-                                (Some(String::from_utf8_lossy(&r.target_name).into_owned()), true)
-                            }
+                            Some(r) if r.is_supported() && matches!(r.redirection_type, 1 | 2) => (
+                                Some(String::from_utf8_lossy(&r.target_name).into_owned()),
+                                true,
+                            ),
                             _ => (None, false),
                         };
                         (
@@ -997,8 +1011,8 @@ impl RarInspector {
                     }
                 };
 
-            let is_symlink = is_redir_symlink
-                || unix_mode.is_some_and(|m| (m & 0o170000) == 0o120000);
+            let is_symlink =
+                is_redir_symlink || unix_mode.is_some_and(|m| (m & 0o170000) == 0o120000);
             let is_dir = member.meta.is_directory;
             let is_encrypted = member.meta.is_encrypted;
             let is_solid_continuation = member.is_solid();
@@ -1010,11 +1024,20 @@ impl RarInspector {
             if is_encrypted {
                 any_encrypted = true;
             }
+            if is_split {
+                any_split = true;
+            }
 
             let crc_opt = member.crc32();
             let (crc32, has_crc32) = match crc_opt {
-                Some(c) => (c, true),
-                None => (0, false),
+                Some(c)
+                    if !(is_symlink
+                        && c == 0
+                        && (is_redir_symlink || member.meta.packed_size == 0)) =>
+                {
+                    (c, true)
+                }
+                _ => (0, false),
             };
 
             let (rars_hdr_off, rars_range) = &rars_single_offsets[idx];
@@ -1071,23 +1094,31 @@ impl RarInspector {
             });
         }
 
-        let has_overlapping_entries = ZipInspector::detect_overlapping_entries(&entries);
+        let has_overlapping_entries =
+            !is_multi_volume && ZipInspector::detect_overlapping_entries(&entries);
 
         let reclaim_blocked_reason = if has_encrypted_headers {
-            Some("RAR archive has encrypted headers (-hp); in-place reclamation is disabled".to_string())
+            Some(
+                "RAR archive has encrypted headers (-hp); in-place reclamation is disabled"
+                    .to_string(),
+            )
         } else if is_multi_volume {
             Some("Multi-volume RAR archives cannot be reclaimed in place".to_string())
+        } else if any_split {
+            Some("RAR archive contains split entries; in-place reclamation is disabled".to_string())
         } else if any_solid {
-            Some("Solid RAR archives cannot be reclaimed in place (shared LZ dictionary)".to_string())
+            Some(
+                "Solid RAR archives cannot be reclaimed in place (shared LZ dictionary)"
+                    .to_string(),
+            )
         } else if any_encrypted {
             Some("Encrypted RAR archives cannot be reclaimed in place".to_string())
         } else if has_overlapping_entries {
             Some("RAR archive contains overlapping entry payloads".to_string())
         } else if !offsets_verified {
-            Some(
-                offset_mismatch_reason
-                    .unwrap_or_else(|| "RAR payload offsets could not be independently verified".to_string()),
-            )
+            Some(offset_mismatch_reason.unwrap_or_else(|| {
+                "RAR payload offsets could not be independently verified".to_string()
+            }))
         } else {
             None
         };
@@ -1383,7 +1414,10 @@ impl RarArchiveSession {
             } else {
                 RarPassOutcome::Complete
             }),
-            Err(e) if stopped.load(Ordering::Relaxed) && matches!(e.root_cause(), RarsError::Cancelled) => {
+            Err(e)
+                if stopped.load(Ordering::Relaxed)
+                    && matches!(e.root_cause(), RarsError::Cancelled) =>
+            {
                 Ok(RarPassOutcome::Stopped)
             }
             Err(e) => Err(anyhow!("Multi-volume RAR extraction failed: {}", e)),
@@ -1419,7 +1453,11 @@ impl RarArchiveSession {
         })?;
 
         if !found {
-            bail!("RAR entry index {} out of range (total {})", entry_index, self.entry_count);
+            bail!(
+                "RAR entry index {} out of range (total {})",
+                entry_index,
+                self.entry_count
+            );
         }
 
         Ok(written.load(Ordering::Relaxed))
@@ -1489,8 +1527,7 @@ impl RarExtractor {
                 .map(|m| m.len())
                 .unwrap_or_else(|_| archive.member_refs().count())
         };
-        let is_solid = archive.has_solid_flag()
-            || archive.member_refs().any(|m| m.is_solid());
+        let is_solid = archive.has_solid_flag() || archive.member_refs().any(|m| m.is_solid());
         let legacy_encoding = archive.detect_legacy_name_encoding();
 
         Ok(RarArchiveSession {
@@ -1566,7 +1603,16 @@ mod tests {
         let archive_path = dir.path().join("nonsolid.rar");
         run_rar(
             dir.path(),
-            &["a", "-ma5", "-s-", "-m3", "nonsolid.rar", "a.bin", "b.txt", "sub"],
+            &[
+                "a",
+                "-ma5",
+                "-s-",
+                "-m3",
+                "nonsolid.rar",
+                "a.bin",
+                "b.txt",
+                "sub",
+            ],
         );
 
         let insp = RarInspector::inspect(&archive_path).unwrap();
@@ -1595,11 +1641,17 @@ mod tests {
         let entry_b = &insp.entries[idx_b];
         assert!(entry_a.reclaimable);
         assert!(entry_a.has_crc32);
-        assert_eq!(entry_b.compression_method, CompressionMethod::Unsupported(0x1503));
+        assert_eq!(
+            entry_b.compression_method,
+            CompressionMethod::Unsupported(0x1503)
+        );
         assert_eq!(entry_b.compression_method.as_str(), "RAR5-m3");
         assert!(entry_b.compression_method.is_supported_in_build());
         assert!(entry_a.unix_mode.is_some());
-        assert_eq!(entry_a.external_attributes >> 16, entry_a.unix_mode.unwrap());
+        assert_eq!(
+            entry_a.external_attributes >> 16,
+            entry_a.unix_mode.unwrap()
+        );
         assert!(entry_a.data_end_offset() <= entry_a.reclaim_ceiling_offset.unwrap());
         assert!(entry_a.data_end_offset() <= insp.central_directory_offset);
 
@@ -1610,7 +1662,9 @@ mod tests {
 
         // Extract a.bin and verify exact bytes
         let session = RarExtractor::open(&archive_path, None).unwrap();
-        let got_a = session.read_entry_bytes_bounded(idx_a, a_data.len() as u64 + 1).unwrap();
+        let got_a = session
+            .read_entry_bytes_bounded(idx_a, a_data.len() as u64 + 1)
+            .unwrap();
         assert_eq!(got_a, a_data);
 
         // Simulate entry-level hole punching by zeroing a.bin's exact payload range [data_offset, data_end)
@@ -1670,7 +1724,15 @@ mod tests {
         #[cfg(not(unix))]
         run_rar(
             dir.path(),
-            &["a", "-ma5", "-s-", "-m0", "-htb", "stored_b2.rar", "data.bin"],
+            &[
+                "a",
+                "-ma5",
+                "-s-",
+                "-m0",
+                "-htb",
+                "stored_b2.rar",
+                "data.bin",
+            ],
         );
 
         let insp = RarInspector::inspect(&archive_path).unwrap();
@@ -1759,7 +1821,14 @@ mod tests {
         let hp_path = dir.path().join("enc_headers.rar");
         run_rar(
             dir.path(),
-            &["a", "-ma5", "-s-", "-hpsecret", "enc_headers.rar", "secret.txt"],
+            &[
+                "a",
+                "-ma5",
+                "-s-",
+                "-hpsecret",
+                "enc_headers.rar",
+                "secret.txt",
+            ],
         );
         let no_pw_err = RarInspector::inspect(&hp_path).unwrap_err();
         assert!(
@@ -1886,6 +1955,12 @@ mod tests {
         assert_eq!(scan.reclaim_ceiling_offset, end_offset);
         assert_eq!(scan.end_block_offset, Some(end_offset));
 
+        // Truncating cleanly right before ENDARC (missing END block) must fail closed.
+        let trunc = &buf[..end_offset as usize];
+        std::fs::write(&path, trunc).unwrap();
+        let trunc_scan = scan_rar4_blocks(&path, 0).unwrap();
+        assert!(!trunc_scan.verified);
+
         // Corrupt the ENDARC CRC -> must fail closed.
         let mut bad = buf;
         let idx = end_offset as usize;
@@ -1906,11 +1981,24 @@ mod tests {
         let archive_path = dir.path().join("qo_rr.rar");
         run_rar(
             dir.path(),
-            &["a", "-ma5", "-s-", "-m0", "-qo+", "-rr5", "qo_rr.rar", "payload.bin"],
+            &[
+                "a",
+                "-ma5",
+                "-s-",
+                "-m0",
+                "-qo+",
+                "-rr5",
+                "qo_rr.rar",
+                "payload.bin",
+            ],
         );
 
         let insp = RarInspector::inspect(&archive_path).unwrap();
-        assert!(insp.reclaim_supported, "blocked: {:?}", insp.reclaim_blocked_reason);
+        assert!(
+            insp.reclaim_supported,
+            "blocked: {:?}",
+            insp.reclaim_blocked_reason
+        );
         let entry = &insp.entries[0];
         assert!(entry.reclaimable);
         assert!(insp.central_directory_offset < insp.file_size);
@@ -1931,7 +2019,10 @@ mod tests {
         }
         let after = RarInspector::inspect(&archive_path).unwrap();
         assert!(after.reclaim_supported);
-        assert_eq!(after.central_directory_offset, insp.central_directory_offset);
+        assert_eq!(
+            after.central_directory_offset,
+            insp.central_directory_offset
+        );
     }
 
     #[test]

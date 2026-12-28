@@ -1256,12 +1256,12 @@ impl RarRunState {
         &mut self,
         params: &RarProcessParams<'_>,
         idx: usize,
-        entry: &crate::archive::ArchiveEntryMetadata,
         current_entry_bytes: u64,
         is_paused: bool,
         active_range: Option<(u64, u64)>,
         on_progress: &mut F,
     ) {
+        let entry = &params.entries[idx];
         let elapsed_secs = params.start_time.elapsed().as_secs_f64();
         let newly = self
             .current_extracted_bytes
@@ -1414,6 +1414,13 @@ fn finalize_active_rar_entry<F: FnMut(ExtractionProgress)>(
             let target_bytes = handle.into_bytes()?;
             let created =
                 create_safe_symlink(params.destination, entry, target_path, &target_bytes)?;
+            let target_str = std::str::from_utf8(&target_bytes).map_err(|_| {
+                ExtractionError::Archive(format!(
+                    "Symlink target for entry '{}' is not valid UTF-8",
+                    entry.name
+                ))
+            })?;
+            tracker.set_entry_symlink_target(&entry.name, target_str);
             tracker.set_entry_extracted(&entry.name);
             tracker
                 .set_entry_verified_and_reclaimed(&entry.name, created, false)
@@ -1437,7 +1444,6 @@ fn finalize_active_rar_entry<F: FnMut(ExtractionProgress)>(
     state.emit_progress(
         params,
         idx,
-        entry,
         entry.uncompressed_size,
         false,
         next_range,
@@ -1521,7 +1527,7 @@ fn process_rar_entries<F: FnMut(ExtractionProgress)>(
                 } else {
                     None
                 };
-                state.emit_progress(&params, idx, entry, 0, true, active_range, &mut on_progress);
+                state.emit_progress(&params, idx, 0, true, active_range, &mut on_progress);
                 while pause.load(Ordering::Relaxed) {
                     if let Some(ref cancel) = params.cancel_token {
                         if cancel.load(Ordering::Relaxed) {
@@ -1611,7 +1617,7 @@ fn process_rar_entries<F: FnMut(ExtractionProgress)>(
                     return Ok(RarEntryDecision::Stop);
                 }
                 state.created_directories += 1;
-                state.emit_progress(&params, idx, entry, 0, false, None, &mut on_progress);
+                state.emit_progress(&params, idx, 0, false, None, &mut on_progress);
                 Ok(RarEntryDecision::Skip)
             }
             Ok(PreparedEntry::Skipped { path }) => {
@@ -1620,7 +1626,7 @@ fn process_rar_entries<F: FnMut(ExtractionProgress)>(
                     return Ok(RarEntryDecision::Stop);
                 }
                 state.skipped_files += 1;
-                state.emit_progress(&params, idx, entry, 0, false, None, &mut on_progress);
+                state.emit_progress(&params, idx, 0, false, None, &mut on_progress);
                 Ok(RarEntryDecision::Skip)
             }
             Ok(PreparedEntry::Symlink { target_path }) => {
@@ -1649,7 +1655,6 @@ fn process_rar_entries<F: FnMut(ExtractionProgress)>(
                             state.emit_progress(
                                 &params,
                                 idx,
-                                entry,
                                 entry.uncompressed_size,
                                 false,
                                 None,
@@ -1701,7 +1706,7 @@ fn process_rar_entries<F: FnMut(ExtractionProgress)>(
                     );
                 }
                 if state.crc_failures > 0 {
-                    state.emit_progress(&params, failed_idx, entry, 0, false, None, &mut on_progress);
+                    state.emit_progress(&params, failed_idx, 0, false, None, &mut on_progress);
                 }
             }
         }
@@ -1737,7 +1742,6 @@ fn process_rar_entries<F: FnMut(ExtractionProgress)>(
                             state.emit_progress(
                                 &params,
                                 last_idx,
-                                entry,
                                 0,
                                 false,
                                 None,
@@ -1784,15 +1788,7 @@ fn process_rar_entries<F: FnMut(ExtractionProgress)>(
                         );
                     }
                     if state.crc_failures > 0 {
-                        state.emit_progress(
-                            &params,
-                            failed_idx,
-                            entry,
-                            0,
-                            false,
-                            None,
-                            &mut on_progress,
-                        );
+                        state.emit_progress(&params, failed_idx, 0, false, None, &mut on_progress);
                     }
                 }
             }
@@ -2189,7 +2185,13 @@ impl ExtractionEngine {
                     cancel_token,
                     pause_token,
                 };
-                return process_rar_entries(session, puncher, &mut tracker, rar_params, on_progress);
+                return process_rar_entries(
+                    session,
+                    puncher,
+                    &mut tracker,
+                    rar_params,
+                    on_progress,
+                );
             }
             #[cfg(not(feature = "rar"))]
             {
@@ -2562,7 +2564,13 @@ impl ExtractionEngine {
                     cancel_token,
                     pause_token,
                 };
-                return process_rar_entries(session, puncher, &mut tracker, rar_params, on_progress);
+                return process_rar_entries(
+                    session,
+                    puncher,
+                    &mut tracker,
+                    rar_params,
+                    on_progress,
+                );
             }
             #[cfg(not(feature = "rar"))]
             {
@@ -3094,14 +3102,19 @@ mod tests {
             return;
         }
         let dir = TempDir::new().unwrap();
-        let data_a: Vec<u8> = (0usize..128 * 1024).map(|i| ((i.wrapping_mul(17)) % 251) as u8).collect();
+        let data_a: Vec<u8> = (0usize..128 * 1024)
+            .map(|i| ((i.wrapping_mul(17)) % 251) as u8)
+            .collect();
         let data_b: Vec<u8> = b"second-rar-payload-".repeat(4096);
         std::fs::write(dir.path().join("a.bin"), &data_a).unwrap();
         std::fs::write(dir.path().join("b.txt"), &data_b).unwrap();
 
         // 1. Solid RAR5: rejects --reclaim-archive and --stream-reclaim before creating dest
         let solid_path = dir.path().join("solid.rar");
-        run_rar(dir.path(), &["a", "-ma5", "-s", "-m3", "solid.rar", "a.bin", "b.txt"]);
+        run_rar(
+            dir.path(),
+            &["a", "-ma5", "-s", "-m3", "solid.rar", "a.bin", "b.txt"],
+        );
         let solid_dest = dir.path().join("dest_solid_rec");
         let err = ExtractionEngine::extract(
             &solid_path,
@@ -3144,7 +3157,10 @@ mod tests {
 
         // 2. Non-solid RAR5: rejects --stream-reclaim, allows entry-level --reclaim-archive
         let nonsolid_path = dir.path().join("nonsolid.rar");
-        run_rar(dir.path(), &["a", "-ma5", "-s-", "-m0", "nonsolid.rar", "a.bin", "b.txt"]);
+        run_rar(
+            dir.path(),
+            &["a", "-ma5", "-s-", "-m0", "nonsolid.rar", "a.bin", "b.txt"],
+        );
         let stream_dest = dir.path().join("dest_stream");
         let err = ExtractionEngine::extract(
             &nonsolid_path,
@@ -3204,7 +3220,12 @@ mod tests {
 
         // 3. Multi-volume RAR5: rejects --reclaim-archive, deletes ALL volumes on delete_archive_after_verify
         let mv_path = dir.path().join("mv.part1.rar");
-        run_rar(dir.path(), &["a", "-ma5", "-s-", "-m0", "-v60k", "mv.rar", "a.bin", "b.txt"]);
+        run_rar(
+            dir.path(),
+            &[
+                "a", "-ma5", "-s-", "-m0", "-v60k", "mv.rar", "a.bin", "b.txt",
+            ],
+        );
         let mv_insp = ArchiveInspector::inspect(&mv_path).unwrap();
         assert!(mv_insp.is_multi_volume && mv_insp.volumes.len() > 1);
         let mv_rec_dest = dir.path().join("dest_mv_rec");
@@ -3266,7 +3287,10 @@ mod tests {
 
         // 5. Encrypted header (-hp) RAR5: rejects cleanly with EncryptedHeaders
         let enc_hp_path = dir.path().join("enc_hp.rar");
-        run_rar(dir.path(), &["a", "-ma5", "-hpsecret", "enc_hp.rar", "a.bin"]);
+        run_rar(
+            dir.path(),
+            &["a", "-ma5", "-hpsecret", "enc_hp.rar", "a.bin"],
+        );
         let enc_hp_dest = dir.path().join("dest_enc_hp");
         let err = ExtractionEngine::extract(
             &enc_hp_path,

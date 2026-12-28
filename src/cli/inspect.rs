@@ -144,12 +144,26 @@ pub fn run_inspect(archive_path: &Path, json: bool, limit: Option<usize>) -> Res
     if show_checksum_col {
         println!(
             "{:<5} {:<32} {:<10} {:<12} {:<12} {:<8} {:<14} {:<10}",
-            "IDX", "PATH", "METHOD", "COMPRESSED", "UNCOMPRESSED", "SAVINGS", "CHECKSUM", "DATA OFFSET"
+            "IDX",
+            "PATH",
+            "METHOD",
+            "COMPRESSED",
+            "UNCOMPRESSED",
+            "SAVINGS",
+            "CHECKSUM",
+            "DATA OFFSET"
         );
     } else {
         println!(
             "{:<5} {:<32} {:<10} {:<12} {:<12} {:<8} {:<10} {:<10}",
-            "IDX", "PATH", "METHOD", "COMPRESSED", "UNCOMPRESSED", "SAVINGS", "CRC-32", "DATA OFFSET"
+            "IDX",
+            "PATH",
+            "METHOD",
+            "COMPRESSED",
+            "UNCOMPRESSED",
+            "SAVINGS",
+            "CRC-32",
+            "DATA OFFSET"
         );
     }
     println!("--------------------------------------------------------------------------------");

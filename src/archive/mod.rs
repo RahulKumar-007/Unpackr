@@ -15,9 +15,7 @@ pub use format::{
 };
 pub use identity::{compute_archive_identity, compute_multivolume_identity};
 #[cfg(feature = "rar")]
-pub use rar::{
-    RarArchiveSession, RarEntryDecision, RarExtractor, RarInspector, RarPassOutcome,
-};
+pub use rar::{RarArchiveSession, RarEntryDecision, RarExtractor, RarInspector, RarPassOutcome};
 pub use zip::{ArchiveInspection, ZipArchiveInspection, ZipInspector};
 
 /// Format-dispatching archive inspector for ZIP, RAR4, and RAR5 archives.

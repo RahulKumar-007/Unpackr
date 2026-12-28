@@ -82,9 +82,9 @@ impl StateTracker {
             for vol in &self.manifest.archive.volumes {
                 let vol_meta = std::fs::metadata(vol)
                     .with_context(|| format!("Failed to read metadata for volume {:?}", vol))?;
-                total_size = total_size
-                    .checked_add(vol_meta.len())
-                    .ok_or_else(|| anyhow::anyhow!("Total multi-volume archive size overflows u64"))?;
+                total_size = total_size.checked_add(vol_meta.len()).ok_or_else(|| {
+                    anyhow::anyhow!("Total multi-volume archive size overflows u64")
+                })?;
             }
             if total_size != self.manifest.archive.size {
                 bail!(
@@ -1016,7 +1016,9 @@ pub fn verify_single_file_with_hashes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive::{ArchiveEntryMetadata, ArchiveFormat, ArchiveInspection, CompressionMethod};
+    use crate::archive::{
+        ArchiveEntryMetadata, ArchiveFormat, ArchiveInspection, CompressionMethod,
+    };
     use std::collections::BTreeMap;
     use tempfile::tempdir;
 
@@ -1207,8 +1209,8 @@ mod tests {
             reclaim_ceiling_offset: None,
         };
 
-        let manifest = ExtractionManifest::create_new("reconcile_test", &inspection, dir.path())
-            .unwrap();
+        let manifest =
+            ExtractionManifest::create_new("reconcile_test", &inspection, dir.path()).unwrap();
         let mut tracker = StateTracker::new(manifest, dir.path().join(".unpackr/manifest.json"));
         let summary = tracker.reconcile_and_clean(false, false).unwrap();
         assert_eq!(summary.recovered_verified_entries, 0);
@@ -1224,7 +1226,8 @@ mod tests {
         std::fs::write(&v2, b"Rar!\x1a\x07\x01\x00volume2-content").unwrap();
 
         let volumes = vec![v1.clone(), v2.clone()];
-        let total_size = std::fs::metadata(&v1).unwrap().len() + std::fs::metadata(&v2).unwrap().len();
+        let total_size =
+            std::fs::metadata(&v1).unwrap().len() + std::fs::metadata(&v2).unwrap().len();
         let identity = compute_multivolume_identity(&volumes).unwrap();
 
         let manifest = ExtractionManifest {
@@ -1289,7 +1292,15 @@ mod tests {
 
         let archive_path = dir.path().join("reclaimed.rar");
         let out = Command::new("rar")
-            .args(["a", "-ma5", "-s-", "-m0", "reclaimed.rar", "first.bin", "second.txt"])
+            .args([
+                "a",
+                "-ma5",
+                "-s-",
+                "-m0",
+                "reclaimed.rar",
+                "first.bin",
+                "second.txt",
+            ])
             .current_dir(dir.path())
             .output()
             .expect("failed to execute rar CLI");
@@ -1323,7 +1334,10 @@ mod tests {
 
         // Confirm header does NOT carry ZIP local file header signature 0x04034b50
         let mut head = [0u8; 4];
-        File::open(&archive_path).unwrap().read_exact(&mut head).unwrap();
+        File::open(&archive_path)
+            .unwrap()
+            .read_exact(&mut head)
+            .unwrap();
         assert_ne!(u32::from_le_bytes(head), 0x04034b50);
 
         manifest.entries.get_mut("first.bin").unwrap().state = EntryState::Reclaimed;
@@ -1352,8 +1366,10 @@ mod tests {
         // Format mismatch fails verification
         let mut wrong_fmt_manifest = tracker.manifest.clone();
         wrong_fmt_manifest.archive.format = ArchiveFormat::Rar4;
-        let wrong_fmt_tracker =
-            StateTracker::new(wrong_fmt_manifest, dir.path().join(".unpackr/manifest.json"));
+        let wrong_fmt_tracker = StateTracker::new(
+            wrong_fmt_manifest,
+            dir.path().join(".unpackr/manifest.json"),
+        );
         assert!(wrong_fmt_tracker
             .verify_archive_identity_with_inspection(&archive_path)
             .is_err());

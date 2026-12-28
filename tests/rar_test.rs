@@ -23,12 +23,12 @@ use tempfile::tempdir;
 
 #[cfg(feature = "rar")]
 use crc32fast::Hasher as Crc32Hasher;
+use unpackr::archive::ArchiveInspector;
 #[cfg(feature = "rar")]
 use unpackr::archive::{ArchiveFormat, EntryState};
-use unpackr::archive::ArchiveInspector;
-use unpackr::extraction::{CollisionPolicy, ExtractionEngine, ExtractionOptions};
 #[cfg(not(feature = "rar"))]
 use unpackr::extraction::ExtractionError;
+use unpackr::extraction::{CollisionPolicy, ExtractionEngine, ExtractionOptions};
 #[cfg(feature = "rar")]
 use unpackr::extraction::{ExtractionError, ResumeOptions};
 #[cfg(feature = "rar")]
@@ -62,9 +62,7 @@ fn tool_available(name: &str) -> bool {
 fn get_fixtures() -> Option<&'static FixtureSuite> {
     let suite_opt = FIXTURE_SUITE.get_or_init(|| {
         if !tool_available("rar") || !tool_available("unrar") || !tool_available("python3") {
-            eprintln!(
-                "SKIPPING tests/rar_test.rs: requires `rar`, `unrar`, and `python3` on PATH"
-            );
+            eprintln!("SKIPPING tests/rar_test.rs: requires `rar`, `unrar`, and `python3` on PATH");
             return None;
         }
 
@@ -204,14 +202,20 @@ fn assert_extracted_matches_manifest(suite: &FixtureSuite, fixture_name: &str, d
                 expected_files.insert(rel.to_string());
             }
             other => {
-                panic!("Unexpected entry type '{}' in manifest for {}", other, fixture_name);
+                panic!(
+                    "Unexpected entry type '{}' in manifest for {}",
+                    other, fixture_name
+                );
             }
         }
     }
 
     // Also ensure no stray regular files (other than .unpackr/ metadata) were written.
     let mut actual_files = BTreeSet::new();
-    for entry in walkdir::WalkDir::new(dest).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(dest)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         let path = entry.path();
         let rel = path.strip_prefix(dest).unwrap();
         if rel.starts_with(".unpackr") {
@@ -238,7 +242,10 @@ fn assert_no_temp_or_payload_files(dest: &Path) {
     if !dest.exists() {
         return;
     }
-    for entry in walkdir::WalkDir::new(dest).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(dest)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         let rel = entry.path().strip_prefix(dest).unwrap();
         if rel.starts_with(".unpackr") {
             continue;
@@ -298,8 +305,11 @@ fn test_format_detection_and_dispatch() {
     assert!(!misnamed.stream_reclaim_supported);
 
     let dest = tempdir().unwrap();
-    ExtractionEngine::extract(&misnamed_path, &default_extract_opts(dest.path().to_path_buf()))
-        .expect("extract misnamed_rar.zip via magic sniffing");
+    ExtractionEngine::extract(
+        &misnamed_path,
+        &default_extract_opts(dest.path().to_path_buf()),
+    )
+    .expect("extract misnamed_rar.zip via magic sniffing");
     assert_extracted_matches_manifest(suite, "misnamed_rar.zip", dest.path());
 
     // Corrupted header and truncated archives must fail cleanly.
@@ -395,11 +405,9 @@ fn test_rar5_stored_compressed_hashes_and_sparse_fidelity() {
         let dest = tempdir().unwrap();
         let oracle_dir = tempdir().unwrap();
 
-        let summary = ExtractionEngine::extract(
-            &arc,
-            &default_extract_opts(dest.path().to_path_buf()),
-        )
-        .expect("extract valid_compressed.rar");
+        let summary =
+            ExtractionEngine::extract(&arc, &default_extract_opts(dest.path().to_path_buf()))
+                .expect("extract valid_compressed.rar");
         assert_extracted_matches_manifest(suite, "valid_compressed.rar", dest.path());
 
         let unrar_out = Command::new("unrar")
@@ -441,7 +449,9 @@ fn test_rar5_stored_compressed_hashes_and_sparse_fidelity() {
         let insp = ArchiveInspector::inspect(&arc).expect("inspect hash fixture");
         if fixture == "valid_blake2sp.rar" {
             assert!(
-                insp.entries.iter().any(|e| !e.is_dir && e.blake2sp.is_some()),
+                insp.entries
+                    .iter()
+                    .any(|e| !e.is_dir && e.blake2sp.is_some()),
                 "expected blake2sp metadata on valid_blake2sp.rar entries"
             );
         } else {
@@ -451,11 +461,9 @@ fn test_rar5_stored_compressed_hashes_and_sparse_fidelity() {
             );
         }
         let dest = tempdir().unwrap();
-        let summary = ExtractionEngine::extract(
-            &arc,
-            &default_extract_opts(dest.path().to_path_buf()),
-        )
-        .unwrap_or_else(|e| panic!("extract {} failed: {}", fixture, e));
+        let summary =
+            ExtractionEngine::extract(&arc, &default_extract_opts(dest.path().to_path_buf()))
+                .unwrap_or_else(|e| panic!("extract {} failed: {}", fixture, e));
         assert_extracted_matches_manifest(suite, fixture, dest.path());
         let tracker = StateTracker::load_from_file(&summary.manifest_path).unwrap();
         assert!(tracker.verify_extracted_output().is_empty());
@@ -475,11 +483,9 @@ fn test_rar5_stored_compressed_hashes_and_sparse_fidelity() {
     {
         let arc = fixture_path(suite, "valid_sparse.rar");
         let dest = tempdir().unwrap();
-        let summary = ExtractionEngine::extract(
-            &arc,
-            &default_extract_opts(dest.path().to_path_buf()),
-        )
-        .expect("extract valid_sparse.rar");
+        let summary =
+            ExtractionEngine::extract(&arc, &default_extract_opts(dest.path().to_path_buf()))
+                .expect("extract valid_sparse.rar");
         assert_extracted_matches_manifest(suite, "valid_sparse.rar", dest.path());
         let sparse_path = dest.path().join("disk/sparse_1m.img");
         let logical_size = fs::metadata(&sparse_path).unwrap().len();
@@ -517,17 +523,18 @@ fn test_rar4_stored_extraction_and_verification() {
     assert_eq!(insp.entries.len(), 2);
 
     let dest = tempdir().unwrap();
-    let summary = ExtractionEngine::extract(
-        &arc,
-        &default_extract_opts(dest.path().to_path_buf()),
-    )
-    .expect("extract synthetic_rar4_stored.rar");
+    let summary = ExtractionEngine::extract(&arc, &default_extract_opts(dest.path().to_path_buf()))
+        .expect("extract synthetic_rar4_stored.rar");
     assert_eq!(summary.extracted_files, 2);
     assert_extracted_matches_manifest(suite, "synthetic_rar4_stored.rar", dest.path());
 
     let tracker = StateTracker::load_from_file(&summary.manifest_path).unwrap();
     let failures = tracker.verify_extracted_output();
-    assert!(failures.is_empty(), "RAR4 verification failures: {:?}", failures);
+    assert!(
+        failures.is_empty(),
+        "RAR4 verification failures: {:?}",
+        failures
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -576,8 +583,16 @@ fn test_solid_rar_guards_extract_and_resume() {
     assert_eq!(plan_json["reclaim_supported"], false);
     assert_eq!(plan_json["stream_reclaim_supported"], false);
     if let Some(cmd) = plan_json["recommended_command"].as_str() {
-        assert!(!cmd.contains("--reclaim-archive"), "solid plan recommended reclaim: {}", cmd);
-        assert!(!cmd.contains("--stream-reclaim"), "solid plan recommended stream-reclaim: {}", cmd);
+        assert!(
+            !cmd.contains("--reclaim-archive"),
+            "solid plan recommended reclaim: {}",
+            cmd
+        );
+        assert!(
+            !cmd.contains("--stream-reclaim"),
+            "solid plan recommended stream-reclaim: {}",
+            cmd
+        );
         assert!(
             !cmd.contains("smallest-first") && !cmd.contains("best-ratio"),
             "solid plan recommended reordering: {}",
@@ -587,7 +602,11 @@ fn test_solid_rar_guards_extract_and_resume() {
 
     // Both reclaim_archive and stream_reclaim must fail closed BEFORE creating dest files or touching archive.
     for stream in [false, true] {
-        let reject_dest = work.path().join(if stream { "reject_stream" } else { "reject_reclaim" });
+        let reject_dest = work.path().join(if stream {
+            "reject_stream"
+        } else {
+            "reject_reclaim"
+        });
         let mut opts = default_extract_opts(reject_dest.clone());
         opts.reclaim_archive = true;
         opts.stream_reclaim = stream;
@@ -603,17 +622,21 @@ fn test_solid_rar_guards_extract_and_resume() {
             stream,
             err
         );
-        assert!(!reject_dest.exists(), "destination dir should not be created on preflight reject");
-        assert_eq!(file_sha256_hex(&copy_arc), orig_sha, "solid archive was modified!");
+        assert!(
+            !reject_dest.exists(),
+            "destination dir should not be created on preflight reject"
+        );
+        assert_eq!(
+            file_sha256_hex(&copy_arc),
+            orig_sha,
+            "solid archive was modified!"
+        );
     }
 
     // Normal read-only extract succeeds & passes verification.
     let dest_full = work.path().join("full");
-    let summary = ExtractionEngine::extract(
-        &copy_arc,
-        &default_extract_opts(dest_full.clone()),
-    )
-    .expect("read-only extract valid_solid.rar");
+    let summary = ExtractionEngine::extract(&copy_arc, &default_extract_opts(dest_full.clone()))
+        .expect("read-only extract valid_solid.rar");
     assert_extracted_matches_manifest(suite, "valid_solid.rar", &dest_full);
     let tracker = StateTracker::load_from_file(&summary.manifest_path).unwrap();
     assert!(tracker.verify_extracted_output().is_empty());
@@ -634,8 +657,14 @@ fn test_solid_rar_guards_extract_and_resume() {
         },
         Some(cancel),
     );
-    assert!(saw_progress, "expected solid progress callback to fire mid-archive");
-    assert!(res.is_err(), "expected interrupted solid extract to return Err");
+    assert!(
+        saw_progress,
+        "expected solid progress callback to fire mid-archive"
+    );
+    assert!(
+        res.is_err(),
+        "expected interrupted solid extract to return Err"
+    );
 
     let manifest_path = dest_resume.join(".unpackr").join("manifest.json");
     let pre_resume = StateTracker::load_from_file(&manifest_path).unwrap();
@@ -681,7 +710,11 @@ fn test_nonsolid_rar_reclaim_and_qo_rr_preservation() {
         let insp = ArchiveInspector::inspect(&copy_arc)
             .unwrap_or_else(|e| panic!("inspect {} failed: {}", fixture, e));
         assert!(!insp.is_solid, "{} should be non-solid", fixture);
-        assert!(insp.reclaim_supported, "{} should allow entry reclaim", fixture);
+        assert!(
+            insp.reclaim_supported,
+            "{} should allow entry reclaim",
+            fixture
+        );
         assert!(
             !insp.stream_reclaim_supported,
             "{} must never allow stream reclaim",
@@ -702,7 +735,12 @@ fn test_nonsolid_rar_reclaim_and_qo_rr_preservation() {
             err
         );
         assert!(!reject_dest.exists());
-        assert_eq!(fs::read(&copy_arc).unwrap(), orig_bytes, "{} was mutated!", fixture);
+        assert_eq!(
+            fs::read(&copy_arc).unwrap(),
+            orig_bytes,
+            "{} was mutated!",
+            fixture
+        );
 
         // Entry-level in-place reclamation succeeds, preserves headers/QO/RR, verifies byte-for-byte.
         let dest = work.path().join("out");
@@ -711,7 +749,11 @@ fn test_nonsolid_rar_reclaim_and_qo_rr_preservation() {
         let summary = ExtractionEngine::extract(&copy_arc, &opts)
             .unwrap_or_else(|e| panic!("reclaim extract {} failed: {}", fixture, e));
         assert!(!summary.archive_deleted);
-        assert!(copy_arc.exists(), "{} should remain intact until deleted", fixture);
+        assert!(
+            copy_arc.exists(),
+            "{} should remain intact until deleted",
+            fixture
+        );
         assert_eq!(
             fs::metadata(&copy_arc).unwrap().len(),
             orig_bytes.len() as u64,
@@ -766,10 +808,13 @@ fn test_nonsolid_rar_reclaim_and_qo_rr_preservation() {
     let mut opts = default_extract_opts(dest.clone());
     opts.reclaim_archive = true;
     opts.delete_archive_after_verify = true;
-    let summary = ExtractionEngine::extract(&copy_arc, &opts)
-        .expect("reclaim + delete_archive_after_verify");
+    let summary =
+        ExtractionEngine::extract(&copy_arc, &opts).expect("reclaim + delete_archive_after_verify");
     assert!(summary.archive_deleted);
-    assert!(!copy_arc.exists(), "source archive should be deleted after verified extraction");
+    assert!(
+        !copy_arc.exists(),
+        "source archive should be deleted after verified extraction"
+    );
     assert_extracted_matches_manifest(suite, "valid_compressed.rar", &dest);
 }
 
@@ -799,7 +844,10 @@ fn test_nonsolid_rar_reclaim_interrupt_and_resume() {
         },
         Some(cancel),
     );
-    assert!(saw_reclaim, "expected at least one entry to be reclaimed before cancel");
+    assert!(
+        saw_reclaim,
+        "expected at least one entry to be reclaimed before cancel"
+    );
     assert!(err.is_err(), "expected cancellation error");
 
     let manifest_path = dest.join(".unpackr").join("manifest.json");
@@ -864,6 +912,7 @@ fn test_multivolume_rar_guards_extract_and_delete() {
     let insp = ArchiveInspector::inspect(&vol_paths[0]).expect("inspect multivol.part1.rar");
     assert_eq!(insp.format, ArchiveFormat::Rar5);
     assert!(insp.is_multi_volume);
+    assert!(!insp.has_overlapping_entries);
     assert_eq!(insp.volumes.len(), 4);
     assert!(!insp.reclaim_supported);
     assert!(!insp.stream_reclaim_supported);
@@ -882,11 +931,8 @@ fn test_multivolume_rar_guards_extract_and_delete() {
 
     // Read-only extract reconstructs payload across all 4 volumes.
     let dest = work.path().join("out");
-    let summary = ExtractionEngine::extract(
-        &vol_paths[0],
-        &default_extract_opts(dest.clone()),
-    )
-    .expect("read-only extract multi-volume RAR5");
+    let summary = ExtractionEngine::extract(&vol_paths[0], &default_extract_opts(dest.clone()))
+        .expect("read-only extract multi-volume RAR5");
     assert_extracted_matches_manifest(suite, "multivol.part1.rar", &dest);
     let tracker = StateTracker::load_from_file(&summary.manifest_path).unwrap();
     assert!(tracker.verify_extracted_output().is_empty());
@@ -1072,7 +1118,9 @@ fn test_corrupted_truncated_and_tamper_detection() {
         .expect_err("resume must reject tampered source archive");
         let msg = resume_err.to_string().to_ascii_lowercase();
         assert!(
-            msg.contains("identity") || msg.contains("validation failed") || msg.contains("mismatch"),
+            msg.contains("identity")
+                || msg.contains("validation failed")
+                || msg.contains("mismatch"),
             "unexpected tampered-archive resume error: {}",
             resume_err
         );
@@ -1122,17 +1170,16 @@ fn test_rar_security_path_traversal_and_symlinks() {
         let dest = sandbox.path().join("a").join("b").join("dest");
         fs::create_dir_all(&dest).unwrap();
 
-        let res = ExtractionEngine::extract(
+        let err = ExtractionEngine::extract(
             &fixture_path(suite, "valid_symlink.rar"),
             &default_extract_opts(dest.clone()),
+        )
+        .expect_err("escaping symlink must be rejected");
+        assert!(
+            matches!(err, ExtractionError::Security { .. }),
+            "expected Security error on escaping symlink, got {:?}",
+            err
         );
-        if let Err(err) = res {
-            assert!(
-                matches!(err, ExtractionError::Security { .. }),
-                "expected Security error on escaping symlink, got {:?}",
-                err
-            );
-        }
         assert!(
             fs::symlink_metadata(dest.join("escape_link")).is_err(),
             "escaping symlink must never be created inside dest"
@@ -1191,7 +1238,10 @@ fn test_rar_all_collision_policies() {
         let mut opts = default_extract_opts(dest.path().to_path_buf());
         opts.collision_policy = CollisionPolicy::Overwrite;
         ExtractionEngine::extract(&arc, &opts).expect("CollisionPolicy::Overwrite");
-        assert_eq!(fs::read(dest.path().join("plain.txt")).unwrap(), expected_plain);
+        assert_eq!(
+            fs::read(dest.path().join("plain.txt")).unwrap(),
+            expected_plain
+        );
     }
 
     // Rename
@@ -1202,7 +1252,10 @@ fn test_rar_all_collision_policies() {
         opts.collision_policy = CollisionPolicy::Rename;
         ExtractionEngine::extract(&arc, &opts).expect("CollisionPolicy::Rename");
         assert_eq!(fs::read(dest.path().join("plain.txt")).unwrap(), sentinel);
-        assert_eq!(fs::read(dest.path().join("plain.1.txt")).unwrap(), expected_plain);
+        assert_eq!(
+            fs::read(dest.path().join("plain.1.txt")).unwrap(),
+            expected_plain
+        );
     }
 }
 
@@ -1221,11 +1274,7 @@ fn test_cli_end_to_end_rar_commands() {
     let misnamed = fixture_path(suite, "misnamed_rar.zip");
 
     // inspect --json across RAR5, RAR4, and misnamed .zip.
-    for (path, expected_fmt) in [
-        (&comp, "rar5"),
-        (&rar4, "rar4"),
-        (&misnamed, "rar5"),
-    ] {
+    for (path, expected_fmt) in [(&comp, "rar5"), (&rar4, "rar4"), (&misnamed, "rar5")] {
         let out = Command::new(bin)
             .args(["inspect", path.to_str().unwrap(), "--json"])
             .output()
@@ -1305,7 +1354,10 @@ fn test_cli_end_to_end_rar_commands() {
         String::from_utf8_lossy(&ext_out.stderr)
     );
     let stdout_str = String::from_utf8_lossy(&ext_out.stdout);
-    let lines: Vec<&str> = stdout_str.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lines: Vec<&str> = stdout_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
     assert!(!lines.is_empty(), "expected JSONL progress lines on stdout");
     let mut saw_event = false;
     for line in &lines {
@@ -1390,5 +1442,144 @@ fn test_cli_end_to_end_rar_commands() {
             comp_sha_before,
             "bench must never mutate original archive"
         );
+    }
+}
+
+#[cfg(all(feature = "rar", unix))]
+#[test]
+fn test_rar5_safe_symlinks_verify_and_tamper_detection() {
+    if !tool_available("rar") {
+        return;
+    }
+    let bin = env!("CARGO_BIN_EXE_unpackr");
+    let work = tempdir().unwrap();
+    let src = work.path().join("src");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::write(src.join("target.txt"), b"safe symlink target payload\n").unwrap();
+    std::os::unix::fs::symlink("target.txt", src.join("safe_link.txt")).unwrap();
+    std::os::unix::fs::symlink("../target.txt", src.join("nested/up_link.txt")).unwrap();
+
+    let arc = work.path().join("safe_symlinks.rar");
+    let rar_out = Command::new("rar")
+        .current_dir(&src)
+        .args([
+            "a",
+            "-ma5",
+            "-s-",
+            "-ol",
+            arc.to_str().unwrap(),
+            "target.txt",
+            "safe_link.txt",
+            "nested",
+        ])
+        .output()
+        .expect("invoke rar to create safe symlink archive");
+    assert!(
+        rar_out.status.success(),
+        "rar failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rar_out.stdout),
+        String::from_utf8_lossy(&rar_out.stderr)
+    );
+
+    let insp = ArchiveInspector::inspect(&arc).expect("inspect safe_symlinks.rar");
+    assert!(insp.reclaim_supported);
+    let safe_e = insp
+        .entries
+        .iter()
+        .find(|e| e.name == "safe_link.txt")
+        .unwrap();
+    let up_e = insp
+        .entries
+        .iter()
+        .find(|e| e.name == "nested/up_link.txt")
+        .unwrap();
+    for link_e in [safe_e, up_e] {
+        assert!(link_e.is_symlink);
+        assert!(!link_e.reclaimable);
+        assert!(
+            !link_e.has_crc32,
+            "redirection symlink '{}' with no payload should not claim CRC-32",
+            link_e.name
+        );
+    }
+
+    let dest = work.path().join("out");
+    let ext_out = Command::new(bin)
+        .args(["extract", arc.to_str().unwrap(), dest.to_str().unwrap()])
+        .output()
+        .expect("run unpackr extract on safe_symlinks.rar");
+    assert!(
+        ext_out.status.success(),
+        "extract failed: {}",
+        String::from_utf8_lossy(&ext_out.stderr)
+    );
+
+    let verify_ok = Command::new(bin)
+        .args(["verify", dest.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run unpackr verify --json");
+    assert!(
+        verify_ok.status.success(),
+        "verify --json failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&verify_ok.stdout),
+        String::from_utf8_lossy(&verify_ok.stderr)
+    );
+    let vj: Value = serde_json::from_slice(&verify_ok.stdout).unwrap();
+    assert_eq!(vj["failures_count"], 0);
+    assert_eq!(vj["total_verified_entries"], 4);
+    assert_eq!(vj["crc32_verified_entries"], 1);
+    assert_eq!(vj["blake3_verified_entries"], 1);
+
+    // Retarget safe_link.txt and confirm verify --json catches tampering.
+    let link_path = dest.join("safe_link.txt");
+    fs::remove_file(&link_path).unwrap();
+    std::os::unix::fs::symlink("../../etc/passwd", &link_path).unwrap();
+
+    let verify_tampered = Command::new(bin)
+        .args(["verify", dest.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run unpackr verify --json after retargeting symlink");
+    assert!(
+        !verify_tampered.status.success(),
+        "verify --json must fail when symlink target is tampered"
+    );
+    let vt: Value = serde_json::from_slice(&verify_tampered.stdout).unwrap();
+    assert_eq!(vt["failures_count"], 1);
+    let reason = vt["failures"][0]["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("Symlink target mismatch"),
+        "unexpected tamper failure reason: {}",
+        reason
+    );
+}
+
+#[cfg(feature = "rar")]
+#[test]
+fn test_rar5_truncated_on_block_boundary_without_endarc_fails_closed() {
+    let Some(suite) = get_fixtures() else { return };
+    let src = fixture_path(suite, "valid_no_qo.rar");
+    let insp = ArchiveInspector::inspect(&src).expect("inspect valid_no_qo.rar");
+    assert!(
+        insp.reclaim_supported,
+        "valid_no_qo.rar should be reclaimable when ENDARC is present"
+    );
+
+    let cut = insp.central_directory_offset as usize;
+    let raw = fs::read(&src).unwrap();
+    assert!(cut > 0 && cut < raw.len());
+
+    let work = tempdir().unwrap();
+    let trunc = work.path().join("no_endarc.rar");
+    fs::write(&trunc, &raw[..cut]).unwrap();
+
+    match ArchiveInspector::inspect(&trunc) {
+        Err(_) => {}
+        Ok(trunc_insp) => {
+            assert!(
+                !trunc_insp.reclaim_supported,
+                "RAR5 archive truncated on block boundary without ENDARC must fail closed"
+            );
+            assert!(trunc_insp.entries.iter().all(|e| !e.reclaimable));
+        }
     }
 }

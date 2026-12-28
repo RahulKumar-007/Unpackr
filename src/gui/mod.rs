@@ -645,7 +645,11 @@ mod gui_impl {
                 .as_ref()
                 .map(|i| i.reclaim_supported && i.stream_reclaim_supported)
                 .unwrap_or(false);
-            let is_solid = self.inspection.as_ref().map(|i| i.is_solid).unwrap_or(false);
+            let is_solid = self
+                .inspection
+                .as_ref()
+                .map(|i| i.is_solid)
+                .unwrap_or(false);
             let effective_reclaim = self.reclaim_archive && reclaim_allowed;
             let effective_stream = effective_reclaim && self.stream_reclaim && stream_allowed;
             let effective_order = if is_solid {
@@ -2074,7 +2078,13 @@ mod gui_impl {
                     .as_ref()
                     .map(format_badge_label)
                     .unwrap_or("archive");
-                match render_reclaim_confirm_modal(ctx, &t, &name, format_label, self.stream_reclaim) {
+                match render_reclaim_confirm_modal(
+                    ctx,
+                    &t,
+                    &name,
+                    format_label,
+                    self.stream_reclaim,
+                ) {
                     Some(true) => {
                         self.confirm_reclaim_modal = false;
                         self.start_extraction();
@@ -2147,99 +2157,106 @@ mod gui_impl {
                     } else {
                         "Delete file".to_string()
                     };
-                    egui::Window::new(RichText::new(title).font(Theme::ui_semibold(FS_14)).color(t.amber))
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                        .default_width(420.0)
-                        .min_width(420.0)
-                        .max_width(420.0)
-                        .frame(
-                            Frame::none()
-                                .fill(t.surface)
-                                .stroke(Stroke::new(1.0_f32, t.amber))
-                                .rounding(Rounding::same(RADIUS_CARD_LG))
-                                .inner_margin(Margin::same(SP_16)),
-                        )
-                        .show(ctx, |ui| {
-                            ui.label(
-                                RichText::new(body)
-                                    .font(Theme::ui_font(FS_14))
-                                    .color(t.text),
-                            );
-                            ui.add_space(SP_16);
-                            ui.horizontal(|ui| {
-                                if widgets::secondary_button(ui, &t, "Cancel", Vec2::new(96.0, 32.0)).clicked() {
-                                    self.confirm_delete_skeleton = false;
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !incomplete_vol_list,
-                                            egui::Button::new(
-                                                RichText::new(del_btn_label)
-                                                    .font(Theme::ui_semibold(FS_12))
-                                                    .color(t.on_red),
-                                            )
-                                            .fill(t.red)
-                                            .stroke(Stroke::NONE)
-                                            .rounding(Rounding::same(RADIUS_BTN))
-                                            .min_size(Vec2::new(132.0, 32.0)),
+                    egui::Window::new(
+                        RichText::new(title)
+                            .font(Theme::ui_semibold(FS_14))
+                            .color(t.amber),
+                    )
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(420.0)
+                    .min_width(420.0)
+                    .max_width(420.0)
+                    .frame(
+                        Frame::none()
+                            .fill(t.surface)
+                            .stroke(Stroke::new(1.0_f32, t.amber))
+                            .rounding(Rounding::same(RADIUS_CARD_LG))
+                            .inner_margin(Margin::same(SP_16)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new(body)
+                                .font(Theme::ui_font(FS_14))
+                                .color(t.text),
+                        );
+                        ui.add_space(SP_16);
+                        ui.horizontal(|ui| {
+                            if widgets::secondary_button(ui, &t, "Cancel", Vec2::new(96.0, 32.0))
+                                .clicked()
+                            {
+                                self.confirm_delete_skeleton = false;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !incomplete_vol_list,
+                                        egui::Button::new(
+                                            RichText::new(del_btn_label)
+                                                .font(Theme::ui_semibold(FS_12))
+                                                .color(t.on_red),
                                         )
-                                        .clicked()
-                                    {
-                                        if is_multi_volume && volumes.len() > 1 {
-                                            let mut deleted = 0usize;
-                                            let mut errors = Vec::new();
-                                            for vp in &volumes {
-                                                match fs::remove_file(vp) {
-                                                    Ok(()) => deleted += 1,
-                                                    Err(e) => errors.push(format!(
-                                                        "{}: {}",
-                                                        vp.file_name()
-                                                            .and_then(|n| n.to_str())
-                                                            .unwrap_or("volume"),
-                                                        e
-                                                    )),
-                                                }
+                                        .fill(t.red)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(RADIUS_BTN))
+                                        .min_size(Vec2::new(132.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    if is_multi_volume && volumes.len() > 1 {
+                                        let mut deleted = 0usize;
+                                        let mut errors = Vec::new();
+                                        for vp in &volumes {
+                                            match fs::remove_file(vp) {
+                                                Ok(()) => deleted += 1,
+                                                Err(e) => errors.push(format!(
+                                                    "{}: {}",
+                                                    vp.file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("volume"),
+                                                    e
+                                                )),
                                             }
-                                            if errors.is_empty() {
+                                        }
+                                        if errors.is_empty() {
+                                            self.recent_archives.retain(|p| p != ap);
+                                            save_recent_archives(&self.recent_archives);
+                                            self.plan = None;
+                                            self.volumes = list_volumes();
+                                            self.set_toast(
+                                                format!("Deleted {} volumes of {}", deleted, name),
+                                                false,
+                                            );
+                                        } else {
+                                            self.set_toast(
+                                                format!(
+                                                    "Deleted {} of {} volumes ({})",
+                                                    deleted,
+                                                    volumes.len(),
+                                                    errors.join("; ")
+                                                ),
+                                                true,
+                                            );
+                                        }
+                                    } else {
+                                        match fs::remove_file(ap) {
+                                            Ok(()) => {
                                                 self.recent_archives.retain(|p| p != ap);
                                                 save_recent_archives(&self.recent_archives);
                                                 self.plan = None;
                                                 self.volumes = list_volumes();
-                                                self.set_toast(
-                                                    format!("Deleted {} volumes of {}", deleted, name),
-                                                    false,
-                                                );
-                                            } else {
-                                                self.set_toast(
-                                                    format!(
-                                                        "Deleted {} of {} volumes ({})",
-                                                        deleted,
-                                                        volumes.len(),
-                                                        errors.join("; ")
-                                                    ),
-                                                    true,
-                                                );
+                                                self.set_toast(format!("Deleted {}", name), false);
                                             }
-                                        } else {
-                                            match fs::remove_file(ap) {
-                                                Ok(()) => {
-                                                    self.recent_archives.retain(|p| p != ap);
-                                                    save_recent_archives(&self.recent_archives);
-                                                    self.plan = None;
-                                                    self.volumes = list_volumes();
-                                                    self.set_toast(format!("Deleted {}", name), false);
-                                                }
-                                                Err(e) => self.set_toast(format!("Delete failed: {}", e), true),
-                                            }
+                                            Err(e) => self
+                                                .set_toast(format!("Delete failed: {}", e), true),
                                         }
-                                        self.confirm_delete_skeleton = false;
                                     }
-                                });
+                                    self.confirm_delete_skeleton = false;
+                                }
                             });
                         });
+                    });
                 }
             }
 

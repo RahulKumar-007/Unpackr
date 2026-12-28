@@ -159,7 +159,10 @@ pub fn detect_archive_format(path: &Path) -> Result<ArchiveFormat> {
         File::open(path).with_context(|| format!("Failed to open archive at {:?}", path))?;
     let file_size = file.metadata()?.len();
     if file_size == 0 {
-        bail!("File is empty and cannot be a supported archive: {:?}", path);
+        bail!(
+            "File is empty and cannot be a supported archive: {:?}",
+            path
+        );
     }
 
     let head_len = file_size.min(8) as usize;
@@ -221,19 +224,28 @@ mod tests {
         rar5.write_all(RAR5_SIGNATURE).unwrap();
         rar5.write_all(&[0u8; 32]).unwrap();
         rar5.flush().unwrap();
-        assert_eq!(detect_archive_format(rar5.path()).unwrap(), ArchiveFormat::Rar5);
+        assert_eq!(
+            detect_archive_format(rar5.path()).unwrap(),
+            ArchiveFormat::Rar5
+        );
 
         let mut rar4 = NamedTempFile::with_suffix(".zip").unwrap();
         rar4.write_all(RAR4_SIGNATURE).unwrap();
         rar4.write_all(&[0u8; 32]).unwrap();
         rar4.flush().unwrap();
-        assert_eq!(detect_archive_format(rar4.path()).unwrap(), ArchiveFormat::Rar4);
+        assert_eq!(
+            detect_archive_format(rar4.path()).unwrap(),
+            ArchiveFormat::Rar4
+        );
 
         let mut zip = NamedTempFile::with_suffix(".rar").unwrap();
         zip.write_all(ZIP_LOCAL_SIGNATURE).unwrap();
         zip.write_all(&[0u8; 32]).unwrap();
         zip.flush().unwrap();
-        assert_eq!(detect_archive_format(zip.path()).unwrap(), ArchiveFormat::Zip);
+        assert_eq!(
+            detect_archive_format(zip.path()).unwrap(),
+            ArchiveFormat::Zip
+        );
     }
 
     #[test]
@@ -242,7 +254,9 @@ mod tests {
         assert!(detect_archive_format(empty.path()).is_err());
 
         let mut garbage = NamedTempFile::new().unwrap();
-        garbage.write_all(b"hello world Rar!\x1a\x07\x01\x00").unwrap();
+        garbage
+            .write_all(b"hello world Rar!\x1a\x07\x01\x00")
+            .unwrap();
         garbage.flush().unwrap();
         // Plain text containing RAR bytes must NOT be misclassified as SFX.
         assert!(detect_archive_format(garbage.path()).is_err());
@@ -260,14 +274,26 @@ mod tests {
 
         let found = find_rar_signature_offset(sfx.path()).unwrap();
         assert_eq!(found, Some((ArchiveFormat::Rar5, 64 * 1024 - 3)));
-        assert_eq!(detect_archive_format(sfx.path()).unwrap(), ArchiveFormat::Rar5);
+        assert_eq!(
+            detect_archive_format(sfx.path()).unwrap(),
+            ArchiveFormat::Rar5
+        );
     }
 
     #[test]
     fn test_archive_format_serde_and_helpers() {
-        assert_eq!(serde_json::to_string(&ArchiveFormat::Zip).unwrap(), "\"zip\"");
-        assert_eq!(serde_json::to_string(&ArchiveFormat::Rar4).unwrap(), "\"rar4\"");
-        assert_eq!(serde_json::to_string(&ArchiveFormat::Rar5).unwrap(), "\"rar5\"");
+        assert_eq!(
+            serde_json::to_string(&ArchiveFormat::Zip).unwrap(),
+            "\"zip\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ArchiveFormat::Rar4).unwrap(),
+            "\"rar4\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ArchiveFormat::Rar5).unwrap(),
+            "\"rar5\""
+        );
         assert_eq!(ArchiveFormat::default(), ArchiveFormat::Zip);
         assert!(ArchiveFormat::Rar4.is_rar());
         assert!(ArchiveFormat::Rar5.is_rar());

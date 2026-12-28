@@ -1806,8 +1806,8 @@ mod tests {
         .unwrap();
         match prep {
             PreparedEntry::Symlink { target_path } => {
-                let err = create_safe_symlink(dir.path(), &sym, target_path, b"../../etc/x")
-                    .unwrap_err();
+                let err =
+                    create_safe_symlink(dir.path(), &sym, target_path, b"../../etc/x").unwrap_err();
                 assert!(matches!(err, ExtractionError::Security { .. }));
             }
             _ => panic!("expected PreparedEntry::Symlink"),
@@ -1821,7 +1821,12 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let payload = b"hello safe rar sink!";
-        let mut entry = make_entry("bin/tool", payload.len() as u64, payload.len() as u64, payload);
+        let mut entry = make_entry(
+            "bin/tool",
+            payload.len() as u64,
+            payload.len() as u64,
+            payload,
+        );
         entry.external_attributes = 0o106777 << 16; // SUID + SGID + 0o777
         entry.unix_mode = Some(0o6777);
 
@@ -1831,8 +1836,7 @@ mod tests {
             CollisionPolicy::Fail,
             default_limits(dir.path()),
         )
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected PreparedEntry::File");
         };
 
@@ -1849,7 +1853,11 @@ mod tests {
             .permissions()
             .mode()
             & 0o7777;
-        assert_eq!(mode & 0o7022, 0, "SUID/SGID/sticky/g+w/o+w must be stripped");
+        assert_eq!(
+            mode & 0o7022,
+            0,
+            "SUID/SGID/sticky/g+w/o+w must be stripped"
+        );
         assert_eq!(mode, 0o755);
     }
 
@@ -1892,8 +1900,7 @@ mod tests {
             CollisionPolicy::Fail,
             default_limits(dir.path()),
         )
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected PreparedEntry::File");
         };
         assert!(sink.write_all(b"0123456789X").is_err());
@@ -1916,7 +1923,10 @@ mod tests {
         };
         assert!(sink.write_all(b"abcd").is_err());
         drop(sink);
-        assert!(matches!(handle.finalize(), Err(ExtractionError::Archive(_))));
+        assert!(matches!(
+            handle.finalize(),
+            Err(ExtractionError::Archive(_))
+        ));
         assert!(!dir.path().join(".cancel.bin.unpackr_tmp_0").exists());
 
         // Live decompression bomb check when max_compression_ratio triggers at write time
@@ -1937,8 +1947,7 @@ mod tests {
             CollisionPolicy::Fail,
             default_limits(dir.path()),
         )
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected PreparedEntry::File");
         };
         sink.write_all(b"hello").unwrap();
@@ -1955,8 +1964,7 @@ mod tests {
             CollisionPolicy::Fail,
             default_limits(dir.path()),
         )
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected PreparedEntry::File");
         };
         sink.write_all(b"hello").unwrap();
@@ -2008,8 +2016,7 @@ mod tests {
             CollisionPolicy::Rename,
             default_limits(dir.path()),
         )
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected PreparedEntry::File");
         };
         sink.write_all(b"new").unwrap();
@@ -2026,8 +2033,7 @@ mod tests {
             CollisionPolicy::Overwrite,
             default_limits(dir.path()),
         )
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("expected PreparedEntry::File");
         };
         sink.write_all(b"new").unwrap();
