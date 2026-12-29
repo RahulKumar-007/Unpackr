@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="extra/unpackr.svg" alt="Unpackr logo" width="128" height="128" />
+<img src="extra/unpackr.svg" alt="Unpackr logo" width="112" height="112" />
 
 # Unpackr
 
-**Extract huge ZIP archives even when your drive is almost full.**
+**Extract huge ZIP & RAR archives even when your drive is almost full.**
 
 [![Crates.io](https://img.shields.io/crates/v/unpackr.svg)](https://crates.io/crates/unpackr)
 [![Documentation](https://docs.rs/unpackr/badge.svg)](https://docs.rs/unpackr)
@@ -12,7 +12,15 @@
 [![CI](https://github.com/RahulKumar-007/Unpackr/actions/workflows/ci.yml/badge.svg)](https://github.com/RahulKumar-007/Unpackr/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg)](#installation)
 
-A fast, safe archive extractor with progressive space reclamation, crash-safe resume, and a clean Finder-style desktop app — built in Rust.
+A fast, safe archive extractor with progressive in-place space reclamation, crash-safe resume, instant feasibility checks, and a Finder-style desktop app — built in pure Rust.
+
+<br />
+
+<img src="unpackr-explained.gif" alt="How Unpackr reclaims space in place during extraction" width="820" />
+
+<br />
+
+<sub>*Extract, verify, and reclaim blocks as you go — instead of keeping two full copies on disk at once.*</sub>
 
 </div>
 
@@ -20,21 +28,61 @@ A fast, safe archive extractor with progressive space reclamation, crash-safe re
 
 ## Why Unpackr?
 
-Normally, extracting a 200 GB ZIP requires **400+ GB of free space** (the archive plus the extracted files side by side). **Unpackr** breaks that limit by safely freeing disk space from the archive as you go, verifying every file with CRC-32 as it extracts, and keeping memory usage low.
+Conventional extractors keep the entire archive **and** every extracted file on disk simultaneously:
 
-- **Real-world tested:** Extracted a **200 GiB Zip64 archive** (208.6 GiB uncompressed, including a single 70.9 GiB file) on a Windows drive with only **25.2 GiB free** — peaking at just **8.3 GiB** of extra disk space and **~12 MiB** of RAM, with **154/154** files verified.
-- **Safe by default:** Your original ZIP is never modified unless you explicitly choose to reclaim space, and destructive modes ask for confirmation first.
+```text
+Standard extractor:   [████████ Archive ████████][████████ Extracted Files ████████]
+                      └─────────────── Peak ≈ Archive + Extracted ────────────────┘
+
+Unpackr (in-place):   [··freed··][███ Remaining ███][███ Extracted ███]
+                      └────────── Peak ≈ max(Archive, Extracted) + slack ─────────┘
+```
+
+By verifying each extracted chunk and punching sparse holes (`FALLOC_FL_PUNCH_HOLE` / `FSCTL_SET_ZERO_DATA`) into already-extracted regions of the archive, Unpackr breaks the 2× disk space barrier while keeping headers intact and memory usage low.
+
+---
+
+## Real-World Space Savings
+
+Measured on actual archives without keeping a full second copy on disk *(archive names omitted)*:
+
+| Workload | Archive Size | Extracted Size | Standard Tool *(extra free space needed)* | Unpackr *(extra free space used)* | Peak Saved | Result |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Large Zip64 archive** *(154 files, 70.9 GiB single file)* | `200 GiB` | `208.6 GiB` | **`208.6 GiB`** *(`~408.6 GiB` total)* | **`8.3 GiB`** *(ran with `25.2 GiB` free)* | **~96% less overhead** | `154/154` verified, `~12 MiB` RAM |
+| **Multi-file RAR5 archive** *(449 files, 43 dirs)* | `98.1 MB` | `212.0 MB` | **`212.0 MB`** *(`~310.1 MB` total)* | **`119.3 MB`** *(ran in `237 MB` volume)* | **`92.7 MB` saved** *(44% less)* | `93.4 MB` (`98.2%`) reclaimed, `492/492` verified |
+| **High-ratio RAR5 archive** *(1,823 entries, 4.5× expansion)* | `1.09 GB` | `4.92 GB` | **`4.92 GB`** *(`~6.01 GB` total)* | **`3.87 GB`** *(`~4.96 GB` total)* | **`1.05 GB` saved** | `unpackr check` catches smaller drives upfront |
+
+> [!TIP]
+> **Not sure if an archive will fit?** Run `unpackr check <archive>` (or click **Quick Check…** in the desktop app) before extracting. It immediately reports **YES / NO** based on real free space — catching impossible drives (like a `4.92 GB` payload on a `1.4 GB` disk) without touching a single byte.
+
+---
+
+## Supported Formats & Reclamation Matrix
+
+Built with **pure Rust** (`MIT OR Apache-2.0`, zero C/C++ toolchain, no proprietary UnRAR license restriction):
+
+| Format | Read & Extract | Entry-Level `--reclaim-archive` | Mid-Entry `--stream-reclaim` | Integrity Verification |
+| :--- | :---: | :---: | :---: | :--- |
+| **ZIP / Zip64** *(Stored, Deflate, Deflate64, BZip2, Zstd)* | Yes | Yes | Yes | CRC-32 |
+| **RAR4 / RAR5** *(non-solid, single-volume)* | Yes | Yes | Planned *(disabled in v1)* | CRC-32 / BLAKE2sp + BLAKE3 |
+| **RAR4 / RAR5** *(solid or multi-volume)* | Yes | Blocked *(fail-closed)* | Blocked *(fail-closed)* | CRC-32 / BLAKE2sp + BLAKE3 |
+| **Encrypted archives** | Detected & rejected | Blocked *(fail-closed)* | Blocked *(fail-closed)* | — |
+
+> [!NOTE]
+> Unpackr is **safe by default**. Your source archive is opened read-only and never modified unless you explicitly opt into `--reclaim-archive`, and destructive modes prompt for confirmation first.
 
 ---
 
 ## Key Features
 
-- **Finder-style desktop GUI** — Clean, browsable interface with **System / Light / Dark** themes, drag-and-drop ZIP loading, a **40×6 live archive map**, **Pause / Stop safely**, and one-click **Resume**.
-- **Pre-flight Space Plan** — Check whether your archive fits before extracting, with clear space estimates and safety warnings.
-- **Progressive space reclamation** — Safely reclaims space from already-extracted parts of the archive in place (including mid-entry for single oversized files) while respecting your free-space floor.
-- **Crash-safe resume** — Tracks progress in a recovery manifest so you can pause, stop, or pick up where you left off after an interruption.
-- **Fast streaming CLI** — Lightweight command-line tool with live progress output, JSON mode, and support for **Stored, Deflate, Deflate64, BZip2, and Zstd** archives.
-- **Cross-platform** — Supports **Windows** (NTFS/ReFS) and **Linux**.
+| Feature | What it gives you |
+| :--- | :--- |
+| **Quick Check & Space Plan** | Instant `YES / NO` feasibility verdict (`unpackr check` / GUI **Quick Check…**) plus detailed peak-overhead breakdown (`unpackr plan`) before touching disk. |
+| **Progressive Space Reclamation** | Safely punches holes from already-verified parts of ZIP and non-solid RAR archives in place — plus mid-entry `--stream-reclaim` for oversized files inside ZIPs. |
+| **Desktop App** | Clean Finder-style GUI with **System / Light / Dark** themes, drag-and-drop ZIP/RAR loading, a **40×6 live archive map**, **Pause / Stop safely**, and one-click **Resume**. |
+| **Crash-Safe Resume** | Recovery manifest tracks every entry's state so you can pause, stop, or resume right where you left off after a power loss or interruption. |
+| **Security Hardening** | Blocks Zip/RAR Slip traversal, escaping symlinks, Unix device nodes, decompression bombs, and strips SUID/SGID/world-writable bits; atomic rename writes. |
+| **Fast Streaming CLI** | Low memory footprint, live progress bar, `--progress-json` streaming events, and shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`). |
 
 ---
 
@@ -43,27 +91,35 @@ Normally, extracting a 200 GB ZIP requires **400+ GB of free space** (the archiv
 ### Desktop App
 
 1. **Launch Unpackr** (double-click the app or run `unpackr` with no arguments).
-2. **Open or drag & drop** a `.zip` file into the window and pick a destination folder.
-3. **Review the Space Plan** to see disk space needs and choose whether to reclaim space.
-4. **Click Extract** — watch the live progress and 40×6 archive map. You can **Pause** or **Stop** safely at any time and **Resume** later.
+2. Click **Quick Check…** for an instant yes/no answer on any `.zip` or `.rar`, or **Open Archive…** (or drag & drop) to load it.
+3. Review the **Space Plan** to compare standard vs. reclaim disk requirements and choose a safe mode.
+4. Click **Extract** and watch live progress on the 40×6 archive map. You can **Pause**, **Stop**, and **Resume** at any time.
 
 ### CLI
 
 ```bash
-# 1. Inspect archive contents without extracting
-unpackr inspect archive.zip
+# 1. Instant yes/no check — will it physically fit on disk? (read-only)
+unpackr check archive.zip
+unpackr check archive.rar ./output
 
-# 2. Check free space requirements (read-only)
-unpackr plan archive.zip ./output
+# 2. Full inspection & pre-flight space plan (read-only)
+unpackr inspect archive.rar
+unpackr plan archive.rar ./output
 
 # 3. Extract safely (add --reclaim-archive to free space as you go)
-unpackr extract archive.zip ./output
+unpackr extract archive.rar ./output
 
 # 4. Resume a paused or interrupted extraction
 unpackr resume ./output
+
+# 5. Verify every extracted file against archive checksums
+unpackr verify ./output
 ```
 
-> **Tip:** For extreme low-space extractions, add `--reclaim-archive --stream-reclaim --min-free-space 5GiB`. Run `unpackr --help` or `unpackr <command> --help` to see all options.
+> [!IMPORTANT]
+> For extreme low-space **ZIP** extractions with a single oversized file, add `--reclaim-archive --stream-reclaim --min-free-space 5GiB`.
+> For non-solid **RAR4/RAR5** archives, use `--reclaim-archive` (without `--stream-reclaim`).
+> Run `unpackr --help` or `unpackr <command> --help` for every flag and `--json` option.
 
 ---
 
@@ -83,6 +139,8 @@ git clone https://github.com/RahulKumar-007/Unpackr.git
 cd Unpackr
 cargo build --release
 ```
+
+> To build without RAR support, use `--no-default-features` (with whichever optional features you want: `gui`, `bench`, `zstd`, `bzip2`, `deflate64`). Building with default `rar` enabled requires Rust **1.89+**.
 
 ---
 
