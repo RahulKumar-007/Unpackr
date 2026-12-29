@@ -19,6 +19,14 @@ fn run(cli: Cli) -> Result<()> {
             let limit_opt = if limit == 0 { None } else { Some(limit) };
             unpackr::cli::inspect::run_inspect(&archive, json, limit_opt)?;
         }
+        Some(Commands::Check {
+            archive,
+            destination,
+            min_free_bytes,
+            json,
+        }) => {
+            unpackr::cli::plan::run_check(&archive, destination, min_free_bytes, json)?;
+        }
         Some(Commands::Plan {
             archive,
             destination,

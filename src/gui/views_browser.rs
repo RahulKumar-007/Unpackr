@@ -860,6 +860,7 @@ pub struct FsBrowserAction {
     pub open_dir: Option<PathBuf>,
     pub open_archive: Option<PathBuf>,
     pub browse_dialog: bool,
+    pub quick_check_dialog: bool,
 }
 
 pub fn render_fs_browser(
@@ -874,6 +875,7 @@ pub fn render_fs_browser(
         open_dir: None,
         open_archive: None,
         browse_dialog: false,
+        quick_check_dialog: false,
     };
 
     Frame::none()
@@ -913,6 +915,24 @@ pub fn render_fs_browser(
                         .clicked()
                     {
                         act.browse_dialog = true;
+                    }
+                    ui.add_space(SP_8);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Quick Check…")
+                                    .font(Theme::ui_semibold(FS_12))
+                                    .color(t.text),
+                            )
+                            .fill(t.surface)
+                            .stroke(Stroke::new(1.0_f32, t.line))
+                            .rounding(Rounding::same(RADIUS_BTN))
+                            .min_size(Vec2::new(112.0, 32.0)),
+                        )
+                        .on_hover_text("Fast read-only check if a ZIP or RAR fits on disk")
+                        .clicked()
+                    {
+                        act.quick_check_dialog = true;
                     }
                 });
             });

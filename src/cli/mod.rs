@@ -174,6 +174,24 @@ pub enum Commands {
         limit: usize,
     },
 
+    /// Quickly check if a ZIP or RAR archive can be extracted with available disk space (read-only)
+    #[command(visible_alias = "chk")]
+    Check {
+        /// Path to the target archive (.zip, .rar)
+        archive: PathBuf,
+
+        /// Optional destination directory (defaults to archive parent directory)
+        destination: Option<PathBuf>,
+
+        /// Optional minimum free disk space safety floor (default: 0 for true physical check)
+        #[arg(long, visible_alias = "min-free-space", value_parser = parse_byte_size)]
+        min_free_bytes: Option<u64>,
+
+        /// Output quick check result in JSON format
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Analyze archive feasibility, space requirements, and recommended flags (strictly read-only)
     #[command(visible_alias = "p")]
     Plan {

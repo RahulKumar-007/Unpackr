@@ -505,6 +505,31 @@ mod gui_impl {
             }
         }
 
+        fn quick_check_dialog(&mut self) {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Archives (ZIP, RAR)", &["zip", "ZIP", "rar", "RAR"])
+                .add_filter("All files", &["*"])
+                .pick_file()
+            {
+                let dest = path
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                match crate::cli::plan::compute_quick_check(&path, &dest, Some(0)) {
+                    Ok(res) => {
+                        let name = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        self.set_toast(format!("{}: {}", name, res.summary), !res.can_extract);
+                    }
+                    Err(e) => {
+                        self.set_toast(format!("Quick check failed: {}", e), true);
+                    }
+                }
+            }
+        }
+
         fn pick_dest_dialog(&mut self) {
             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                 self.dest_path = dir.display().to_string();
@@ -1944,6 +1969,9 @@ mod gui_impl {
                             if act.browse_dialog {
                                 self.pick_archive_dialog();
                             }
+                            if act.quick_check_dialog {
+                                self.quick_check_dialog();
+                            }
                             if let Some(sub) = act.open_dir {
                                 self.navigate_to(NavTarget::Location(sub));
                             }
@@ -1965,6 +1993,9 @@ mod gui_impl {
                             );
                             if act.browse_dialog {
                                 self.pick_archive_dialog();
+                            }
+                            if act.quick_check_dialog {
+                                self.quick_check_dialog();
                             }
                             if let Some(sub) = act.open_dir {
                                 self.navigate_to(NavTarget::Location(sub));

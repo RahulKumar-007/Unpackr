@@ -684,6 +684,191 @@ pub fn compute_extraction_plan(
     ))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickCheckResult {
+    pub archive_path: PathBuf,
+    pub destination: PathBuf,
+    pub format: String,
+    pub can_extract: bool,
+    pub verdict: PlanVerdict,
+    pub mode: String,
+    pub summary: String,
+    pub archive_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub free_bytes: Option<u64>,
+    pub same_volume: bool,
+    pub required_bytes: u64,
+    pub shortfall_bytes: u64,
+    pub recommended_command: Option<String>,
+    pub reasons: Vec<String>,
+}
+
+/// Fast read-only feasibility check answering whether an archive can physically be extracted.
+/// Defaults the safety floor to `0` so the check reflects real disk capacity instead of a 5 GiB cap.
+pub fn compute_quick_check(
+    archive_path: &Path,
+    destination: &Path,
+    min_free_bytes: Option<u64>,
+) -> Result<QuickCheckResult> {
+    let floor = min_free_bytes.unwrap_or(0);
+    let plan = compute_extraction_plan(archive_path, destination, Some(floor))?;
+
+    let format = if !plan.format.is_rar() && plan.is_zip64 {
+        "Zip64".to_string()
+    } else {
+        plan.format.display_name().to_string()
+    };
+
+    let (can_extract, mode, required_bytes, recommended_command) = match plan.verdict {
+        PlanVerdict::StandardOk => (
+            true,
+            "standard".to_string(),
+            plan.peak_standard_overhead_bytes,
+            Some(format!(
+                "unpackr extract {} {}",
+                plan.archive_path.display(),
+                plan.destination.display()
+            )),
+        ),
+        PlanVerdict::EntryReclaimOk => (
+            true,
+            "entry-reclaim".to_string(),
+            plan.peak_entry_reclaim_overhead_bytes,
+            Some(format!(
+                "unpackr extract --reclaim-archive {} {}",
+                plan.archive_path.display(),
+                plan.destination.display()
+            )),
+        ),
+        PlanVerdict::StreamReclaimRequired => (
+            true,
+            "stream-reclaim".to_string(),
+            plan.peak_stream_reclaim_overhead_bytes,
+            Some(format!(
+                "unpackr extract --reclaim-archive --stream-reclaim {} {}",
+                plan.archive_path.display(),
+                plan.destination.display()
+            )),
+        ),
+        PlanVerdict::Infeasible => (
+            false,
+            "infeasible".to_string(),
+            if plan.same_volume && plan.reclaim_supported {
+                plan.net_expansion_bytes
+            } else {
+                plan.peak_standard_overhead_bytes
+            },
+            None,
+        ),
+        PlanVerdict::Blocked => (
+            false,
+            "blocked".to_string(),
+            plan.peak_standard_overhead_bytes,
+            None,
+        ),
+    };
+
+    let usable = plan
+        .dest_free_bytes
+        .map(|f| f.saturating_sub(floor))
+        .unwrap_or(0);
+    let shortfall_bytes = if can_extract || plan.dest_free_bytes.is_none() {
+        0
+    } else {
+        required_bytes.saturating_sub(usable)
+    };
+
+    let summary = match plan.verdict {
+        PlanVerdict::StandardOk => "YES — fits with standard extraction".to_string(),
+        PlanVerdict::EntryReclaimOk => "YES — fits with --reclaim-archive".to_string(),
+        PlanVerdict::StreamReclaimRequired => {
+            "YES — fits with --reclaim-archive --stream-reclaim".to_string()
+        }
+        PlanVerdict::Blocked => format!(
+            "NO — blocked ({})",
+            plan.reasons
+                .first()
+                .map(|s| s.as_str())
+                .unwrap_or("archive cannot be extracted")
+        ),
+        PlanVerdict::Infeasible => {
+            if plan.same_volume && plan.net_expansion_bytes > usable {
+                format!(
+                    "NO — impossible even after reclaiming the archive (needs {} uncompressed, short by {})",
+                    format_bytes(plan.total_uncompressed_bytes),
+                    format_bytes(plan.net_expansion_bytes.saturating_sub(usable))
+                )
+            } else if shortfall_bytes > 0 {
+                format!(
+                    "NO — not enough free space (needs ~{}, short by {})",
+                    format_bytes(required_bytes),
+                    format_bytes(shortfall_bytes)
+                )
+            } else {
+                "NO — insufficient disk space".to_string()
+            }
+        }
+    };
+
+    Ok(QuickCheckResult {
+        archive_path: plan.archive_path,
+        destination: plan.destination,
+        format,
+        can_extract,
+        verdict: plan.verdict,
+        mode,
+        summary,
+        archive_bytes: plan.archive_logical_bytes,
+        uncompressed_bytes: plan.total_uncompressed_bytes,
+        free_bytes: plan.dest_free_bytes,
+        same_volume: plan.same_volume,
+        required_bytes,
+        shortfall_bytes,
+        recommended_command,
+        reasons: plan.reasons,
+    })
+}
+
+pub fn run_check(
+    archive_path: &Path,
+    destination: Option<PathBuf>,
+    min_free_bytes: Option<u64>,
+    json: bool,
+) -> Result<()> {
+    let dest = destination
+        .or_else(|| archive_path.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let res = compute_quick_check(archive_path, &dest, min_free_bytes)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!("{}", res.summary);
+        println!(
+            "  Format:       {} | Archive: {} -> Uncompressed: {}",
+            res.format,
+            format_bytes(res.archive_bytes),
+            format_bytes(res.uncompressed_bytes)
+        );
+        if let Some(free) = res.free_bytes {
+            println!(
+                "  Free space:   {} (same volume: {})",
+                format_bytes(free),
+                if res.same_volume { "yes" } else { "no" }
+            );
+        }
+        if let Some(cmd) = &res.recommended_command {
+            println!("  Run:          {}", cmd);
+        }
+    }
+
+    if !res.can_extract {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 pub fn run_plan(
     archive_path: &Path,
     destination: Option<PathBuf>,
