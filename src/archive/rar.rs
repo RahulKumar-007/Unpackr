@@ -6,12 +6,16 @@
 //! and cross-checks every file entry's byte offsets against `rars` before allowing in-place
 //! entry-level hole punching.
 //!
-//! Intra-entry `--stream-reclaim` is always disabled (`stream_reclaim_supported = false`).
+//! Intra-entry `--stream-reclaim` is supported exclusively for verified non-solid,
+//! single-volume, unencrypted, non-split RAR5 entries: `m0` (stored) streams directly
+//! from disk with byte-exact progress, while `m1..=m5` use `rars::codec::rar50::Unpack50Decoder`
+//! serially (`with_decode_workers(0)`) with per-compressed-block monotonic progress.
 //! `rars` never writes destination paths directly to disk; all extraction streams into
 //! caller-owned `Write` sinks.
 
 use anyhow::{anyhow, bail, Context, Result};
 use crc32fast::Hasher as Crc32Hasher;
+use rars::codec::rar50::{DecodedChunk, StreamDecodeError, Unpack50Decoder};
 use rars::{
     Archive as RarsArchive, ArchiveFamily, ArchiveMemberDetail, ArchiveMemberHash,
     ArchiveReadOptions, ArchiveReader, Error as RarsError, ExtractionDecision,
@@ -896,7 +900,7 @@ impl RarInspector {
         let scan = match format {
             ArchiveFormat::Rar5 => scan_rar5_blocks(path, sfx_offset)?,
             ArchiveFormat::Rar4 => scan_rar4_blocks(path, sfx_offset)?,
-            ArchiveFormat::Zip => unreachable!(),
+            _ => unreachable!(),
         };
 
         let volumes = discover_volumes(&archive, path);
@@ -1129,6 +1133,20 @@ impl RarInspector {
         };
 
         let reclaim_supported = reclaim_blocked_reason.is_none();
+        let stream_reclaim_supported = reclaim_supported
+            && format == ArchiveFormat::Rar5
+            && archive.as_rar50().is_some_and(|r5| {
+                r5.files().all(|f| {
+                    if f.is_directory() || f.is_redirection() {
+                        return true;
+                    }
+                    f.decoded_compression_info().is_ok_and(|info| {
+                        info.method <= 5
+                            && usize::try_from(info.dictionary_size).is_ok()
+                            && usize::try_from(f.unpacked_size).is_ok()
+                    })
+                })
+            });
         let reclaim_ceiling_offset = if reclaim_supported {
             scan.reclaim_ceiling_offset
         } else {
@@ -1182,7 +1200,7 @@ impl RarInspector {
             is_multi_volume,
             has_encrypted_headers,
             reclaim_supported,
-            stream_reclaim_supported: false,
+            stream_reclaim_supported,
             reclaim_blocked_reason,
             volumes,
             reclaim_ceiling_offset: Some(reclaim_ceiling_offset),
@@ -1210,6 +1228,43 @@ pub enum RarEntryDecision {
 pub enum RarPassOutcome {
     Complete,
     Stopped,
+}
+
+/// Outcome of single-entry RAR5 mid-entry streaming extraction (`--stream-reclaim`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RarStreamOutcome {
+    /// Entry decoded completely and passed declared integrity checks (CRC-32 / BLAKE2sp).
+    Completed {
+        bytes_written: u64,
+        bytes_consumed: u64,
+    },
+    /// Entry hit a streaming-decoder limitation (e.g. `FilteredMember`, unsupported hash,
+    /// or non-eligible header); caller should fall back to normal `RarArchiveSession`
+    /// extraction without mid-entry reclamation.
+    Fallback(String),
+}
+
+/// Internal `Read` wrapper tracking raw archive bytes consumed strictly monotonically.
+struct CountingRead<R: Read> {
+    inner: R,
+    bytes_read: Arc<AtomicU64>,
+    max_bytes: u64,
+}
+
+impl<R: Read> Read for CountingRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let already = self.bytes_read.load(Ordering::Relaxed);
+        let remaining = self.max_bytes.saturating_sub(already);
+        if remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let allowed = (buf.len() as u64).min(remaining) as usize;
+        let n = self.inner.read(&mut buf[..allowed])?;
+        if n > 0 {
+            self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
 }
 
 /// Internal `Write` wrapper that counts accepted bytes without taking ownership of return state.
@@ -1256,6 +1311,7 @@ impl Write for BoundedVecWriter {
 
 /// Opened RAR archive session for streaming extraction into caller-owned `Write` sinks.
 pub struct RarArchiveSession {
+    path: PathBuf,
     archive: RarsArchive,
     extra_volumes: Vec<RarsArchive>,
     volumes: Vec<PathBuf>,
@@ -1493,6 +1549,262 @@ impl RarArchiveSession {
             .map_err(|_| anyhow!("bounded writer lock poisoned"))?;
         Ok(guard.buf.clone())
     }
+
+    /// Streams a single verified non-solid, unencrypted, non-split RAR5 entry with
+    /// strictly monotonic compressed-byte consumption progress for `--stream-reclaim`.
+    ///
+    /// - `m0` (stored): reads directly from the archive `File` range `[data_offset, data_end)`
+    ///   with byte-exact progress.
+    /// - `m1..=m5` (compressed): uses `rars::codec::rar50::Unpack50Decoder` serially
+    ///   (`with_decode_workers(0)`); progress granularity is per RAR5 compressed block
+    ///   (copied into RAM by `rars` before invoking the output sink, never re-read).
+    ///
+    /// `on_progress(confirmed_consumed_offset, uncompressed_bytes_written)` is called
+    /// monotonically with `data_offset <= confirmed_consumed_offset <= data_end`.
+    ///
+    /// If the entry is ineligible or hits `StreamDecodeError::FilteredMember`, returns
+    /// `Ok(RarStreamOutcome::Fallback(reason))` so the caller can fall back safely without
+    /// mid-entry reclamation.
+    pub fn stream_entry_with_progress<W, P>(
+        &self,
+        entry_index: usize,
+        writer: &mut W,
+        mut on_progress: P,
+    ) -> Result<RarStreamOutcome>
+    where
+        W: Write,
+        P: FnMut(u64, u64) -> Result<()>,
+    {
+        if self.is_solid || self.is_multi_volume || self.has_encrypted_headers {
+            return Ok(RarStreamOutcome::Fallback(
+                "RAR archive is solid, multi-volume, or header-encrypted".to_string(),
+            ));
+        }
+        let Some(rar5) = self.archive.as_rar50() else {
+            return Ok(RarStreamOutcome::Fallback(
+                "Mid-entry stream-reclaim is only supported for RAR5 archives".to_string(),
+            ));
+        };
+        let Some(fh) = rar5.files().nth(entry_index) else {
+            bail!(
+                "RAR5 entry index {} out of range (total {})",
+                entry_index,
+                rar5.files().count()
+            );
+        };
+        if fh.encrypted || fh.is_solid() || fh.is_split_before() || fh.is_split_after() {
+            return Ok(RarStreamOutcome::Fallback(
+                "RAR5 entry is encrypted, solid, or split".to_string(),
+            ));
+        }
+        if fh.is_directory() || fh.is_redirection() {
+            return Ok(RarStreamOutcome::Fallback(
+                "RAR5 entry is a directory or symlink".to_string(),
+            ));
+        }
+        if fh.known_unpacked_size().is_none() {
+            return Ok(RarStreamOutcome::Fallback(
+                "RAR5 entry has unknown unpacked size".to_string(),
+            ));
+        }
+        let info = match fh.decoded_compression_info() {
+            Ok(i) => i,
+            Err(e) => {
+                return Ok(RarStreamOutcome::Fallback(format!(
+                    "Unsupported RAR5 compression info: {}",
+                    e
+                )))
+            }
+        };
+        if info.method > 5 {
+            return Ok(RarStreamOutcome::Fallback(format!(
+                "Unsupported RAR5 compression method m{}",
+                info.method
+            )));
+        }
+
+        let data_offset = fh.block.data_range.start as u64;
+        let data_end = fh.block.data_range.end as u64;
+        let packed_size = data_end.saturating_sub(data_offset);
+        if packed_size != fh.packed_size() {
+            return Ok(RarStreamOutcome::Fallback(format!(
+                "RAR5 packed size mismatch (header={}, range={})",
+                fh.packed_size(),
+                packed_size
+            )));
+        }
+
+        // Determine declared integrity checks (CRC-32 and/or BLAKE2sp).
+        let expected_blake2sp: Option<[u8; 32]> = match &fh.hash {
+            Some(h) if h.hash_type == 0x00 && h.data.len() == 32 => {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&h.data);
+                Some(arr)
+            }
+            Some(h) => {
+                return Ok(RarStreamOutcome::Fallback(format!(
+                    "Unsupported RAR5 hash type 0x{:02X}",
+                    h.hash_type
+                )));
+            }
+            None => None,
+        };
+        // Per rars extract.rs, BLAKE2sp supersedes data_crc32 when both are present.
+        let expected_crc32 = if expected_blake2sp.is_some() {
+            None
+        } else {
+            fh.data_crc32
+        };
+
+        let mut file = File::open(&self.path)
+            .with_context(|| format!("Failed to open RAR5 archive {:?}", self.path))?;
+        file.seek(SeekFrom::Start(data_offset))?;
+
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        let mut counting = CountingRead {
+            inner: file.take(packed_size),
+            bytes_read: Arc::clone(&bytes_read),
+            max_bytes: packed_size,
+        };
+
+        let mut crc_hasher = expected_crc32.map(|_| Crc32Hasher::new());
+        let mut blake_hasher = expected_blake2sp.map(|_| blake2s_simd::blake2sp::State::new());
+        let mut written = 0u64;
+        let mut last_reported_offset = data_offset;
+
+        let mut feed_bytes = |bytes: &[u8]| -> Result<u64> {
+            if let Some(h) = crc_hasher.as_mut() {
+                h.update(bytes);
+            }
+            if let Some(h) = blake_hasher.as_mut() {
+                h.update(bytes);
+            }
+            writer.write_all(bytes)?;
+            written = written.saturating_add(bytes.len() as u64);
+            Ok(written)
+        };
+
+        let mut report_progress = |written_now: u64| -> Result<()> {
+            let consumed = bytes_read.load(Ordering::Relaxed).min(packed_size);
+            let abs_offset = data_offset.saturating_add(consumed).min(data_end);
+            if abs_offset >= last_reported_offset {
+                last_reported_offset = abs_offset;
+                on_progress(abs_offset, written_now)?;
+            }
+            Ok(())
+        };
+
+        if info.method == 0 {
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = counting.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let written_now = feed_bytes(&buf[..n])?;
+                report_progress(written_now)?;
+            }
+        } else {
+            let Ok(unpacked_usize) = usize::try_from(fh.unpacked_size) else {
+                return Ok(RarStreamOutcome::Fallback(
+                    "RAR5 entry unpacked size exceeds usize".to_string(),
+                ));
+            };
+            let Ok(dict_usize) = usize::try_from(info.dictionary_size) else {
+                return Ok(RarStreamOutcome::Fallback(
+                    "RAR5 dictionary size exceeds usize".to_string(),
+                ));
+            };
+
+            let mut decoder = Unpack50Decoder::new().with_decode_workers(0);
+            let mut repeat_scratch = [0u8; 8192];
+            let res = decoder.decode_member_from_reader_with_dictionary_to_sink(
+                &mut counting,
+                info.coding_version(),
+                unpacked_usize,
+                dict_usize,
+                false,
+                |chunk| -> Result<()> {
+                    let mut written_now = 0u64;
+                    match chunk {
+                        DecodedChunk::Bytes(bytes) => {
+                            written_now = feed_bytes(bytes)?;
+                        }
+                        DecodedChunk::Repeated { byte, mut len } => {
+                            if repeat_scratch[0] != byte {
+                                repeat_scratch.fill(byte);
+                            }
+                            while len > 0 {
+                                let take = len.min(repeat_scratch.len());
+                                written_now = feed_bytes(&repeat_scratch[..take])?;
+                                len -= take;
+                            }
+                        }
+                    }
+                    report_progress(written_now)?;
+                    Ok(())
+                },
+            );
+
+            match res {
+                Ok(()) => {}
+                Err(StreamDecodeError::FilteredMember) => {
+                    return Ok(RarStreamOutcome::Fallback(
+                        "RAR5 entry uses filters incompatible with Unpack50Decoder streaming"
+                            .to_string(),
+                    ));
+                }
+                Err(StreamDecodeError::Sink(e)) => return Err(e),
+                Err(StreamDecodeError::Decode(e)) => {
+                    return Err(anyhow!(
+                        "RAR5 streaming decode failed at entry {}: {}",
+                        entry_index,
+                        e
+                    ));
+                }
+            }
+        }
+
+        if written != fh.unpacked_size {
+            bail!(
+                "RAR5 entry {} unpacked size mismatch (expected {}, got {})",
+                entry_index,
+                fh.unpacked_size,
+                written
+            );
+        }
+
+        if let (Some(expected), Some(hasher)) = (expected_crc32, crc_hasher) {
+            let actual = hasher.finalize();
+            if actual != expected {
+                bail!(
+                    "RAR5 entry {} CRC-32 mismatch (expected 0x{:08X}, got 0x{:08X})",
+                    entry_index,
+                    expected,
+                    actual
+                );
+            }
+        }
+
+        if let (Some(expected), Some(hasher)) = (expected_blake2sp, blake_hasher) {
+            let actual: [u8; 32] = *hasher.finalize().as_array();
+            if actual != expected {
+                bail!("RAR5 entry {} BLAKE2sp digest mismatch", entry_index);
+            }
+        }
+
+        writer.flush()?;
+        let final_consumed = bytes_read.load(Ordering::Relaxed).min(packed_size);
+        let final_offset = data_offset.saturating_add(final_consumed).min(data_end);
+        if final_offset > last_reported_offset {
+            on_progress(final_offset, written)?;
+        }
+
+        Ok(RarStreamOutcome::Completed {
+            bytes_written: written,
+            bytes_consumed: final_consumed,
+        })
+    }
 }
 
 /// High-level streaming RAR extractor facade.
@@ -1536,6 +1848,7 @@ impl RarExtractor {
         let legacy_encoding = archive.detect_legacy_name_encoding();
 
         Ok(RarArchiveSession {
+            path: path.to_path_buf(),
             archive,
             extra_volumes,
             volumes,
@@ -1631,7 +1944,7 @@ mod tests {
             "expected reclaim_supported, blocked reason: {:?}",
             insp.reclaim_blocked_reason
         );
-        assert!(!insp.stream_reclaim_supported);
+        assert!(insp.stream_reclaim_supported);
         assert!(insp.central_directory_offset <= insp.file_size);
 
         // Locate a.bin and b.txt entries
@@ -2064,5 +2377,85 @@ mod tests {
         assert!(!insp.is_multi_volume);
         assert!(insp.entries[0].has_crc32);
         assert!(!insp.entries[0].is_encrypted());
+    }
+
+    #[test]
+    fn test_rar5_stream_reclaim_stored_and_compressed_monotonic() {
+        if !has_rar_cli() {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let stored_data: Vec<u8> = (0..180 * 1024)
+            .map(|i| ((i * 73 + 11) % 256) as u8)
+            .collect();
+        let comp_data: Vec<u8> =
+            b"highly compressible rar5 streaming block payload 0123456789abcdef\n".repeat(40_000);
+        std::fs::write(dir.path().join("stored.bin"), &stored_data).unwrap();
+        std::fs::write(dir.path().join("comp.txt"), &comp_data).unwrap();
+
+        let stored_rar = dir.path().join("stored.rar");
+        run_rar(
+            dir.path(),
+            &[
+                "a",
+                "-ma5",
+                "-s-",
+                "-m0",
+                "-htb",
+                "stored.rar",
+                "stored.bin",
+            ],
+        );
+        let comp_rar = dir.path().join("comp.rar");
+        run_rar(
+            dir.path(),
+            &["a", "-ma5", "-s-", "-m3", "comp.rar", "comp.txt"],
+        );
+
+        for (rar_path, expected) in [(&stored_rar, &stored_data), (&comp_rar, &comp_data)] {
+            let insp = RarInspector::inspect(rar_path).unwrap();
+            assert!(insp.stream_reclaim_supported);
+            let e = &insp.entries[0];
+            let data_end = e.data_end_offset();
+
+            let session = RarExtractor::open(rar_path, None).unwrap();
+            let mut out = Vec::new();
+            let mut prev = e.data_offset;
+            let mut calls = 0usize;
+            let outcome = session
+                .stream_entry_with_progress(e.index, &mut out, |consumed_abs, _written| {
+                    assert!(
+                        consumed_abs >= prev,
+                        "non-monotonic offset: {} < {}",
+                        consumed_abs,
+                        prev
+                    );
+                    assert!(
+                        consumed_abs <= data_end,
+                        "offset past data_end: {} > {}",
+                        consumed_abs,
+                        data_end
+                    );
+                    prev = consumed_abs;
+                    calls += 1;
+                    Ok(())
+                })
+                .unwrap();
+
+            match outcome {
+                RarStreamOutcome::Completed {
+                    bytes_written,
+                    bytes_consumed,
+                } => {
+                    assert_eq!(bytes_written, expected.len() as u64);
+                    assert!(bytes_consumed <= e.compressed_size);
+                    assert!(calls > 0);
+                    assert_eq!(out, *expected);
+                }
+                RarStreamOutcome::Fallback(reason) => {
+                    panic!("unexpected fallback on plain RAR5 entry: {}", reason);
+                }
+            }
+        }
     }
 }

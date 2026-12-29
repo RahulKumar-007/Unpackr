@@ -2,6 +2,7 @@
 name = "unpackr"
 version = "0.2.1"
 edition = "2021"
+rust-version = "1.89"
 authors = ["Rahul Kumar <chhonkarrahul1362@gmail.com>"]
 description = "Production-quality, low-disk-space archive extraction engine with progressive in-place storage reclamation and native GUI"
 license = "MIT OR Apache-2.0"
@@ -53,6 +54,16 @@ walkdir = "2.5"
 tempfile = "3.10"
 zip = { version = "2.1", default-features = false, features = ["deflate"], optional = true }
 rars = { version = "=0.13.6", default-features = false, features = ["encryption", "cjk-names"], optional = true }
+blake2s_simd = { version = "1.0", optional = true }
+tar = { version = "0.4.47", default-features = false, optional = true }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"], optional = true }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "bzip2", "deflate"], optional = true }
+aes = { version = "0.9", optional = true }
+hmac = { version = "0.13", optional = true }
+sha1 = { version = "0.11", optional = true }
+zeroize = { version = "1.8", optional = true }
+rpassword = "8.0.0"
+globset = "0.4.22"
 clap_complete = "4.5"
 eframe = { version = "0.27.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
 egui_extras = { version = "0.27.2", optional = true }
@@ -77,11 +88,14 @@ criterion = "0.5"
 zip = { version = "2.1", default-features = false, features = ["deflate"] }
 
 [features]
-default = ["bench", "gui", "zstd", "bzip2", "deflate64", "rar"]
+default = ["bench", "gui", "zstd", "bzip2", "deflate64", "rar", "tar", "sevenz", "zip-aes"]
 bench = ["dep:zip"]
-rar = ["dep:rars"]
+rar = ["dep:rars", "dep:blake2s_simd"]
+tar = ["dep:tar", "dep:lzma-rust2"]
+sevenz = ["dep:sevenz-rust2"]
+zip-aes = ["dep:aes", "dep:hmac", "dep:sha1", "dep:zeroize"]
 gui = ["dep:eframe", "dep:egui_extras", "dep:rfd"]
-zstd = ["dep:zstd"]
+zstd = ["dep:zstd", "sevenz-rust2?/zstd"]
 bzip2 = ["dep:bzip2"]
 deflate64 = ["dep:deflate64"]
 

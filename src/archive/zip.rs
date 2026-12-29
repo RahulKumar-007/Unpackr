@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use super::entry::{ArchiveEntryMetadata, CompressionMethod, EntryState, ZipEntryMetadata};
 use super::format::ArchiveFormat;
 use super::identity::compute_archive_identity;
+use super::zip_crypto::{WinZipAesInfo, WinZipAesVersion, ZipEncryptionInfo};
 
 pub const SIGNATURE_LOCAL_FILE_HEADER: u32 = 0x04034b50;
 pub const SIGNATURE_CENTRAL_DIRECTORY: u32 = 0x02014b50;
@@ -59,6 +60,22 @@ pub struct ArchiveInspection {
 
 /// Backward-compatible alias for [`ArchiveInspection`].
 pub type ZipArchiveInspection = ArchiveInspection;
+
+impl ArchiveInspection {
+    /// Returns `true` when safe progressive tail truncation (`ArchiveTailTruncator`)
+    /// is supported for this archive (single-volume, non-overlapping, unencrypted ZIP
+    /// whose Central Directory sits cleanly past all entry payloads).
+    pub fn tail_truncate_supported(&self) -> bool {
+        self.format == ArchiveFormat::Zip
+            && !self.is_multi_volume
+            && !self.has_overlapping_entries
+            && self.reclaim_supported
+            && self
+                .entries
+                .iter()
+                .all(|e| !e.is_encrypted() && e.data_end_offset() <= self.central_directory_offset)
+    }
+}
 
 pub struct ZipInspector;
 
@@ -413,6 +430,8 @@ impl ZipInspector {
             let gp_flags = u16::from_le_bytes([header[8], header[9]]);
             let method_raw = u16::from_le_bytes([header[10], header[11]]);
             let compression_method = CompressionMethod::from_u16(method_raw);
+            let mod_time = u16::from_le_bytes([header[12], header[13]]);
+            let _ = mod_time;
             let crc32 = u32::from_le_bytes([header[16], header[17], header[18], header[19]]);
             let mut comp_size =
                 u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as u64;
@@ -471,6 +490,15 @@ impl ZipInspector {
             // Unix file mode symlink test: S_IFLNK is 0o120000
             let is_symlink = (upper_mode & 0o170000) == 0o120000;
             let is_encrypted = (gp_flags & (1 << 0)) != 0;
+            // Parse WinZip AES extra field (0x9901) if present so AE-2 disables CRC-32 checks
+            // (AE-2 mandates a zero CRC field and authenticates via HMAC-SHA1-80 instead).
+            let aes_info = if method_raw == super::entry::WINZIP_AES_METHOD {
+                WinZipAesInfo::parse_from_extra(&extra_buf)?
+            } else {
+                None
+            };
+            let has_crc32 =
+                !matches!(aes_info, Some(info) if info.version == WinZipAesVersion::Ae2);
 
             entries.push(ZipEntryMetadata {
                 index: idx as usize,
@@ -487,7 +515,7 @@ impl ZipInspector {
                 general_purpose_flags: gp_flags,
                 state: EntryState::Pending,
                 is_encrypted,
-                has_crc32: true,
+                has_crc32,
                 is_solid_continuation: false,
                 is_split: false,
                 unix_mode,
@@ -609,6 +637,59 @@ impl ZipInspector {
                     local_header_offset
                 )
             })
+    }
+
+    /// Reads the Local File Header for `entry` and returns its encryption scheme
+    /// (including WinZip AES `0x9901` details or ZipCrypto check byte).
+    pub fn inspect_entry_encryption(
+        file: &mut File,
+        entry: &ArchiveEntryMetadata,
+    ) -> Result<ZipEncryptionInfo> {
+        if !entry.is_encrypted() {
+            return Ok(ZipEncryptionInfo::None);
+        }
+
+        file.seek(SeekFrom::Start(entry.local_header_offset))?;
+        let mut header = [0u8; 30];
+        file.read_exact(&mut header).with_context(|| {
+            format!(
+                "Failed to read Local File Header for '{}' at offset {}",
+                entry.name, entry.local_header_offset
+            )
+        })?;
+
+        let sig = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        if sig != SIGNATURE_LOCAL_FILE_HEADER {
+            bail!(
+                "Invalid Local File Header signature at offset {}: 0x{:08X}",
+                entry.local_header_offset,
+                sig
+            );
+        }
+
+        let mod_time = u16::from_le_bytes([header[10], header[11]]);
+        let name_len = u16::from_le_bytes([header[26], header[27]]) as u64;
+        let extra_len = u16::from_le_bytes([header[28], header[29]]) as usize;
+
+        if entry.is_winzip_aes() {
+            file.seek(SeekFrom::Current(name_len as i64))?;
+            let mut extra_buf = vec![0u8; extra_len];
+            file.read_exact(&mut extra_buf)?;
+            let info = WinZipAesInfo::parse_from_extra(&extra_buf)?.ok_or_else(|| {
+                anyhow!(
+                    "Encrypted ZIP entry '{}' declares method 99 but is missing extra field 0x9901",
+                    entry.name
+                )
+            })?;
+            Ok(ZipEncryptionInfo::WinZipAes(info))
+        } else {
+            let check_byte = if entry.has_data_descriptor() {
+                (mod_time >> 8) as u8
+            } else {
+                (entry.crc32 >> 24) as u8
+            };
+            Ok(ZipEncryptionInfo::ZipCrypto { check_byte })
+        }
     }
 }
 
