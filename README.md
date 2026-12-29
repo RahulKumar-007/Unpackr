@@ -10,7 +10,7 @@
 [![Documentation](https://docs.rs/unpackr/badge.svg)](https://docs.rs/unpackr)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![CI](https://github.com/RahulKumar-007/Unpackr/actions/workflows/ci.yml/badge.svg)](https://github.com/RahulKumar-007/Unpackr/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg)](#installation)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](#installation)
 
 A fast, safe archive extractor with progressive in-place space reclamation, crash-safe resume, instant feasibility checks, and a Finder-style desktop app — built in pure Rust.
 
@@ -66,10 +66,14 @@ Built with **pure Rust** (`MIT OR Apache-2.0`, zero C/C++ toolchain, no propriet
 | **ZIP / Zip64** *(Stored, Deflate, Deflate64, BZip2, Zstd)* | Yes | Yes | Yes | CRC-32 |
 | **RAR4 / RAR5** *(non-solid, single-volume)* | Yes | Yes | Planned *(disabled in v1)* | CRC-32 / BLAKE2sp + BLAKE3 |
 | **RAR4 / RAR5** *(solid or multi-volume)* | Yes | Blocked *(fail-closed)* | Blocked *(fail-closed)* | CRC-32 / BLAKE2sp + BLAKE3 |
-| **Encrypted archives** | Detected & rejected | Blocked *(fail-closed)* | Blocked *(fail-closed)* | — |
+| **Encrypted RAR4 / RAR5** *(`-p` / `-hp`)* | Yes *(with `--password`)* | Blocked *(fail-closed)* | Blocked *(fail-closed)* | CRC-32 / BLAKE2sp + BLAKE3 |
+| **Encrypted ZIP** | Detected & rejected | Blocked *(fail-closed)* | Blocked *(fail-closed)* | — |
 
 > [!NOTE]
 > Unpackr is **safe by default**. Your source archive is opened read-only and never modified unless you explicitly opt into `--reclaim-archive`, and destructive modes prompt for confirmation first.
+>
+> - **Entry-level reclaim (`--reclaim-archive`):** Extracts and verifies one whole file, then frees that file's bytes from the archive before moving on. Use when your drive fits at least the largest single file.
+> - **Mid-entry streaming (`--stream-reclaim`):** Frees chunks of the archive *while* a single huge file is still extracting (every 32 MiB by default). ZIP only; requires `--reclaim-archive`.
 
 ---
 
@@ -131,6 +135,7 @@ Grab the latest binaries from **[GitHub Releases](https://github.com/RahulKumar-
 
 - **Windows:** `.zip` archive (desktop GUI + CLI)
 - **Linux:** `.AppImage`, `.deb`, `.rpm`, and static CLI `.tar.gz`
+- **macOS:** `.tar.gz` archives (`x86_64` and `arm64`)
 
 ### Build from Source
 
