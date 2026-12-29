@@ -46,6 +46,10 @@ pub struct MethodCounts {
     pub zstd: usize,
     #[serde(default)]
     pub rar: usize,
+    #[serde(default)]
+    pub tar: usize,
+    #[serde(default)]
+    pub sevenz: usize,
     pub unsupported: usize,
 }
 
@@ -90,6 +94,8 @@ pub struct ExtractionPlan {
     pub reclaim_supported: bool,
     #[serde(default = "default_true")]
     pub stream_reclaim_supported: bool,
+    #[serde(default)]
+    pub tail_truncate_supported: bool,
     #[serde(default)]
     pub reclaim_blocked_reason: Option<String>,
     pub total_entries: usize,
@@ -366,6 +372,8 @@ fn build_plan_from_inspection(
         bzip2: 0,
         zstd: 0,
         rar: 0,
+        tar: 0,
+        sevenz: 0,
         unsupported: 0,
     };
     let mut file_count = 0usize;
@@ -407,8 +415,25 @@ fn build_plan_from_inspection(
                     method_counts.unsupported += 1;
                 }
             }
+            CompressionMethod::Unsupported(crate::archive::WINZIP_AES_METHOD) => {
+                if !e.compression_method.is_supported_in_build() {
+                    method_counts.unsupported += 1;
+                }
+            }
             CompressionMethod::Unsupported(_) if e.compression_method.is_rar_method() => {
                 method_counts.rar += 1;
+                if !e.compression_method.is_supported_in_build() {
+                    method_counts.unsupported += 1;
+                }
+            }
+            CompressionMethod::Unsupported(_) if e.compression_method.is_tar_method() => {
+                method_counts.tar += 1;
+                if !e.compression_method.is_supported_in_build() {
+                    method_counts.unsupported += 1;
+                }
+            }
+            CompressionMethod::Unsupported(_) if e.compression_method.is_sevenz_method() => {
+                method_counts.sevenz += 1;
                 if !e.compression_method.is_supported_in_build() {
                     method_counts.unsupported += 1;
                 }
@@ -449,14 +474,18 @@ fn build_plan_from_inspection(
         DEFAULT_STREAM_INTERVAL_BYTES,
     );
 
-    let reclaim_allowed = inspection.reclaim_supported && !inspection.is_solid;
+    let reclaim_allowed =
+        inspection.reclaim_supported && !inspection.is_solid && encrypted_entries == 0;
     let stream_reclaim_allowed = reclaim_allowed && inspection.stream_reclaim_supported;
+    let tail_truncate_supported = inspection.tail_truncate_supported() && encrypted_entries == 0;
     let effective_blocked_reason = if !inspection.reclaim_supported {
         inspection.reclaim_blocked_reason.clone().or_else(|| {
             Some("archive layout or format does not support in-place reclamation".to_string())
         })
     } else if inspection.is_solid {
         Some("solid archives share compression history across entries; in-place reclamation is forbidden".to_string())
+    } else if encrypted_entries > 0 {
+        Some("encrypted archives are read-only; in-place reclamation is disabled".to_string())
     } else if inspection.has_overlapping_entries {
         Some("overlapping entry byte ranges forbid in-place reclamation".to_string())
     } else {
@@ -475,9 +504,19 @@ fn build_plan_from_inspection(
         ));
     }
     if encrypted_entries > 0 {
-        if has_password && inspection.format.is_rar() {
+        let format_supports_password = inspection.format.is_zip()
+            || inspection.format.is_rar()
+            || inspection.format.is_sevenz();
+        if has_password && format_supports_password {
             reasons.push(format!(
-                "{} encrypted RAR entries (read-only extraction with supplied password; in-place reclamation disabled)",
+                "{} encrypted {} entries (read-only extraction with supplied password; in-place reclamation disabled)",
+                encrypted_entries,
+                inspection.format.display_name()
+            ));
+        } else if format_supports_password {
+            verdict = PlanVerdict::Blocked;
+            reasons.push(format!(
+                "{} entries are encrypted (provide --password, --password-stdin, or -P/--prompt-password)",
                 encrypted_entries
             ));
         } else {
@@ -529,7 +568,11 @@ fn build_plan_from_inspection(
             && peak_stream_reclaim_overhead_bytes <= usable_dest
         {
             verdict = PlanVerdict::StreamReclaimRequired;
-            reasons.push("Entry-level reclamation exceeds free space; mid-entry --reclaim-archive --stream-reclaim fits safely".to_string());
+            if inspection.format == ArchiveFormat::Rar5 {
+                reasons.push("Entry-level reclamation exceeds free space; mid-entry --reclaim-archive --stream-reclaim fits safely (per-block granularity)".to_string());
+            } else {
+                reasons.push("Entry-level reclamation exceeds free space; mid-entry --reclaim-archive --stream-reclaim fits safely".to_string());
+            }
         } else if !same_volume {
             verdict = PlanVerdict::Infeasible;
             reasons.push("Archive and destination are on different volumes; reclaiming archive does not free space on destination volume".to_string());
@@ -607,6 +650,7 @@ fn build_plan_from_inspection(
         has_encrypted_headers: inspection.has_encrypted_headers,
         reclaim_supported: reclaim_allowed,
         stream_reclaim_supported: stream_reclaim_allowed,
+        tail_truncate_supported,
         reclaim_blocked_reason: effective_blocked_reason,
         total_entries: inspection.total_entries,
         file_count,
@@ -755,7 +799,7 @@ pub fn compute_quick_check_with_password(
     let plan =
         compute_extraction_plan_with_password(archive_path, destination, Some(floor), password)?;
 
-    let format = if !plan.format.is_rar() && plan.is_zip64 {
+    let format = if plan.format.is_zip() && plan.is_zip64 {
         "Zip64".to_string()
     } else {
         plan.format.display_name().to_string()
@@ -824,7 +868,12 @@ pub fn compute_quick_check_with_password(
         PlanVerdict::StandardOk => "YES — fits with standard extraction".to_string(),
         PlanVerdict::EntryReclaimOk => "YES — fits with --reclaim-archive".to_string(),
         PlanVerdict::StreamReclaimRequired => {
-            "YES — fits with --reclaim-archive --stream-reclaim".to_string()
+            if plan.format == ArchiveFormat::Rar5 {
+                "YES — fits with --reclaim-archive --stream-reclaim (per-block granularity)"
+                    .to_string()
+            } else {
+                "YES — fits with --reclaim-archive --stream-reclaim".to_string()
+            }
         }
         PlanVerdict::Blocked => format!(
             "NO — blocked ({})",
@@ -882,13 +931,38 @@ pub fn compute_quick_check_with_password(
     })
 }
 
+pub fn format_check_text(res: &QuickCheckResult) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", res.summary);
+    let _ = writeln!(
+        out,
+        "  Format:       {} | Archive: {} -> Uncompressed: {}",
+        res.format,
+        format_bytes(res.archive_bytes),
+        format_bytes(res.uncompressed_bytes)
+    );
+    if let Some(free) = res.free_bytes {
+        let _ = writeln!(
+            out,
+            "  Free space:   {} (same volume: {})",
+            format_bytes(free),
+            if res.same_volume { "yes" } else { "no" }
+        );
+    }
+    if let Some(cmd) = &res.recommended_command {
+        let _ = writeln!(out, "  Run:          {}", cmd);
+    }
+    out
+}
+
 pub fn run_check(
     archive_path: &Path,
     destination: Option<PathBuf>,
     min_free_bytes: Option<u64>,
     json: bool,
 ) -> Result<()> {
-    run_check_with_password(archive_path, destination, min_free_bytes, None, json)
+    run_check_with_options(archive_path, destination, min_free_bytes, None, json, None)
 }
 
 pub fn run_check_with_password(
@@ -898,32 +972,40 @@ pub fn run_check_with_password(
     password: Option<&[u8]>,
     json: bool,
 ) -> Result<()> {
+    run_check_with_options(
+        archive_path,
+        destination,
+        min_free_bytes,
+        password,
+        json,
+        None,
+    )
+}
+
+pub fn run_check_with_options(
+    archive_path: &Path,
+    destination: Option<PathBuf>,
+    min_free_bytes: Option<u64>,
+    password: Option<&[u8]>,
+    json: bool,
+    report_path: Option<&Path>,
+) -> Result<()> {
     let dest = destination
         .or_else(|| archive_path.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
     let res = compute_quick_check_with_password(archive_path, &dest, min_free_bytes, password)?;
+    let text = format_check_text(&res);
+
+    if let Some(path) = report_path {
+        let json_val = serde_json::to_value(&res)?;
+        crate::cli::write_report_file(path, json, &json_val, &text)?;
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&res)?);
     } else {
-        println!("{}", res.summary);
-        println!(
-            "  Format:       {} | Archive: {} -> Uncompressed: {}",
-            res.format,
-            format_bytes(res.archive_bytes),
-            format_bytes(res.uncompressed_bytes)
-        );
-        if let Some(free) = res.free_bytes {
-            println!(
-                "  Free space:   {} (same volume: {})",
-                format_bytes(free),
-                if res.same_volume { "yes" } else { "no" }
-            );
-        }
-        if let Some(cmd) = &res.recommended_command {
-            println!("  Run:          {}", cmd);
-        }
+        print!("{}", text);
     }
 
     if !res.can_extract {
@@ -932,45 +1014,30 @@ pub fn run_check_with_password(
     Ok(())
 }
 
-pub fn run_plan(
-    archive_path: &Path,
-    destination: Option<PathBuf>,
-    min_free_bytes: Option<u64>,
-    json: bool,
-) -> Result<()> {
-    run_plan_with_password(archive_path, destination, min_free_bytes, None, json)
-}
-
-pub fn run_plan_with_password(
-    archive_path: &Path,
-    destination: Option<PathBuf>,
-    min_free_bytes: Option<u64>,
-    password: Option<&[u8]>,
-    json: bool,
-) -> Result<()> {
-    let dest = destination
-        .or_else(|| archive_path.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    let plan =
-        compute_extraction_plan_with_password(archive_path, &dest, min_free_bytes, password)?;
-
-    if json {
-        println!("{}", serde_json::to_string_pretty(&plan)?);
-        return Ok(());
-    }
-
-    println!("================================================================================");
-    println!("                         UNPACKR PRE-FLIGHT PLAN                                ");
-    println!("================================================================================");
-    println!("Archive:              {}", plan.archive_path.display());
-    println!("Destination:          {}", plan.destination.display());
-    println!(
+pub fn format_plan_text(plan: &ExtractionPlan) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "================================================================================"
+    );
+    let _ = writeln!(
+        out,
+        "                         UNPACKR PRE-FLIGHT PLAN                                "
+    );
+    let _ = writeln!(
+        out,
+        "================================================================================"
+    );
+    let _ = writeln!(out, "Archive:              {}", plan.archive_path.display());
+    let _ = writeln!(out, "Destination:          {}", plan.destination.display());
+    let _ = writeln!(
+        out,
         "Archive Size:         {} logical / {} physical",
         format_bytes(plan.archive_logical_bytes),
         format_bytes(plan.archive_physical_bytes)
     );
-    let format_label = if !plan.format.is_rar() && plan.is_zip64 {
+    let format_label = if plan.format.is_zip() && plan.is_zip64 {
         "Zip64"
     } else {
         plan.format.display_name()
@@ -981,7 +1048,8 @@ pub fn run_plan_with_password(
         } else {
             "No".to_string()
         };
-        println!(
+        let _ = writeln!(
+            out,
             "Entries:              {} total ({} files, {} dirs) | Format: {} | Solid: {} | Multi-Volume: {}",
             plan.total_entries,
             plan.file_count,
@@ -990,8 +1058,9 @@ pub fn run_plan_with_password(
             if plan.is_solid { "Yes" } else { "No" },
             mv
         );
-    } else {
-        println!(
+    } else if plan.format.is_zip() {
+        let _ = writeln!(
+            out,
             "Entries:              {} total ({} files, {} dirs) | Format: {} | Zip64: {}",
             plan.total_entries,
             plan.file_count,
@@ -999,25 +1068,46 @@ pub fn run_plan_with_password(
             format_label,
             if plan.is_zip64 { "Yes" } else { "No" }
         );
+    } else if plan.format.is_sevenz() {
+        let _ = writeln!(
+            out,
+            "Entries:              {} total ({} files, {} dirs) | Format: {} | Solid: {}",
+            plan.total_entries,
+            plan.file_count,
+            plan.dir_count,
+            format_label,
+            if plan.is_solid { "Yes" } else { "No" }
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Entries:              {} total ({} files, {} dirs) | Format: {} (read-only stream)",
+            plan.total_entries, plan.file_count, plan.dir_count, format_label
+        );
     }
-    println!(
+    let _ = writeln!(
+        out,
         "Totals:               {} compressed -> {} uncompressed (net expansion: {})",
         format_bytes(plan.total_compressed_bytes),
         format_bytes(plan.total_uncompressed_bytes),
         format_bytes(plan.net_expansion_bytes)
     );
-    println!(
-        "Methods:              Stored={}, Deflate={}, Deflate64={}, BZip2={}, Zstd={}, RAR={}, Unsupported={}",
+    let _ = writeln!(
+        out,
+        "Methods:              Stored={}, Deflate={}, Deflate64={}, BZip2={}, Zstd={}, RAR={}, TAR={}, 7Z={}, Unsupported={}",
         plan.method_counts.stored,
         plan.method_counts.deflate,
         plan.method_counts.deflate64,
         plan.method_counts.bzip2,
         plan.method_counts.zstd,
         plan.method_counts.rar,
+        plan.method_counts.tar,
+        plan.method_counts.sevenz,
         plan.method_counts.unsupported
     );
-    if plan.format.is_rar() {
-        println!(
+    if plan.format.is_rar() || plan.format.is_sevenz() {
+        let _ = writeln!(
+            out,
             "Flags / Risks:        encrypted={}, enc_headers={}, overlaps={}",
             plan.encrypted_entries,
             if plan.has_encrypted_headers {
@@ -1031,8 +1121,9 @@ pub fn run_plan_with_password(
                 "No"
             }
         );
-    } else {
-        println!(
+    } else if plan.format.is_zip() {
+        let _ = writeln!(
+            out,
             "Flags / Risks:        encrypted={}, data_desc={}, overlaps={}",
             plan.encrypted_entries,
             plan.data_descriptor_entries,
@@ -1042,20 +1133,52 @@ pub fn run_plan_with_password(
                 "No"
             }
         );
+    } else {
+        let _ = writeln!(
+            out,
+            "Flags / Risks:        encrypted={}, read_only_stream=Yes",
+            plan.encrypted_entries
+        );
     }
-    println!(
-        "Reclaim Support:      entry={}, stream={}",
-        if plan.reclaim_supported { "Yes" } else { "No" },
-        if plan.stream_reclaim_supported {
-            "Yes"
-        } else {
-            "No"
-        }
-    );
+    if plan.format.is_zip() {
+        let _ = writeln!(
+            out,
+            "Reclaim Support:      entry={}, stream={}, tail_truncate={}",
+            if plan.reclaim_supported { "Yes" } else { "No" },
+            if plan.stream_reclaim_supported {
+                "Yes"
+            } else {
+                "No"
+            },
+            if plan.tail_truncate_supported {
+                "Yes"
+            } else {
+                "No"
+            }
+        );
+    } else if plan.format == ArchiveFormat::Rar5 && plan.stream_reclaim_supported {
+        let _ = writeln!(
+            out,
+            "Reclaim Support:      entry={}, stream=Yes (per-block granularity)",
+            if plan.reclaim_supported { "Yes" } else { "No" }
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Reclaim Support:      entry={}, stream={}",
+            if plan.reclaim_supported { "Yes" } else { "No" },
+            if plan.stream_reclaim_supported {
+                "Yes"
+            } else {
+                "No"
+            }
+        );
+    }
     if let Some(ref reason) = plan.reclaim_blocked_reason {
-        println!("Reclaim Blocked:      {}", reason);
+        let _ = writeln!(out, "Reclaim Blocked:      {}", reason);
     }
-    println!(
+    let _ = writeln!(
+        out,
         "Reclaim Writable:     {}",
         if plan.archive_writable_for_reclaim {
             "Yes".to_string()
@@ -1068,21 +1191,24 @@ pub fn run_plan_with_password(
             )
         }
     );
-    println!(
+    let _ = writeln!(
+        out,
         "Sparse Support:       dest={:?}, archive={:?}, granularity={}",
         plan.dest_sparse_supported,
         plan.archive_sparse_supported,
         format_bytes(plan.sparse_granularity_bytes)
     );
     if let Some(f) = plan.dest_free_bytes {
-        println!(
+        let _ = writeln!(
+            out,
             "Free Space (dest):    {} (same volume as archive: {})",
             format_bytes(f),
             if plan.same_volume { "Yes" } else { "No" }
         );
     }
     if let Some(ref largest) = plan.largest_entry {
-        println!(
+        let _ = writeln!(
+            out,
             "Largest Entry:        {} ({} compressed / {} uncompressed, {})",
             largest.name,
             format_bytes(largest.compressed_size),
@@ -1090,33 +1216,53 @@ pub fn run_plan_with_password(
             largest.method
         );
     }
-    println!("--------------------------------------------------------------------------------");
-    println!(
+    let _ = writeln!(
+        out,
+        "--------------------------------------------------------------------------------"
+    );
+    let _ = writeln!(
+        out,
         "Peak Standard:        {}",
         format_bytes(plan.peak_standard_overhead_bytes)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "Peak Entry-Reclaim:   {}",
         format_bytes(plan.peak_entry_reclaim_overhead_bytes)
     );
     if plan.stream_reclaim_supported {
-        println!(
-            "Peak Stream-Reclaim:  {}",
-            format_bytes(plan.peak_stream_reclaim_overhead_bytes)
+        let suffix = if plan.format == ArchiveFormat::Rar5 {
+            " (per-block granularity)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "Peak Stream-Reclaim:  {}{}",
+            format_bytes(plan.peak_stream_reclaim_overhead_bytes),
+            suffix
         );
     } else {
-        println!(
+        let _ = writeln!(
+            out,
             "Peak Stream-Reclaim:  Not supported for {}",
             plan.format.display_name()
         );
     }
     if let Some(ref peaks) = plan.entry_order_peaks {
         if plan.is_solid {
-            println!("Entry-Order Peaks:    offset only (solid archive; reordering disabled)");
+            let _ = writeln!(
+                out,
+                "Entry-Order Peaks:    offset only (solid archive; reordering disabled)"
+            );
         } else if !plan.reclaim_supported {
-            println!("Entry-Order Peaks:    offset only (reclamation unavailable)");
+            let _ = writeln!(
+                out,
+                "Entry-Order Peaks:    offset only (reclamation unavailable)"
+            );
         } else {
-            println!(
+            let _ = writeln!(
+                out,
                 "Entry-Order Peaks:    offset={}, smallest-first={}, best-ratio={}",
                 format_bytes(peaks.offset),
                 format_bytes(peaks.smallest_first),
@@ -1124,19 +1270,81 @@ pub fn run_plan_with_password(
             );
         }
     }
-    println!(
+    let _ = writeln!(
+        out,
         "Safety Floor:         {}",
         format_bytes(plan.recommended_min_free_bytes)
     );
-    println!("--------------------------------------------------------------------------------");
-    println!("Verdict:              {}", plan.verdict.as_str());
+    let _ = writeln!(
+        out,
+        "--------------------------------------------------------------------------------"
+    );
+    let _ = writeln!(out, "Verdict:              {}", plan.verdict.as_str());
     for reason in &plan.reasons {
-        println!("  - {}", reason);
+        let _ = writeln!(out, "  - {}", reason);
     }
     if let Some(ref cmd) = plan.recommended_command {
-        println!("Recommended Command:  {}", cmd);
+        let _ = writeln!(out, "Recommended Command:  {}", cmd);
     }
-    println!("================================================================================");
+    let _ = writeln!(
+        out,
+        "================================================================================"
+    );
+    out
+}
+
+pub fn run_plan(
+    archive_path: &Path,
+    destination: Option<PathBuf>,
+    min_free_bytes: Option<u64>,
+    json: bool,
+) -> Result<()> {
+    run_plan_with_options(archive_path, destination, min_free_bytes, None, json, None)
+}
+
+pub fn run_plan_with_password(
+    archive_path: &Path,
+    destination: Option<PathBuf>,
+    min_free_bytes: Option<u64>,
+    password: Option<&[u8]>,
+    json: bool,
+) -> Result<()> {
+    run_plan_with_options(
+        archive_path,
+        destination,
+        min_free_bytes,
+        password,
+        json,
+        None,
+    )
+}
+
+pub fn run_plan_with_options(
+    archive_path: &Path,
+    destination: Option<PathBuf>,
+    min_free_bytes: Option<u64>,
+    password: Option<&[u8]>,
+    json: bool,
+    report_path: Option<&Path>,
+) -> Result<()> {
+    let dest = destination
+        .or_else(|| archive_path.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let plan =
+        compute_extraction_plan_with_password(archive_path, &dest, min_free_bytes, password)?;
+    let text = format_plan_text(&plan);
+
+    if let Some(path) = report_path {
+        let json_val = serde_json::to_value(&plan)?;
+        crate::cli::write_report_file(path, json, &json_val, &text)?;
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        print!("{}", text);
+    }
     Ok(())
 }
 
@@ -1615,5 +1823,310 @@ mod tests {
         assert_eq!(blocked.verdict, PlanVerdict::Blocked);
         assert!(blocked.summary.starts_with("NO"));
         assert!(blocked.recommended_command.is_none());
+    }
+
+    #[test]
+    fn test_plan_encrypted_zip_with_password_is_standard_ok_readonly() {
+        let dir = TempDir::new().unwrap();
+        let enc_zip = dir.path().join("enc_pw.zip");
+        make_raw_stored_zip(&enc_zip, "secret.bin", 0x0001, &[5u8; 256]);
+
+        let blocked =
+            compute_extraction_plan_with_password(&enc_zip, dir.path(), Some(0), None).unwrap();
+        assert_eq!(blocked.verdict, PlanVerdict::Blocked);
+        assert!(blocked
+            .reasons
+            .iter()
+            .any(|r| r.contains("--password-stdin")));
+
+        let pw = b"top-secret-password-never-echo";
+        let ok =
+            compute_extraction_plan_with_password(&enc_zip, dir.path(), Some(0), Some(pw)).unwrap();
+        assert_eq!(ok.verdict, PlanVerdict::StandardOk);
+        assert!(!ok.reclaim_supported);
+        assert!(!ok.stream_reclaim_supported);
+        assert!(!ok.tail_truncate_supported);
+        let text = format_plan_text(&ok);
+        assert!(text.contains("tail_truncate=No"));
+        assert!(!text.contains("top-secret-password-never-echo"));
+        let json = serde_json::to_string(&ok).unwrap();
+        assert!(!json.contains("top-secret-password-never-echo"));
+    }
+
+    #[test]
+    fn test_plan_tar_and_sevenz_method_counts_and_readonly() {
+        let tar_entry = make_synthetic_entry(
+            "archive.bin",
+            CompressionMethod::from_tar_format(ArchiveFormat::TarGz),
+            100,
+            1024,
+            0,
+            false,
+            None,
+        );
+        let tar_insp = ArchiveInspection {
+            path: PathBuf::from("data.tar.gz"),
+            file_size: 100,
+            identity: "tar-id".to_string(),
+            total_entries: 1,
+            total_uncompressed_size: 1024,
+            total_compressed_size: 100,
+            central_directory_offset: 100,
+            central_directory_size: 0,
+            is_zip64: false,
+            has_overlapping_entries: false,
+            entries: vec![tar_entry],
+            format: ArchiveFormat::TarGz,
+            is_solid: false,
+            is_multi_volume: false,
+            has_encrypted_headers: false,
+            reclaim_supported: false,
+            stream_reclaim_supported: false,
+            reclaim_blocked_reason: Some("TAR streams are read-only".to_string()),
+            volumes: vec![PathBuf::from("data.tar.gz")],
+            reclaim_ceiling_offset: None,
+        };
+        let tar_plan = build_plan_from_inspection(
+            &tar_insp,
+            Path::new("data.tar.gz"),
+            Path::new("."),
+            100,
+            true,
+            None,
+            Some(true),
+            Some(true),
+            4096,
+            Some(64 * 1024),
+            Some(64 * 1024),
+            true,
+            Some(0),
+            false,
+        );
+        assert_eq!(tar_plan.method_counts.tar, 1);
+        assert_eq!(tar_plan.method_counts.sevenz, 0);
+        assert!(!tar_plan.reclaim_supported);
+        assert!(!tar_plan.tail_truncate_supported);
+        if cfg!(feature = "tar") {
+            assert_eq!(tar_plan.verdict, PlanVerdict::StandardOk);
+        }
+        let tar_text = format_plan_text(&tar_plan);
+        assert!(tar_text.contains("TAR=1"));
+        assert!(tar_text.contains("TAR.GZ"));
+        assert!(tar_text.contains("read-only stream"));
+
+        let sz_entry = make_synthetic_entry(
+            "payload.bin",
+            CompressionMethod::from_sevenz_method("LZMA2"),
+            200,
+            2048,
+            0,
+            false,
+            None,
+        );
+        let sz_insp = ArchiveInspection {
+            path: PathBuf::from("data.7z"),
+            file_size: 200,
+            identity: "sz-id".to_string(),
+            total_entries: 1,
+            total_uncompressed_size: 2048,
+            total_compressed_size: 200,
+            central_directory_offset: 200,
+            central_directory_size: 0,
+            is_zip64: false,
+            has_overlapping_entries: false,
+            entries: vec![sz_entry],
+            format: ArchiveFormat::SevenZ,
+            is_solid: true,
+            is_multi_volume: false,
+            has_encrypted_headers: false,
+            reclaim_supported: false,
+            stream_reclaim_supported: false,
+            reclaim_blocked_reason: Some("7Z archives are read-only".to_string()),
+            volumes: vec![PathBuf::from("data.7z")],
+            reclaim_ceiling_offset: None,
+        };
+        let sz_plan = build_plan_from_inspection(
+            &sz_insp,
+            Path::new("data.7z"),
+            Path::new("."),
+            200,
+            true,
+            None,
+            Some(true),
+            Some(true),
+            4096,
+            Some(64 * 1024),
+            Some(64 * 1024),
+            true,
+            Some(0),
+            false,
+        );
+        assert_eq!(sz_plan.method_counts.sevenz, 1);
+        assert_eq!(sz_plan.method_counts.tar, 0);
+        if cfg!(feature = "sevenz") {
+            assert_eq!(sz_plan.verdict, PlanVerdict::StandardOk);
+        }
+        assert!(format_plan_text(&sz_plan).contains("7Z=1"));
+    }
+
+    #[test]
+    fn test_plan_rar5_nonsolid_stream_reclaim_per_block() {
+        let comp = 64 * 1024 * 1024u64;
+        let uncomp = 96 * 1024 * 1024u64;
+        let entry = make_synthetic_entry(
+            "huge.bin",
+            CompressionMethod::from_rar5_method(3),
+            comp,
+            uncomp,
+            4096,
+            true,
+            Some(4096 + comp),
+        );
+        let insp = ArchiveInspection {
+            path: PathBuf::from("stream.rar"),
+            file_size: comp + 4096,
+            identity: "rar5-stream-id".to_string(),
+            total_entries: 1,
+            total_uncompressed_size: uncomp,
+            total_compressed_size: comp,
+            central_directory_offset: comp + 4096,
+            central_directory_size: 0,
+            is_zip64: false,
+            has_overlapping_entries: false,
+            entries: vec![entry],
+            format: ArchiveFormat::Rar5,
+            is_solid: false,
+            is_multi_volume: false,
+            has_encrypted_headers: false,
+            reclaim_supported: true,
+            stream_reclaim_supported: true,
+            reclaim_blocked_reason: None,
+            volumes: vec![PathBuf::from("stream.rar")],
+            reclaim_ceiling_offset: Some(comp + 4096),
+        };
+        let plan = build_plan_from_inspection(
+            &insp,
+            Path::new("stream.rar"),
+            Path::new("."),
+            comp + 4096,
+            true,
+            None,
+            Some(true),
+            Some(true),
+            4096,
+            Some(80 * 1024 * 1024),
+            Some(80 * 1024 * 1024),
+            true,
+            Some(0),
+            false,
+        );
+        if cfg!(feature = "rar") {
+            assert!(plan.stream_reclaim_supported);
+            assert_eq!(plan.verdict, PlanVerdict::StreamReclaimRequired);
+            let text = format_plan_text(&plan);
+            assert!(text.contains("per-block granularity"));
+        }
+    }
+
+    #[test]
+    fn test_plan_zip_tail_truncate_and_report_export() {
+        let dir = TempDir::new().unwrap();
+        let zip_path = dir.path().join("plain.zip");
+        make_raw_stored_zip(&zip_path, "hello.bin", 0, b"hello tail truncate");
+
+        let plan = compute_extraction_plan(&zip_path, dir.path(), Some(0)).unwrap();
+        assert!(plan.tail_truncate_supported);
+        let text = format_plan_text(&plan);
+        assert!(text.contains("tail_truncate=Yes"));
+
+        let report_txt = dir.path().join("reports/plan.txt");
+        run_plan_with_options(
+            &zip_path,
+            Some(dir.path().to_path_buf()),
+            Some(0),
+            None,
+            false,
+            Some(&report_txt),
+        )
+        .unwrap();
+        assert!(std::fs::read_to_string(&report_txt)
+            .unwrap()
+            .contains("UNPACKR PRE-FLIGHT PLAN"));
+
+        let report_json = dir.path().join("reports/check.json");
+        run_check_with_options(
+            &zip_path,
+            Some(dir.path().to_path_buf()),
+            Some(0),
+            None,
+            false,
+            Some(&report_json),
+        )
+        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report_json).unwrap()).unwrap();
+        assert_eq!(parsed["can_extract"], true);
+    }
+
+    #[test]
+    fn test_plan_winzip_aes_method_99_supported_when_feature_enabled() {
+        let mut entry = make_synthetic_entry(
+            "aes.bin",
+            CompressionMethod::Unsupported(crate::archive::WINZIP_AES_METHOD),
+            128,
+            100,
+            64,
+            false,
+            None,
+        );
+        entry.is_encrypted = true;
+        entry.has_crc32 = false;
+        let insp = ArchiveInspection {
+            path: PathBuf::from("aes.zip"),
+            file_size: 256,
+            identity: "aes-id".to_string(),
+            total_entries: 1,
+            total_uncompressed_size: 100,
+            total_compressed_size: 128,
+            central_directory_offset: 200,
+            central_directory_size: 56,
+            is_zip64: false,
+            has_overlapping_entries: false,
+            entries: vec![entry],
+            format: ArchiveFormat::Zip,
+            is_solid: false,
+            is_multi_volume: false,
+            has_encrypted_headers: false,
+            reclaim_supported: true,
+            stream_reclaim_supported: true,
+            reclaim_blocked_reason: None,
+            volumes: vec![PathBuf::from("aes.zip")],
+            reclaim_ceiling_offset: None,
+        };
+        let plan = build_plan_from_inspection(
+            &insp,
+            Path::new("aes.zip"),
+            Path::new("."),
+            256,
+            true,
+            None,
+            Some(true),
+            Some(true),
+            4096,
+            Some(64 * 1024),
+            Some(64 * 1024),
+            true,
+            Some(0),
+            true,
+        );
+        if cfg!(feature = "zip-aes") {
+            assert_eq!(plan.method_counts.unsupported, 0);
+            assert_eq!(plan.verdict, PlanVerdict::StandardOk);
+            assert!(!plan.reclaim_supported);
+            assert!(!plan.tail_truncate_supported);
+        } else {
+            assert_eq!(plan.method_counts.unsupported, 1);
+            assert_eq!(plan.verdict, PlanVerdict::Blocked);
+        }
     }
 }

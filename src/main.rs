@@ -14,15 +14,19 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Inspect {
             archive,
             password,
+            password_stdin,
+            prompt_password,
             json,
             limit,
         }) => {
+            let resolved_pw =
+                unpackr::cli::resolve_password(password, password_stdin, prompt_password)?;
             let limit_opt = if limit == 0 { None } else { Some(limit) };
             unpackr::cli::inspect::run_inspect_with_password(
                 &archive,
                 json,
                 limit_opt,
-                password.as_deref().map(str::as_bytes),
+                resolved_pw.as_deref().map(str::as_bytes),
             )?;
         }
         Some(Commands::Check {
@@ -30,14 +34,20 @@ fn run(cli: Cli) -> Result<()> {
             destination,
             min_free_bytes,
             password,
+            password_stdin,
+            prompt_password,
+            report,
             json,
         }) => {
-            unpackr::cli::plan::run_check_with_password(
+            let resolved_pw =
+                unpackr::cli::resolve_password(password, password_stdin, prompt_password)?;
+            unpackr::cli::plan::run_check_with_options(
                 &archive,
                 destination,
                 min_free_bytes,
-                password.as_deref().map(str::as_bytes),
+                resolved_pw.as_deref().map(str::as_bytes),
                 json,
+                report.as_deref(),
             )?;
         }
         Some(Commands::Plan {
@@ -45,14 +55,20 @@ fn run(cli: Cli) -> Result<()> {
             destination,
             min_free_bytes,
             password,
+            password_stdin,
+            prompt_password,
+            report,
             json,
         }) => {
-            unpackr::cli::plan::run_plan_with_password(
+            let resolved_pw =
+                unpackr::cli::resolve_password(password, password_stdin, prompt_password)?;
+            unpackr::cli::plan::run_plan_with_options(
                 &archive,
                 destination,
                 min_free_bytes,
-                password.as_deref().map(str::as_bytes),
+                resolved_pw.as_deref().map(str::as_bytes),
                 json,
+                report.as_deref(),
             )?;
         }
         Some(Commands::Extract {
@@ -62,12 +78,16 @@ fn run(cli: Cli) -> Result<()> {
             no_sparse,
             max_ratio,
             reclaim_archive,
+            reclaim_mode,
             stream_reclaim,
             min_free_bytes,
             max_disk_overhead,
             stream_reclaim_interval,
             io_buffer_size,
             entry_order,
+            include,
+            exclude,
+            dry_run,
             allow_sleep,
             delete_archive_after_verify,
             yes,
@@ -76,10 +96,15 @@ fn run(cli: Cli) -> Result<()> {
             max_entries,
             state_dir,
             password,
+            password_stdin,
+            prompt_password,
             json,
             progress_json,
         }) => {
-            if (reclaim_archive || stream_reclaim)
+            let resolved_pw =
+                unpackr::cli::resolve_password(password, password_stdin, prompt_password)?;
+            if !dry_run
+                && (reclaim_archive || stream_reclaim)
                 && !unpackr::cli::confirm_destructive_reclaim(
                     &archive,
                     &destination,
@@ -116,16 +141,16 @@ fn run(cli: Cli) -> Result<()> {
                 allow_sleep,
                 delete_archive_after_verify,
                 entry_order,
-                password,
-                reclaim_mode: unpackr::reclamation::ReclaimMode::Auto,
-                include_patterns: Vec::new(),
-                exclude_patterns: Vec::new(),
-                dry_run: false,
+                password: resolved_pw,
+                reclaim_mode: reclaim_mode.into(),
+                include_patterns: include,
+                exclude_patterns: exclude,
+                dry_run,
             };
 
             let mut renderer = unpackr::cli::progress::ProgressRenderer::new(
                 unpackr::cli::progress::ProgressMode::choose(
-                    cli.quiet || cli.verbose,
+                    cli.quiet || cli.verbose || dry_run,
                     json,
                     progress_json,
                 ),
@@ -141,6 +166,27 @@ fn run(cli: Cli) -> Result<()> {
                 // stdout already contains clean JSONL stream + final complete event
             } else if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else if summary.dry_run {
+                println!("================================================================================");
+                println!("                        [DRY RUN] UNPACKR EXTRACTION PLAN                       ");
+                println!("================================================================================");
+                println!("Archive:              {}", summary.archive_path.display());
+                println!("Destination:          {}", summary.destination.display());
+                println!("Would Extract Files:  {}", summary.extracted_files);
+                println!("Would Create Dirs:    {}", summary.created_directories);
+                println!("Skipped Files:        {}", summary.skipped_files);
+                if summary.filtered_out_entries > 0 {
+                    println!("Filtered Out:         {}", summary.filtered_out_entries);
+                }
+                println!(
+                    "Total Data Size:      {}",
+                    unpackr::cli::inspect::format_bytes(summary.total_uncompressed_bytes)
+                );
+                println!("Changes Written:      0 files (archive and destination untouched)");
+                if let Some(ref hint) = summary.diagnostic_hint {
+                    println!("Hint:                 {}", hint);
+                }
+                println!("================================================================================");
             } else {
                 println!("================================================================================");
                 println!("                           UNPACKR EXTRACTION COMPLETE                          ");
@@ -152,6 +198,9 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Extracted Files:      {}", summary.extracted_files);
                 println!("Created Directories:  {}", summary.created_directories);
                 println!("Skipped Files:        {}", summary.skipped_files);
+                if summary.filtered_out_entries > 0 {
+                    println!("Filtered Out:         {}", summary.filtered_out_entries);
+                }
                 println!(
                     "Data Written:         {}",
                     unpackr::cli::inspect::format_bytes(summary.total_uncompressed_bytes)
@@ -227,12 +276,15 @@ fn run(cli: Cli) -> Result<()> {
             verify,
             collision,
             reclaim_archive,
+            reclaim_mode,
             stream_reclaim,
             min_free_bytes,
             max_disk_overhead,
             stream_reclaim_interval,
             io_buffer_size,
             entry_order,
+            include,
+            exclude,
             allow_sleep,
             delete_archive_after_verify,
             yes,
@@ -240,10 +292,14 @@ fn run(cli: Cli) -> Result<()> {
             max_file_size,
             max_entries,
             password,
+            password_stdin,
+            prompt_password,
             json,
             progress_json,
         }) => {
-            unpackr::cli::resume::run_resume_with_password(
+            let resolved_pw =
+                unpackr::cli::resolve_password(password, password_stdin, prompt_password)?;
+            unpackr::cli::resume::run_resume_with_options(
                 &target,
                 destination,
                 archive,
@@ -251,19 +307,22 @@ fn run(cli: Cli) -> Result<()> {
                 verify,
                 collision,
                 reclaim_archive,
+                reclaim_mode.into(),
                 stream_reclaim,
                 min_free_bytes,
                 max_disk_overhead,
                 stream_reclaim_interval,
                 io_buffer_size,
                 entry_order,
+                include,
+                exclude,
                 allow_sleep,
                 delete_archive_after_verify,
                 yes,
                 max_total_size,
                 max_file_size,
                 max_entries,
-                password,
+                resolved_pw,
                 json,
                 progress_json,
                 cli.verbose,
@@ -275,10 +334,17 @@ fn run(cli: Cli) -> Result<()> {
         }
         Some(Commands::Verify {
             job_id,
+            report,
             json,
             progress_json,
         }) => {
-            unpackr::cli::verify::run_verify(&job_id, json, progress_json, cli.quiet)?;
+            unpackr::cli::verify::run_verify_with_report(
+                &job_id,
+                json,
+                progress_json,
+                cli.quiet,
+                report.as_deref(),
+            )?;
         }
         Some(Commands::Cancel {
             job_id,

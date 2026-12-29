@@ -80,6 +80,15 @@ fn generate_synthetic_archive(
 
 #[cfg(feature = "bench")]
 fn reclaim_copy_filename(source: &Path, format: ArchiveFormat) -> String {
+    if let Some(file_name) = source.file_name().and_then(|n| n.to_str()) {
+        let lower = file_name.to_ascii_lowercase();
+        for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+            if lower.ends_with(compound) {
+                let ext = &file_name[file_name.len() - compound.len()..];
+                return format!("archive_reclaim_copy{}", ext);
+            }
+        }
+    }
     match source.extension().and_then(|e| e.to_str()) {
         Some(ext) if !ext.is_empty() => format!("archive_reclaim_copy.{}", ext),
         _ => format!("archive_reclaim_copy.{}", format.default_extension()),
@@ -114,7 +123,10 @@ pub fn compute_benchmark_report(
                     if inspection.is_solid {
                         "solid archives do not support in-place reclamation".to_string()
                     } else {
-                        "archive format or layout does not support in-place reclamation".to_string()
+                        format!(
+                            "{} archives do not support in-place reclamation",
+                            inspection.format.display_name()
+                        )
                     }
                 });
                 (user_archive, None, name, Some(reason))
@@ -419,12 +431,44 @@ mod tests {
             "archive_reclaim_copy.zip"
         );
         assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/foo.tar"), ArchiveFormat::Tar),
+            "archive_reclaim_copy.tar"
+        );
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/foo.tar.gz"), ArchiveFormat::TarGz),
+            "archive_reclaim_copy.tar.gz"
+        );
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/foo.tar.bz2"), ArchiveFormat::TarBz2),
+            "archive_reclaim_copy.tar.bz2"
+        );
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/foo.tar.xz"), ArchiveFormat::TarXz),
+            "archive_reclaim_copy.tar.xz"
+        );
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/foo.tar.zst"), ArchiveFormat::TarZst),
+            "archive_reclaim_copy.tar.zst"
+        );
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/foo.7z"), ArchiveFormat::SevenZ),
+            "archive_reclaim_copy.7z"
+        );
+        assert_eq!(
             reclaim_copy_filename(Path::new("/tmp/foo.bin"), ArchiveFormat::Rar5),
             "archive_reclaim_copy.bin"
         );
         assert_eq!(
             reclaim_copy_filename(Path::new("/tmp/noext"), ArchiveFormat::Rar4),
             "archive_reclaim_copy.rar"
+        );
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/noext"), ArchiveFormat::TarGz),
+            "archive_reclaim_copy.tar.gz"
+        );
+        assert_eq!(
+            reclaim_copy_filename(Path::new("/tmp/noext"), ArchiveFormat::SevenZ),
+            "archive_reclaim_copy.7z"
         );
     }
 }

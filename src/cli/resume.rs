@@ -85,6 +85,67 @@ pub fn run_resume_with_password(
     verbose: bool,
     quiet: bool,
 ) -> Result<()> {
+    run_resume_with_options(
+        target,
+        destination,
+        archive,
+        retry_failed,
+        verify_existing,
+        collision,
+        reclaim_archive,
+        crate::reclamation::ReclaimMode::Auto,
+        stream_reclaim,
+        min_free_bytes,
+        max_disk_overhead,
+        stream_reclaim_interval,
+        io_buffer_size,
+        entry_order,
+        Vec::new(),
+        Vec::new(),
+        allow_sleep,
+        delete_archive_after_verify,
+        yes,
+        max_total_size,
+        max_file_size,
+        max_entries,
+        password,
+        json,
+        progress_json,
+        verbose,
+        quiet,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_resume_with_options(
+    target: &str,
+    destination: Option<PathBuf>,
+    archive: Option<PathBuf>,
+    retry_failed: bool,
+    verify_existing: bool,
+    collision: Option<CollisionPolicy>,
+    reclaim_archive: bool,
+    reclaim_mode: crate::reclamation::ReclaimMode,
+    stream_reclaim: bool,
+    min_free_bytes: Option<u64>,
+    max_disk_overhead: Option<u64>,
+    stream_reclaim_interval: Option<u64>,
+    io_buffer_size: Option<u64>,
+    entry_order: crate::extraction::EntryOrder,
+    include_patterns: Vec<String>,
+    exclude_patterns: Vec<String>,
+    allow_sleep: bool,
+    delete_archive_after_verify: bool,
+    yes: bool,
+    max_total_size: Option<u64>,
+    max_file_size: Option<u64>,
+    max_entries: Option<usize>,
+    password: Option<String>,
+    json: bool,
+    progress_json: bool,
+    verbose: bool,
+    quiet: bool,
+) -> Result<()> {
     let collision_policy = collision;
 
     if reclaim_archive || stream_reclaim {
@@ -132,9 +193,9 @@ pub fn run_resume_with_password(
         delete_archive_after_verify,
         entry_order,
         password,
-        reclaim_mode: crate::reclamation::ReclaimMode::Auto,
-        include_patterns: Vec::new(),
-        exclude_patterns: Vec::new(),
+        reclaim_mode,
+        include_patterns,
+        exclude_patterns,
         dry_run: false,
     };
 
@@ -165,6 +226,9 @@ pub fn run_resume_with_password(
     println!("Extracted Files:      {}", summary.extracted_files);
     println!("Created Directories:  {}", summary.created_directories);
     println!("Skipped Files:        {}", summary.skipped_files);
+    if summary.filtered_out_entries > 0 {
+        println!("Filtered Out:         {}", summary.filtered_out_entries);
+    }
     println!(
         "Data Written:         {}",
         format_bytes(summary.total_uncompressed_bytes)

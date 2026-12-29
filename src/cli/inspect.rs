@@ -31,12 +31,19 @@ pub fn run_inspect_with_password(
     let inspection = ArchiveInspector::inspect_with_password(archive_path, password)?;
 
     if json {
-        let json_str = serde_json::to_string_pretty(&inspection)?;
+        let mut val = serde_json::to_value(&inspection)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "tail_truncate_supported".to_string(),
+                serde_json::Value::Bool(inspection.tail_truncate_supported()),
+            );
+        }
+        let json_str = serde_json::to_string_pretty(&val)?;
         println!("{}", json_str);
         return Ok(());
     }
 
-    let format_label = if !inspection.format.is_rar() && inspection.is_zip64 {
+    let format_label = if inspection.format.is_zip() && inspection.is_zip64 {
         "Zip64"
     } else {
         inspection.format.display_name()
@@ -54,6 +61,8 @@ pub fn run_inspect_with_password(
         .count();
     let file_count = inspection.entries.iter().filter(|e| !e.is_dir).count();
     let show_checksum_col = inspection.format.is_rar()
+        || inspection.format.is_tar()
+        || inspection.format.is_sevenz()
         || inspection
             .entries
             .iter()
@@ -103,7 +112,7 @@ pub fn run_inspect_with_password(
                 "No"
             }
         );
-    } else {
+    } else if inspection.format.is_zip() {
         println!(
             "Central Dir Offset:   0x{:08X} ({})",
             inspection.central_directory_offset, inspection.central_directory_offset
@@ -116,6 +125,29 @@ pub fn run_inspect_with_password(
             "Zip64 Extended:       {}",
             if inspection.is_zip64 { "Yes" } else { "No" }
         );
+        println!(
+            "Tail Truncate:        {}",
+            if inspection.tail_truncate_supported() {
+                "Yes"
+            } else {
+                "No"
+            }
+        );
+    } else if inspection.format.is_sevenz() {
+        println!(
+            "Solid Archive:        {}",
+            if inspection.is_solid { "Yes" } else { "No" }
+        );
+        println!(
+            "Encrypted Headers:    {}",
+            if inspection.has_encrypted_headers {
+                "Yes"
+            } else {
+                "No"
+            }
+        );
+    } else if inspection.format.is_tar() {
+        println!("Container Stream:     {}", inspection.format.display_name());
     }
     if show_checksum_col {
         println!(

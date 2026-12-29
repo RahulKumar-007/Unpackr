@@ -39,6 +39,7 @@ pub fn run_status(job_id_or_path: &str, json: bool) -> Result<()> {
         manifest.archive.format.display_name()
     );
     if manifest.archive.format.is_rar()
+        || manifest.archive.format.is_sevenz()
         || manifest.archive.is_solid
         || manifest.archive.is_multi_volume
     {
@@ -55,11 +56,15 @@ pub fn run_status(job_id_or_path: &str, json: bool) -> Result<()> {
                 "Multi-Volume:         Yes ({} volumes)",
                 manifest.archive.volumes.len()
             );
-        } else {
+        } else if manifest.archive.format.is_rar() {
             println!("Multi-Volume:         No");
         }
     }
-    if manifest.archive.format.is_rar() || !manifest.archive.reclaim_supported {
+    if manifest.archive.format.is_rar()
+        || manifest.archive.format.is_tar()
+        || manifest.archive.format.is_sevenz()
+        || !manifest.archive.reclaim_supported
+    {
         println!(
             "Reclaim Supported:    {}",
             if manifest.archive.reclaim_supported {
@@ -68,6 +73,12 @@ pub fn run_status(job_id_or_path: &str, json: bool) -> Result<()> {
                 "No"
             }
         );
+    }
+    if let Some(mode) = manifest.reclaim_mode {
+        println!("Reclaim Mode:         {}", mode);
+    }
+    if let Some(offset) = manifest.tail_truncated_offset {
+        println!("Tail Truncated To:    {}", format_bytes(offset));
     }
     println!(
         "Archive Size (Logical): {}",

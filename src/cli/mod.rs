@@ -12,6 +12,103 @@ use clap::{Parser, Subcommand};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+/// Strategy for in-place archive storage reclamation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliReclaimMode {
+    /// Automatically choose hole punching, or tail truncation on non-sparse filesystems for eligible ZIPs.
+    #[default]
+    Auto,
+    /// Punch holes in-place inside extracted entry byte ranges (requires sparse-capable filesystem).
+    HolePunch,
+    /// Progressively truncate eligible ZIP archives from the tail in descending offset order.
+    TailTruncate,
+}
+
+impl From<CliReclaimMode> for crate::reclamation::ReclaimMode {
+    fn from(mode: CliReclaimMode) -> Self {
+        match mode {
+            CliReclaimMode::Auto => crate::reclamation::ReclaimMode::Auto,
+            CliReclaimMode::HolePunch => crate::reclamation::ReclaimMode::HolePunch,
+            CliReclaimMode::TailTruncate => crate::reclamation::ReclaimMode::TailTruncate,
+        }
+    }
+}
+
+/// Reads a single password line from `reader` and strips a trailing `\r\n`, `\n`, or `\r`.
+/// Returns `Ok(None)` on immediate EOF.
+pub fn read_password_from_reader<R: io::BufRead>(mut reader: R) -> anyhow::Result<Option<String>> {
+    let mut line = String::new();
+    let bytes = reader.read_line(&mut line)?;
+    if bytes == 0 {
+        return Ok(None);
+    }
+    if line.ends_with('\n') {
+        line.pop();
+    }
+    if line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(Some(line))
+}
+
+/// Resolves an optional archive password from `--password`, `--password-stdin`, or `-P`/`--prompt-password`.
+///
+/// The returned password is kept strictly in memory and must never be echoed to stdout,
+/// stderr, JSON output, or exported reports.
+pub fn resolve_password(
+    password: Option<String>,
+    password_stdin: bool,
+    prompt_password: bool,
+) -> anyhow::Result<Option<String>> {
+    let sources = usize::from(password.is_some())
+        + usize::from(password_stdin)
+        + usize::from(prompt_password);
+    if sources > 1 {
+        anyhow::bail!("Specify at most one of --password, --password-stdin, or --prompt-password");
+    }
+    if let Some(p) = password {
+        return Ok(Some(p));
+    }
+    if password_stdin {
+        let stdin = io::stdin();
+        return read_password_from_reader(stdin.lock());
+    }
+    if prompt_password {
+        let p = rpassword::prompt_password("Archive password: ")
+            .map_err(|e| anyhow::anyhow!("Failed to read password from terminal: {}", e))?;
+        return Ok(Some(p));
+    }
+    Ok(None)
+}
+
+/// Writes an exported report to `path`, creating missing parent directories.
+/// Uses pretty JSON when `force_json` is true or `path` ends with `.json` (case-insensitive);
+/// otherwise writes `text_content`.
+pub fn write_report_file(
+    path: &Path,
+    force_json: bool,
+    json_value: &serde_json::Value,
+    text_content: &str,
+) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let use_json = force_json
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let payload = if use_json {
+        serde_json::to_string_pretty(json_value)?
+    } else {
+        text_content.to_string()
+    };
+    std::fs::write(path, payload)?;
+    Ok(())
+}
+
 /// Parses a human-readable byte size string into exact bytes.
 /// Supports raw integers (`5368709120`), SI (`KB`, `MB`, `GB`, `TB`), and IEC (`KiB`, `MiB`, `GiB`, `TiB`),
 /// case-insensitive, optional fractional decimals (`2.5GiB`, `0.5GB`), and optional underscores.
@@ -135,7 +232,7 @@ pub fn confirm_destructive_reclaim(
     author = "Unpackr Authors",
     version,
     about = "Production-quality, low-disk-space archive extraction engine",
-    long_about = "Unpackr extracts large ZIP and RAR archives while minimizing peak disk space usage through incremental verified extraction and storage reclamation."
+    long_about = "Unpackr extracts large ZIP, Zip64, RAR4, RAR5, TAR (including .tar.gz, .tar.bz2, .tar.xz, .tar.zst), and 7Z archives while minimizing peak disk space usage through incremental verified extraction and storage reclamation."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -155,19 +252,27 @@ pub enum Commands {
     /// Launch the modern minimalist native desktop GUI (default when no subcommand is given)
     #[command(visible_alias = "gui")]
     Ui {
-        /// Optional path to a target archive (.zip, .rar) to load on startup
+        /// Optional path to a target archive (.zip, .rar, .tar*, .7z) to load on startup
         archive: Option<PathBuf>,
     },
 
     /// Inspect an archive and display detailed entry metadata and offsets without extracting
     #[command(visible_alias = "i")]
     Inspect {
-        /// Path to the target archive (.zip, .rar)
+        /// Path to the target archive (.zip, .rar, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst, .7z)
         archive: PathBuf,
 
-        /// Password for encrypted RAR archives (-p / -hp); kept in memory only
-        #[arg(long)]
+        /// Password for encrypted archives (ZIP, RAR, 7Z); kept in memory only (may appear in shell history/ps; prefer --password-stdin or -P)
+        #[arg(long, conflicts_with_all = ["password_stdin", "prompt_password"])]
         password: Option<String>,
+
+        /// Read archive password from the first line of stdin (strips trailing CR/LF); kept in memory only
+        #[arg(long, conflicts_with_all = ["password", "prompt_password"])]
+        password_stdin: bool,
+
+        /// Prompt interactively for the archive password without echoing input; kept in memory only
+        #[arg(short = 'P', long = "prompt-password", conflicts_with_all = ["password", "password_stdin"])]
+        prompt_password: bool,
 
         /// Output inspection details in JSON format
         #[arg(long)]
@@ -178,10 +283,10 @@ pub enum Commands {
         limit: usize,
     },
 
-    /// Quickly check if a ZIP or RAR archive can be extracted with available disk space (read-only)
+    /// Quickly check if a ZIP, RAR, TAR, or 7Z archive can be extracted with available disk space (read-only)
     #[command(visible_alias = "chk")]
     Check {
-        /// Path to the target archive (.zip, .rar)
+        /// Path to the target archive (.zip, .rar, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst, .7z)
         archive: PathBuf,
 
         /// Optional destination directory (defaults to archive parent directory)
@@ -191,9 +296,21 @@ pub enum Commands {
         #[arg(long, visible_alias = "min-free-space", value_parser = parse_byte_size)]
         min_free_bytes: Option<u64>,
 
-        /// Password for encrypted RAR archives (-p / -hp); kept in memory only
-        #[arg(long)]
+        /// Password for encrypted archives (ZIP, RAR, 7Z); kept in memory only (may appear in shell history/ps; prefer --password-stdin or -P)
+        #[arg(long, conflicts_with_all = ["password_stdin", "prompt_password"])]
         password: Option<String>,
+
+        /// Read archive password from the first line of stdin (strips trailing CR/LF); kept in memory only
+        #[arg(long, conflicts_with_all = ["password", "prompt_password"])]
+        password_stdin: bool,
+
+        /// Prompt interactively for the archive password without echoing input; kept in memory only
+        #[arg(short = 'P', long = "prompt-password", conflicts_with_all = ["password", "password_stdin"])]
+        prompt_password: bool,
+
+        /// Write check report to a file (JSON if --json or .json extension, plain text otherwise)
+        #[arg(long, value_name = "PATH")]
+        report: Option<PathBuf>,
 
         /// Output quick check result in JSON format
         #[arg(long)]
@@ -203,7 +320,7 @@ pub enum Commands {
     /// Analyze archive feasibility, space requirements, and recommended flags (strictly read-only)
     #[command(visible_alias = "p")]
     Plan {
-        /// Path to the target archive (.zip, .rar)
+        /// Path to the target archive (.zip, .rar, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst, .7z)
         archive: PathBuf,
 
         /// Optional destination directory (defaults to archive parent directory)
@@ -213,19 +330,31 @@ pub enum Commands {
         #[arg(long, visible_alias = "min-free-space", value_parser = parse_byte_size)]
         min_free_bytes: Option<u64>,
 
-        /// Password for encrypted RAR archives (-p / -hp); kept in memory only
-        #[arg(long)]
+        /// Password for encrypted archives (ZIP, RAR, 7Z); kept in memory only (may appear in shell history/ps; prefer --password-stdin or -P)
+        #[arg(long, conflicts_with_all = ["password_stdin", "prompt_password"])]
         password: Option<String>,
+
+        /// Read archive password from the first line of stdin (strips trailing CR/LF); kept in memory only
+        #[arg(long, conflicts_with_all = ["password", "prompt_password"])]
+        password_stdin: bool,
+
+        /// Prompt interactively for the archive password without echoing input; kept in memory only
+        #[arg(short = 'P', long = "prompt-password", conflicts_with_all = ["password", "password_stdin"])]
+        prompt_password: bool,
+
+        /// Write pre-flight plan report to a file (JSON if --json or .json extension, plain text otherwise)
+        #[arg(long, value_name = "PATH")]
+        report: Option<PathBuf>,
 
         /// Output pre-flight plan in JSON format
         #[arg(long)]
         json: bool,
     },
 
-    /// Extract an archive with streaming verification and low disk space usage
+    /// Extract a ZIP, RAR, TAR, or 7Z archive with streaming verification and low disk space usage
     #[command(visible_alias = "x")]
     Extract {
-        /// Path to the archive
+        /// Path to the archive (.zip, .rar, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst, .7z)
         archive: PathBuf,
 
         /// Destination directory
@@ -246,6 +375,10 @@ pub enum Commands {
         /// Reclaim archive storage in-place during extraction (experimental/destructive mode)
         #[arg(long)]
         reclaim_archive: bool,
+
+        /// In-place reclamation strategy: auto, hole-punch, or tail-truncate (eligible unencrypted ZIPs only)
+        #[arg(long, default_value = "auto", value_enum)]
+        reclaim_mode: CliReclaimMode,
 
         /// Opt-in mid-entry progressive hole punching for very large entries (requires --reclaim-archive; destructive before CRC completes)
         #[arg(long, requires = "reclaim_archive")]
@@ -271,7 +404,19 @@ pub enum Commands {
         #[arg(long, default_value = "offset", value_enum)]
         entry_order: crate::extraction::EntryOrder,
 
-        /// Allow the OS to sleep during long extractions (by default sleep is inhibited on Windows)
+        /// Extract only entries matching at least one glob pattern (repeatable; disables reclamation and post-verify archive deletion)
+        #[arg(long = "include", value_name = "GLOB")]
+        include: Vec<String>,
+
+        /// Skip entries matching any glob pattern, overriding --include (repeatable; disables reclamation and post-verify archive deletion)
+        #[arg(long = "exclude", value_name = "GLOB")]
+        exclude: Vec<String>,
+
+        /// Simulate extraction and validate paths, filters, limits, and collisions without writing files or modifying the archive
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Allow the OS to sleep during long extractions (by default sleep is inhibited while extracting)
         #[arg(long)]
         allow_sleep: bool,
 
@@ -299,9 +444,17 @@ pub enum Commands {
         #[arg(long)]
         state_dir: Option<PathBuf>,
 
-        /// Password for encrypted RAR archives (-p / -hp); kept in memory only, never persisted
-        #[arg(long)]
+        /// Password for encrypted archives (ZIP, RAR, 7Z); kept in memory only, never persisted (may appear in shell history/ps; prefer --password-stdin or -P)
+        #[arg(long, conflicts_with_all = ["password_stdin", "prompt_password"])]
         password: Option<String>,
+
+        /// Read archive password from the first line of stdin (strips trailing CR/LF); kept in memory only
+        #[arg(long, conflicts_with_all = ["password", "prompt_password"])]
+        password_stdin: bool,
+
+        /// Prompt interactively for the archive password without echoing input; kept in memory only
+        #[arg(short = 'P', long = "prompt-password", conflicts_with_all = ["password", "password_stdin"])]
+        prompt_password: bool,
 
         /// Output extraction summary in JSON format
         #[arg(long)]
@@ -341,6 +494,10 @@ pub enum Commands {
         #[arg(long)]
         reclaim_archive: bool,
 
+        /// In-place reclamation strategy: auto, hole-punch, or tail-truncate (eligible unencrypted ZIPs only)
+        #[arg(long, default_value = "auto", value_enum)]
+        reclaim_mode: CliReclaimMode,
+
         /// Opt-in mid-entry progressive hole punching during resume (requires --reclaim-archive; destructive before CRC completes)
         #[arg(long, requires = "reclaim_archive")]
         stream_reclaim: bool,
@@ -365,7 +522,15 @@ pub enum Commands {
         #[arg(long, default_value = "offset", value_enum)]
         entry_order: crate::extraction::EntryOrder,
 
-        /// Allow the OS to sleep during long extractions (by default sleep is inhibited on Windows)
+        /// Resume only entries matching at least one glob pattern (repeatable; disables reclamation and post-verify archive deletion)
+        #[arg(long = "include", value_name = "GLOB")]
+        include: Vec<String>,
+
+        /// Skip entries matching any glob pattern, overriding --include (repeatable; disables reclamation and post-verify archive deletion)
+        #[arg(long = "exclude", value_name = "GLOB")]
+        exclude: Vec<String>,
+
+        /// Allow the OS to sleep during long extractions (by default sleep is inhibited while extracting)
         #[arg(long)]
         allow_sleep: bool,
 
@@ -389,9 +554,17 @@ pub enum Commands {
         #[arg(long)]
         max_entries: Option<usize>,
 
-        /// Password for encrypted RAR archives (-p / -hp); kept in memory only, never persisted
-        #[arg(long)]
+        /// Password for encrypted archives (ZIP, RAR, 7Z); kept in memory only, never persisted (may appear in shell history/ps; prefer --password-stdin or -P)
+        #[arg(long, conflicts_with_all = ["password_stdin", "prompt_password"])]
         password: Option<String>,
+
+        /// Read archive password from the first line of stdin (strips trailing CR/LF); kept in memory only
+        #[arg(long, conflicts_with_all = ["password", "prompt_password"])]
+        password_stdin: bool,
+
+        /// Prompt interactively for the archive password without echoing input; kept in memory only
+        #[arg(short = 'P', long = "prompt-password", conflicts_with_all = ["password", "password_stdin"])]
+        prompt_password: bool,
 
         /// Output resume summary in JSON format
         #[arg(long)]
@@ -418,6 +591,10 @@ pub enum Commands {
     Verify {
         /// Job ID, destination directory, or manifest path to verify
         job_id: String,
+
+        /// Write verification report to a file (JSON if --json or .json extension, plain text otherwise)
+        #[arg(long, value_name = "PATH")]
+        report: Option<PathBuf>,
 
         /// Output verification results in JSON format
         #[arg(long)]
@@ -472,7 +649,10 @@ pub enum Commands {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_byte_size;
+    use super::*;
+    use crate::reclamation::ReclaimMode;
+    use std::io::Cursor;
+    use tempfile::TempDir;
 
     #[test]
     fn test_parse_byte_size_variants() {
@@ -491,5 +671,146 @@ mod tests {
         assert!(parse_byte_size("").is_err());
         assert!(parse_byte_size("10XB").is_err());
         assert!(parse_byte_size("-5GiB").is_err());
+    }
+
+    #[test]
+    fn test_read_password_from_reader_trims_crlf() {
+        assert_eq!(
+            read_password_from_reader(Cursor::new("s3cr3t\r\n")).unwrap(),
+            Some("s3cr3t".to_string())
+        );
+        assert_eq!(
+            read_password_from_reader(Cursor::new("s3cr3t\nsecond-line\n")).unwrap(),
+            Some("s3cr3t".to_string())
+        );
+        assert_eq!(
+            read_password_from_reader(Cursor::new("no-newline")).unwrap(),
+            Some("no-newline".to_string())
+        );
+        assert_eq!(
+            read_password_from_reader(Cursor::new("  spaced  \r\n")).unwrap(),
+            Some("  spaced  ".to_string())
+        );
+        assert_eq!(read_password_from_reader(Cursor::new("")).unwrap(), None);
+        assert_eq!(
+            read_password_from_reader(Cursor::new("\n")).unwrap(),
+            Some(String::new())
+        );
+    }
+
+    #[test]
+    fn test_resolve_password_direct_and_conflicts() {
+        assert_eq!(resolve_password(None, false, false).unwrap(), None);
+        assert_eq!(
+            resolve_password(Some("pw".to_string()), false, false).unwrap(),
+            Some("pw".to_string())
+        );
+        assert!(resolve_password(Some("pw".to_string()), true, false).is_err());
+        assert!(resolve_password(Some("pw".to_string()), false, true).is_err());
+        assert!(resolve_password(None, true, true).is_err());
+        assert!(resolve_password(Some("pw".to_string()), true, true).is_err());
+
+        // Clap-level conflict enforcement
+        assert!(Cli::try_parse_from([
+            "unpackr",
+            "inspect",
+            "a.zip",
+            "--password",
+            "x",
+            "--password-stdin"
+        ])
+        .is_err());
+        assert!(
+            Cli::try_parse_from(["unpackr", "check", "a.zip", "--password", "x", "-P"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "unpackr",
+            "plan",
+            "a.zip",
+            "--password-stdin",
+            "--prompt-password"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "unpackr",
+            "extract",
+            "a.zip",
+            "out",
+            "--password",
+            "x",
+            "-P"
+        ])
+        .is_err());
+        assert!(
+            Cli::try_parse_from(["unpackr", "resume", "job1", "--password-stdin", "-P"]).is_err()
+        );
+    }
+
+    #[test]
+    fn test_cli_reclaim_mode_conversion_and_flags() {
+        assert_eq!(ReclaimMode::from(CliReclaimMode::Auto), ReclaimMode::Auto);
+        assert_eq!(
+            ReclaimMode::from(CliReclaimMode::HolePunch),
+            ReclaimMode::HolePunch
+        );
+        assert_eq!(
+            ReclaimMode::from(CliReclaimMode::TailTruncate),
+            ReclaimMode::TailTruncate
+        );
+
+        let cli = Cli::try_parse_from([
+            "unpackr",
+            "extract",
+            "a.zip",
+            "out",
+            "--reclaim-mode",
+            "tail-truncate",
+            "--include",
+            "*.txt",
+            "--exclude",
+            "secret/*",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Extract {
+                reclaim_mode,
+                include,
+                exclude,
+                dry_run,
+                ..
+            }) => {
+                assert_eq!(reclaim_mode, CliReclaimMode::TailTruncate);
+                assert_eq!(include, vec!["*.txt"]);
+                assert_eq!(exclude, vec!["secret/*"]);
+                assert!(dry_run);
+            }
+            _ => panic!("expected Extract command"),
+        }
+    }
+
+    #[test]
+    fn test_write_report_file_json_and_text_creates_parents() {
+        let dir = TempDir::new().unwrap();
+        let val = serde_json::json!({ "verdict": "StandardOk", "entries": 3 });
+
+        let json_path = dir.path().join("nested/sub/report.json");
+        write_report_file(&json_path, false, &val, "plain text").unwrap();
+        let raw_json = std::fs::read_to_string(&json_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(parsed["verdict"], "StandardOk");
+
+        let txt_path = dir.path().join("nested/out/report.txt");
+        write_report_file(&txt_path, false, &val, "plain report text").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&txt_path).unwrap(),
+            "plain report text"
+        );
+
+        let forced_json_path = dir.path().join("report.txt");
+        write_report_file(&forced_json_path, true, &val, "ignored").unwrap();
+        let forced_parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&forced_json_path).unwrap()).unwrap();
+        assert_eq!(forced_parsed["entries"], 3);
     }
 }

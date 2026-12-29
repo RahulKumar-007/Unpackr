@@ -3,6 +3,7 @@ use crate::cli::progress::{ProgressMode, ProgressRenderer};
 use crate::state::job::find_manifest_file;
 use crate::state::tracker::StateTracker;
 use anyhow::{bail, Result};
+use std::path::Path;
 use std::time::Instant;
 
 pub fn run_verify(
@@ -10,6 +11,16 @@ pub fn run_verify(
     json: bool,
     progress_json: bool,
     quiet: bool,
+) -> Result<()> {
+    run_verify_with_report(job_id_or_path, json, progress_json, quiet, None)
+}
+
+pub fn run_verify_with_report(
+    job_id_or_path: &str,
+    json: bool,
+    progress_json: bool,
+    quiet: bool,
+    report_path: Option<&Path>,
 ) -> Result<()> {
     let manifest_path = match find_manifest_file(job_id_or_path) {
         Some(p) => p,
@@ -62,6 +73,101 @@ pub fn run_verify(
         elapsed_secs,
     );
 
+    let json_report = serde_json::json!({
+        "job_id": tracker.manifest.job_id,
+        "manifest_path": manifest_path,
+        "format": tracker.manifest.archive.format,
+        "total_verified_entries": verified_entries_count,
+        "crc32_verified_entries": crc32_verified_entries,
+        "blake3_verified_entries": blake3_verified_entries,
+        "failures_count": failures.len(),
+        "failures": failures.iter().map(|f| {
+            serde_json::json!({
+                "entry": f.entry_name,
+                "path": f.path,
+                "reason": f.reason,
+            })
+        }).collect::<Vec<_>>(),
+    });
+
+    let mut text_report = String::new();
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        text_report,
+        "================================================================================"
+    );
+    let _ = writeln!(
+        text_report,
+        "                         UNPACKR DESTINATION VERIFICATION                       "
+    );
+    let _ = writeln!(
+        text_report,
+        "================================================================================"
+    );
+    let _ = writeln!(
+        text_report,
+        "Job ID:               {}",
+        tracker.manifest.job_id
+    );
+    let _ = writeln!(
+        text_report,
+        "Format:               {}",
+        tracker.manifest.archive.format.display_name()
+    );
+    let _ = writeln!(
+        text_report,
+        "Destination:          {}",
+        tracker.manifest.destination.display()
+    );
+    let _ = writeln!(text_report, "{}", archive_status);
+    let _ = writeln!(
+        text_report,
+        "Checked Entries:      {}",
+        verified_entries_count
+    );
+    let _ = writeln!(
+        text_report,
+        "--------------------------------------------------------------------------------"
+    );
+    if failures.is_empty() {
+        let pass_msg = match (crc32_verified_entries > 0, blake3_verified_entries > 0) {
+            (true, true) => "PASS (All files byte-verified against archive CRC-32 & BLAKE3)",
+            (true, false) => "PASS (All files byte-verified against archive CRC-32)",
+            (false, true) => "PASS (All files byte-verified against BLAKE3)",
+            (false, false) => "PASS (All files verified by size; no stored checksums)",
+        };
+        let _ = writeln!(text_report, "Integrity Status:     {}", pass_msg);
+        let _ = writeln!(
+            text_report,
+            "================================================================================"
+        );
+    } else {
+        let _ = writeln!(
+            text_report,
+            "Integrity Status:     FAIL ({} integrity violation(s) detected!)",
+            failures.len()
+        );
+        let _ = writeln!(
+            text_report,
+            "--------------------------------------------------------------------------------"
+        );
+        for f in &failures {
+            let _ = writeln!(
+                text_report,
+                "  FAIL: {} ({:?}) - {}",
+                f.entry_name, f.path, f.reason
+            );
+        }
+        let _ = writeln!(
+            text_report,
+            "================================================================================"
+        );
+    }
+
+    if let Some(path) = report_path {
+        crate::cli::write_report_file(path, json, &json_report, &text_report)?;
+    }
+
     if progress_json {
         if !failures.is_empty() {
             bail!(
@@ -73,23 +179,7 @@ pub fn run_verify(
     }
 
     if json {
-        let res = serde_json::json!({
-            "job_id": tracker.manifest.job_id,
-            "manifest_path": manifest_path,
-            "format": tracker.manifest.archive.format,
-            "total_verified_entries": verified_entries_count,
-            "crc32_verified_entries": crc32_verified_entries,
-            "blake3_verified_entries": blake3_verified_entries,
-            "failures_count": failures.len(),
-            "failures": failures.iter().map(|f| {
-                serde_json::json!({
-                    "entry": f.entry_name,
-                    "path": f.path,
-                    "reason": f.reason,
-                })
-            }).collect::<Vec<_>>(),
-        });
-        println!("{}", serde_json::to_string_pretty(&res)?);
+        println!("{}", serde_json::to_string_pretty(&json_report)?);
         if !failures.is_empty() {
             bail!(
                 "Integrity check failed with {} mismatch(es)",
@@ -99,48 +189,10 @@ pub fn run_verify(
         return Ok(());
     }
 
-    println!("================================================================================");
-    println!("                         UNPACKR DESTINATION VERIFICATION                       ");
-    println!("================================================================================");
-    println!("Job ID:               {}", tracker.manifest.job_id);
-    println!(
-        "Format:               {}",
-        tracker.manifest.archive.format.display_name()
-    );
-    println!(
-        "Destination:          {}",
-        tracker.manifest.destination.display()
-    );
-    println!("{}", archive_status);
-    println!("Checked Entries:      {}", verified_entries_count);
-    println!("--------------------------------------------------------------------------------");
-
+    print!("{}", text_report);
     if failures.is_empty() {
-        let pass_msg = match (crc32_verified_entries > 0, blake3_verified_entries > 0) {
-            (true, true) => "PASS (All files byte-verified against archive CRC-32 & BLAKE3)",
-            (true, false) => "PASS (All files byte-verified against archive CRC-32)",
-            (false, true) => "PASS (All files byte-verified against BLAKE3)",
-            (false, false) => "PASS (All files verified by size; no stored checksums)",
-        };
-        println!("Integrity Status:     {}", pass_msg);
-        println!(
-            "================================================================================"
-        );
         Ok(())
     } else {
-        println!(
-            "Integrity Status:     FAIL ({} integrity violation(s) detected!)",
-            failures.len()
-        );
-        println!(
-            "--------------------------------------------------------------------------------"
-        );
-        for f in &failures {
-            println!("  FAIL: {} ({:?}) - {}", f.entry_name, f.path, f.reason);
-        }
-        println!(
-            "================================================================================"
-        );
         bail!(
             "Integrity verification failed for {} file(s)",
             failures.len()

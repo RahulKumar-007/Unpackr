@@ -323,6 +323,8 @@ impl ProgressRenderer {
                 "extracted_files": summary.extracted_files,
                 "created_directories": summary.created_directories,
                 "skipped_files": summary.skipped_files,
+                "filtered_out_entries": summary.filtered_out_entries,
+                "dry_run": summary.dry_run,
                 "total_uncompressed_bytes": summary.total_uncompressed_bytes,
                 "reclaimed_archive_bytes": summary.reclaimed_archive_bytes,
                 "peak_disk_footprint_bytes": summary.peak_disk_footprint_bytes,
