@@ -10,6 +10,7 @@ use crate::archive::{
     compute_archive_identity, compute_multivolume_identity, ArchiveInspector, EntryState,
     ZipArchiveInspection, ZipInspector,
 };
+use crate::reclamation::ReclaimMode;
 use crate::state::manifest::ExtractionManifest;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,7 +83,94 @@ impl StateTracker {
         current_archive_path: &Path,
         password: Option<&[u8]>,
     ) -> Result<Option<ZipArchiveInspection>> {
-        let is_rar = self.manifest.archive.format.is_rar();
+        let format = self.manifest.archive.format;
+        if format.is_tar() || format.is_sevenz() {
+            let reclaimed = self.manifest.reclaimed_count();
+            if reclaimed > 0 {
+                bail!(
+                    "Archive format {} is read-only and does not support reclamation, but manifest reports {} reclaimed entries",
+                    format.display_name(),
+                    reclaimed
+                );
+            }
+
+            let metadata = std::fs::metadata(current_archive_path).with_context(|| {
+                format!("Failed to read metadata for {:?}", current_archive_path)
+            })?;
+            if metadata.len() != self.manifest.archive.size {
+                bail!(
+                    "Archive size mismatch! Expected: {} bytes, Current: {} bytes",
+                    self.manifest.archive.size,
+                    metadata.len()
+                );
+            }
+
+            let current_identity =
+                compute_archive_identity(current_archive_path).with_context(|| {
+                    format!("Failed to compute identity for {:?}", current_archive_path)
+                })?;
+            if current_identity != self.manifest.archive.identity {
+                bail!(
+                    "Archive identity mismatch!\nExpected: {}\nCurrent:  {}\nThe archive file appears to have been modified or replaced.",
+                    self.manifest.archive.identity,
+                    current_identity
+                );
+            }
+            return Ok(None);
+        }
+
+        let is_tail_truncated = self.manifest.reclaim_mode == Some(ReclaimMode::TailTruncate)
+            && (self.manifest.tail_truncated_offset.is_some()
+                || self.manifest.reclaimed_count() > 0);
+        if is_tail_truncated {
+            let all_reclaimed = !self.manifest.entries.is_empty()
+                && self.manifest.reclaimed_count() == self.manifest.entries.len();
+            let all_reclaimable_done = self.manifest.reclaimed_count() > 0
+                && self.manifest.entries.values().all(|e| {
+                    matches!(e.state, EntryState::Reclaimed | EntryState::Skipped)
+                        || (!e.reclaimable && matches!(e.state, EntryState::Verified))
+                });
+
+            let metadata = match std::fs::metadata(current_archive_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if (all_reclaimed || all_reclaimable_done)
+                        && matches!(self.manifest.tail_truncated_offset, None | Some(0))
+                    {
+                        return Ok(None);
+                    }
+                    return Err(e).with_context(|| {
+                        format!("Failed to read metadata for {:?}", current_archive_path)
+                    });
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("Failed to read metadata for {:?}", current_archive_path)
+                    });
+                }
+            };
+
+            let current_len = metadata.len();
+            if current_len > self.manifest.archive.size {
+                bail!(
+                    "Archive size mismatch! Tail-truncated archive grew past original size {} bytes (current: {} bytes)",
+                    self.manifest.archive.size,
+                    current_len
+                );
+            }
+            if let Some(expected) = self.manifest.tail_truncated_offset {
+                if current_len != expected {
+                    bail!(
+                        "Archive size mismatch! Expected tail-truncated length: {} bytes, Current: {} bytes",
+                        expected,
+                        current_len
+                    );
+                }
+            }
+            return Ok(None);
+        }
+
+        let is_rar = format.is_rar();
         let is_multi_volume_rar = is_rar
             && self.manifest.archive.is_multi_volume
             && !self.manifest.archive.volumes.is_empty();
@@ -238,6 +326,17 @@ impl StateTracker {
             self.touch();
             self.manifest_needs_save = true;
         }
+    }
+
+    pub fn set_reclaim_mode(&mut self, mode: ReclaimMode) {
+        self.manifest.reclaim_mode = Some(mode);
+        self.touch();
+        self.manifest_needs_save = true;
+    }
+
+    pub fn set_tail_truncated_offset(&mut self, offset: u64) {
+        self.manifest.set_tail_truncated_offset(offset);
+        self.manifest_needs_save = true;
     }
 
     pub fn set_entry_blake3(&mut self, name: &str, blake3_hex: impl AsRef<str>) {
@@ -1142,6 +1241,8 @@ mod tests {
             min_free_bytes: None,
             max_disk_overhead: None,
             stream_reclaim_interval_bytes: None,
+            reclaim_mode: None,
+            tail_truncated_offset: None,
             entries,
         };
 
@@ -1262,6 +1363,8 @@ mod tests {
             min_free_bytes: None,
             max_disk_overhead: None,
             stream_reclaim_interval_bytes: None,
+            reclaim_mode: None,
+            tail_truncated_offset: None,
             entries: BTreeMap::new(),
         };
 
@@ -1483,6 +1586,8 @@ mod tests {
             min_free_bytes: None,
             max_disk_overhead: None,
             stream_reclaim_interval_bytes: None,
+            reclaim_mode: None,
+            tail_truncated_offset: None,
             entries,
         };
 
@@ -1551,5 +1656,247 @@ mod tests {
             EntryState::Pending
         );
         assert!(std::fs::symlink_metadata(&safe_link).is_err());
+    }
+
+    fn make_entry_record(
+        index: usize,
+        state: EntryState,
+        size: u64,
+        reclaimable: bool,
+    ) -> crate::state::manifest::EntryManifestRecord {
+        crate::state::manifest::EntryManifestRecord {
+            index,
+            state,
+            compressed_size: size,
+            uncompressed_size: size,
+            crc32: 0,
+            local_header_offset: 0,
+            data_offset: 0,
+            is_dir: false,
+            output_path: None,
+            last_punched_offset: None,
+            has_crc32: false,
+            blake3: None,
+            reclaimable,
+            is_symlink: false,
+            symlink_target: None,
+        }
+    }
+
+    #[test]
+    fn test_tail_truncate_identity_verification() {
+        let dir = tempdir().unwrap();
+        let archive_path = dir.path().join("trunc.zip");
+        let original_data = vec![0x5Au8; 1024];
+        std::fs::write(&archive_path, &original_data).unwrap();
+        let identity = compute_archive_identity(&archive_path).unwrap();
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "a.bin".to_string(),
+            make_entry_record(0, EntryState::Pending, 512, true),
+        );
+        entries.insert(
+            "b.bin".to_string(),
+            make_entry_record(1, EntryState::Reclaimed, 512, true),
+        );
+
+        let manifest = ExtractionManifest {
+            version: crate::state::manifest::MANIFEST_VERSION,
+            job_id: "tail_test".to_string(),
+            created_at_unix: 0,
+            updated_at_unix: 0,
+            archive: crate::state::manifest::ArchiveManifestInfo {
+                path: archive_path.clone(),
+                size: 1024,
+                modified_time_unix: 0,
+                identity,
+                format: ArchiveFormat::Zip,
+                is_solid: false,
+                is_multi_volume: false,
+                reclaim_supported: true,
+                volumes: Vec::new(),
+            },
+            destination: dir.path().to_path_buf(),
+            stream_reclaim: None,
+            min_free_bytes: None,
+            max_disk_overhead: None,
+            stream_reclaim_interval_bytes: None,
+            reclaim_mode: None,
+            tail_truncated_offset: None,
+            entries,
+        };
+
+        let mut tracker = StateTracker::new(manifest, dir.path().join(".unpackr/manifest.json"));
+        tracker.set_reclaim_mode(ReclaimMode::TailTruncate);
+        tracker.set_tail_truncated_offset(512);
+        assert!(tracker.manifest_needs_save);
+
+        // Truncate archive to 512 bytes (no EOCD) -> must succeed when offset matches
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive_path)
+            .unwrap();
+        f.set_len(512).unwrap();
+        drop(f);
+        assert!(tracker
+            .verify_archive_identity_with_password(&archive_path, None)
+            .unwrap()
+            .is_none());
+
+        // Tampered shorter length -> must fail
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive_path)
+            .unwrap();
+        f.set_len(400).unwrap();
+        drop(f);
+        assert!(tracker
+            .verify_archive_identity_with_password(&archive_path, None)
+            .is_err());
+
+        // Tampered longer length (past expected, still <= original) -> must fail
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive_path)
+            .unwrap();
+        f.set_len(600).unwrap();
+        drop(f);
+        assert!(tracker
+            .verify_archive_identity_with_password(&archive_path, None)
+            .is_err());
+
+        // File grew past original archive size -> must fail even if offset matches
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&archive_path)
+            .unwrap();
+        f.set_len(1025).unwrap();
+        drop(f);
+        tracker.set_tail_truncated_offset(1025);
+        assert!(tracker
+            .verify_archive_identity_with_password(&archive_path, None)
+            .is_err());
+
+        // Unlinked file while Pending entry exists -> must fail
+        std::fs::remove_file(&archive_path).unwrap();
+        tracker.set_tail_truncated_offset(0);
+        assert!(tracker
+            .verify_archive_identity_with_password(&archive_path, None)
+            .is_err());
+
+        // Unlinked file when all entries are Reclaimed and offset is 0 -> must pass
+        tracker.manifest.entries.get_mut("a.bin").unwrap().state = EntryState::Reclaimed;
+        assert!(tracker
+            .verify_archive_identity_with_password(&archive_path, None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_readonly_formats_identity_verification() {
+        let formats = [
+            ArchiveFormat::Tar,
+            ArchiveFormat::TarGz,
+            ArchiveFormat::TarBz2,
+            ArchiveFormat::TarXz,
+            ArchiveFormat::TarZst,
+            ArchiveFormat::SevenZ,
+        ];
+
+        for format in formats {
+            let dir = tempdir().unwrap();
+            let archive_path = dir
+                .path()
+                .join(format!("sample.{}", format.default_extension()));
+            let data = b"readonly-archive-payload-bytes-0123456789";
+            std::fs::write(&archive_path, data).unwrap();
+            let identity = compute_archive_identity(&archive_path).unwrap();
+
+            let mut entries = BTreeMap::new();
+            entries.insert(
+                "file.bin".to_string(),
+                make_entry_record(0, EntryState::Pending, data.len() as u64, false),
+            );
+
+            let manifest = ExtractionManifest {
+                version: crate::state::manifest::MANIFEST_VERSION,
+                job_id: "ro_test".to_string(),
+                created_at_unix: 0,
+                updated_at_unix: 0,
+                archive: crate::state::manifest::ArchiveManifestInfo {
+                    path: archive_path.clone(),
+                    size: data.len() as u64,
+                    modified_time_unix: 0,
+                    identity,
+                    format,
+                    is_solid: false,
+                    is_multi_volume: false,
+                    reclaim_supported: false,
+                    volumes: Vec::new(),
+                },
+                destination: dir.path().to_path_buf(),
+                stream_reclaim: None,
+                min_free_bytes: None,
+                max_disk_overhead: None,
+                stream_reclaim_interval_bytes: None,
+                reclaim_mode: None,
+                tail_truncated_offset: None,
+                entries,
+            };
+
+            let tracker = StateTracker::new(manifest, dir.path().join(".unpackr/manifest.json"));
+            assert!(
+                tracker
+                    .verify_archive_identity_with_password(&archive_path, None)
+                    .unwrap()
+                    .is_none(),
+                "expected {:?} identity check to pass",
+                format
+            );
+
+            // Fail closed if reclaimed_count() > 0 (even if TailTruncate is set)
+            let mut reclaimed_manifest = tracker.manifest.clone();
+            reclaimed_manifest.reclaim_mode = Some(ReclaimMode::TailTruncate);
+            reclaimed_manifest
+                .entries
+                .get_mut("file.bin")
+                .unwrap()
+                .state = EntryState::Reclaimed;
+            let reclaimed_tracker = StateTracker::new(
+                reclaimed_manifest,
+                dir.path().join(".unpackr/manifest.json"),
+            );
+            assert!(
+                reclaimed_tracker
+                    .verify_archive_identity_with_password(&archive_path, None)
+                    .is_err(),
+                "expected {:?} to fail closed with reclaimed entries",
+                format
+            );
+
+            // Fail on same-size tamper (identity mismatch)
+            let mut tampered = data.to_vec();
+            tampered[0] ^= 0xFF;
+            std::fs::write(&archive_path, &tampered).unwrap();
+            assert!(
+                tracker
+                    .verify_archive_identity_with_password(&archive_path, None)
+                    .is_err(),
+                "expected {:?} to fail on identity mismatch",
+                format
+            );
+
+            // Fail on size mismatch
+            tampered.push(0x01);
+            std::fs::write(&archive_path, &tampered).unwrap();
+            assert!(
+                tracker
+                    .verify_archive_identity_with_password(&archive_path, None)
+                    .is_err(),
+                "expected {:?} to fail on size mismatch",
+                format
+            );
+        }
     }
 }

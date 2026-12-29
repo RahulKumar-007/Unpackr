@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::archive::{ArchiveFormat, EntryState, ZipArchiveInspection};
+use crate::reclamation::ReclaimMode;
 
 pub const MANIFEST_VERSION: u32 = 1;
 
@@ -73,6 +74,10 @@ pub struct ExtractionManifest {
     pub max_disk_overhead: Option<u64>,
     #[serde(default)]
     pub stream_reclaim_interval_bytes: Option<u64>,
+    #[serde(default)]
+    pub reclaim_mode: Option<ReclaimMode>,
+    #[serde(default)]
+    pub tail_truncated_offset: Option<u64>,
     pub entries: BTreeMap<String, EntryManifestRecord>,
 }
 
@@ -139,6 +144,8 @@ impl ExtractionManifest {
             min_free_bytes: None,
             max_disk_overhead: None,
             stream_reclaim_interval_bytes: None,
+            reclaim_mode: None,
+            tail_truncated_offset: None,
             entries,
         })
     }
@@ -320,6 +327,15 @@ impl ExtractionManifest {
         }
     }
 
+    /// Records the current tail-truncated byte length of the source archive.
+    pub fn set_tail_truncated_offset(&mut self, offset: u64) {
+        self.tail_truncated_offset = Some(offset);
+        self.updated_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+    }
+
     pub fn progress_percent(&self) -> f64 {
         if self.entries.is_empty() {
             100.0
@@ -377,6 +393,8 @@ mod tests {
         let manifest: ExtractionManifest = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(manifest.version, MANIFEST_VERSION);
         assert_eq!(manifest.archive.format, ArchiveFormat::Zip);
+        assert!(manifest.reclaim_mode.is_none());
+        assert!(manifest.tail_truncated_offset.is_none());
         assert!(!manifest.archive.is_solid);
         assert!(!manifest.archive.is_multi_volume);
         assert!(manifest.archive.reclaim_supported);
@@ -466,5 +484,55 @@ mod tests {
         assert!(!entry.has_crc32);
         assert!(!entry.reclaimable);
         assert_eq!(entry.blake3.as_deref(), Some("aabbccdd".repeat(8).as_str()));
+    }
+
+    #[test]
+    fn test_tail_truncate_fields_round_trip() {
+        let dir = tempdir().unwrap();
+        let archive_path = dir.path().join("sample.zip");
+        fs::write(&archive_path, b"dummy").unwrap();
+
+        let inspection = ArchiveInspection {
+            path: archive_path,
+            file_size: 1024,
+            identity: "0123456789abcdef".to_string(),
+            total_entries: 0,
+            total_uncompressed_size: 0,
+            total_compressed_size: 0,
+            central_directory_offset: 1024,
+            central_directory_size: 0,
+            is_zip64: false,
+            has_overlapping_entries: false,
+            entries: Vec::new(),
+            format: ArchiveFormat::Zip,
+            is_solid: false,
+            is_multi_volume: false,
+            has_encrypted_headers: false,
+            reclaim_supported: true,
+            stream_reclaim_supported: false,
+            reclaim_blocked_reason: None,
+            volumes: Vec::new(),
+            reclaim_ceiling_offset: None,
+        };
+
+        let mut manifest =
+            ExtractionManifest::create_new("tail_round_trip", &inspection, dir.path()).unwrap();
+        assert_eq!(manifest.version, MANIFEST_VERSION);
+        assert!(manifest.reclaim_mode.is_none());
+        assert!(manifest.tail_truncated_offset.is_none());
+
+        manifest.reclaim_mode = Some(ReclaimMode::TailTruncate);
+        manifest.updated_at_unix = 0;
+        manifest.set_tail_truncated_offset(512);
+        assert_eq!(manifest.tail_truncated_offset, Some(512));
+        assert!(manifest.updated_at_unix > 0);
+
+        let manifest_path = dir.path().join(".unpackr/manifest.json");
+        manifest.save_atomic(&manifest_path).unwrap();
+
+        let reloaded = ExtractionManifest::load(&manifest_path).unwrap();
+        assert_eq!(reloaded.version, MANIFEST_VERSION);
+        assert_eq!(reloaded.reclaim_mode, Some(ReclaimMode::TailTruncate));
+        assert_eq!(reloaded.tail_truncated_offset, Some(512));
     }
 }
