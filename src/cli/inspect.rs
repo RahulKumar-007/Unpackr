@@ -19,7 +19,16 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn run_inspect(archive_path: &Path, json: bool, limit: Option<usize>) -> Result<()> {
-    let inspection = ArchiveInspector::inspect(archive_path)?;
+    run_inspect_with_password(archive_path, json, limit, None)
+}
+
+pub fn run_inspect_with_password(
+    archive_path: &Path,
+    json: bool,
+    limit: Option<usize>,
+    password: Option<&[u8]>,
+) -> Result<()> {
+    let inspection = ArchiveInspector::inspect_with_password(archive_path, password)?;
 
     if json {
         let json_str = serde_json::to_string_pretty(&inspection)?;

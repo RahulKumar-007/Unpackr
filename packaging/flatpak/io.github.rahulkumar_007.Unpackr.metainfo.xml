@@ -15,9 +15,11 @@
       Features:
     </p>
     <ul>
+      <li>Supports both ZIP/Zip64 and pure-Rust RAR4/RAR5 archives (no C++ toolchain or UnRAR license restriction)</li>
       <li>In-place physical block reclamation using fallocate (FALLOC_FL_PUNCH_HOLE)</li>
+      <li>Instant Quick Check feasibility verdict (CLI and desktop GUI) before extracting</li>
       <li>Robust crash recovery and resumable extractions with transactional manifest tracking</li>
-      <li>Path traversal (Zip Slip) immunity, symlink poisoning detection, and resource limit sandboxing</li>
+      <li>Path traversal (Zip/RAR Slip) immunity, symlink poisoning detection, and resource limit sandboxing</li>
       <li>Zero-copy sparse streaming hole restoration for sparse payloads</li>
       <li>Modern native desktop GUI powered by egui/eframe with real-time speed, ETA, and progress charts</li>
     </ul>
@@ -43,6 +45,16 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-29">
+      <description>
+        <p>RAR4/RAR5 support, Quick Check, and release polish:</p>
+        <ul>
+          <li>Added pure-Rust RAR4/RAR5 extraction, inspection, and safe non-solid entry-level reclamation</li>
+          <li>Added instant Quick Check command and GUI modal with per-row Check buttons</li>
+          <li>Added BLAKE3 integrity verification and safe symlink target verification</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-09-25">
       <description>
         <p>Initial production-grade release of Unpackr:</p>

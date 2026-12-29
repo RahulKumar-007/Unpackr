@@ -1,6 +1,6 @@
 [package]
 name = "unpackr"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 authors = ["Rahul Kumar <chhonkarrahul1362@gmail.com>"]
 description = "Production-quality, low-disk-space archive extraction engine with progressive in-place storage reclamation and native GUI"

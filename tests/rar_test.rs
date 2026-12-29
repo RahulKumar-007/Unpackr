@@ -952,6 +952,7 @@ fn test_multivolume_rar_guards_extract_and_delete() {
 
 // ---------------------------------------------------------------------------
 // 7. Encryption fail-closed (`encrypted_data.rar`, `encrypted_headers.rar`)
+//    and `--password` read-only extraction
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "rar")]
@@ -1004,6 +1005,239 @@ fn test_encrypted_rar_fails_closed() {
             assert_no_temp_or_payload_files(&dest);
             assert_eq!(file_sha256_hex(&copy_arc), orig_sha);
         }
+    }
+}
+
+#[cfg(feature = "rar")]
+#[test]
+fn test_encrypted_rar_with_password_cli_and_safety() {
+    let Some(suite) = get_fixtures() else { return };
+    let bin = env!("CARGO_BIN_EXE_unpackr");
+    let password = "TestPass123";
+    let wrong_password = "WrongPassword999";
+
+    // Unit check: Debug output for ExtractionOptions / ResumeOptions redacts password.
+    let mut dbg_opts = default_extract_opts(PathBuf::from("/tmp/out"));
+    dbg_opts.password = Some(password.to_string());
+    let dbg_str = format!("{:?}", dbg_opts);
+    assert!(
+        !dbg_str.contains(password),
+        "Debug leaked password: {}",
+        dbg_str
+    );
+    assert!(dbg_str.contains("<redacted>"));
+
+    let dbg_resume = ResumeOptions {
+        password: Some(password.to_string()),
+        ..Default::default()
+    };
+    let dbg_resume_str = format!("{:?}", dbg_resume);
+    assert!(
+        !dbg_resume_str.contains(password),
+        "ResumeOptions Debug leaked password: {}",
+        dbg_resume_str
+    );
+    assert!(dbg_resume_str.contains("<redacted>"));
+
+    for fixture in ["encrypted_data.rar", "encrypted_headers.rar"] {
+        let work = tempdir().unwrap();
+        let copy_arc = work.path().join(fixture);
+        fs::copy(fixture_path(suite, fixture), &copy_arc).unwrap();
+        let orig_sha = file_sha256_hex(&copy_arc);
+
+        // 1. Wrong password fails cleanly, leaves no temp/payload files, does not echo password.
+        let wrong_dest = work.path().join("wrong_out");
+        let wrong_out = Command::new(bin)
+            .args([
+                "extract",
+                copy_arc.to_str().unwrap(),
+                wrong_dest.to_str().unwrap(),
+                "--password",
+                wrong_password,
+            ])
+            .output()
+            .expect("run unpackr extract with wrong password");
+        assert!(
+            !wrong_out.status.success(),
+            "{} must fail with wrong password",
+            fixture
+        );
+        let wrong_stdout = String::from_utf8_lossy(&wrong_out.stdout);
+        let wrong_stderr = String::from_utf8_lossy(&wrong_out.stderr);
+        assert!(
+            !wrong_stdout.contains(wrong_password) && !wrong_stderr.contains(wrong_password),
+            "wrong password echoed in output for {}",
+            fixture
+        );
+        assert_no_temp_or_payload_files(&wrong_dest);
+        assert_eq!(file_sha256_hex(&copy_arc), orig_sha);
+
+        // 2. inspect --password --json succeeds and reports reclaim_supported=false.
+        let insp_out = Command::new(bin)
+            .args([
+                "inspect",
+                copy_arc.to_str().unwrap(),
+                "--password",
+                password,
+                "--json",
+            ])
+            .output()
+            .expect("run unpackr inspect --password --json");
+        assert!(
+            insp_out.status.success(),
+            "inspect --password failed on {}: {}",
+            fixture,
+            String::from_utf8_lossy(&insp_out.stderr)
+        );
+        let insp_stdout = String::from_utf8_lossy(&insp_out.stdout);
+        assert!(
+            !insp_stdout.contains(password),
+            "password leaked in inspect JSON for {}",
+            fixture
+        );
+        let insp_json: Value = serde_json::from_str(&insp_stdout).expect("invalid inspect JSON");
+        assert_eq!(insp_json["reclaim_supported"], false);
+        assert_eq!(insp_json["stream_reclaim_supported"], false);
+        if fixture == "encrypted_headers.rar" {
+            assert_eq!(insp_json["has_encrypted_headers"], true);
+        }
+
+        // 3. check --password --json returns StandardOk (can_extract=true, mode="standard").
+        let check_dest = work.path().join("ok_out");
+        let chk_out = Command::new(bin)
+            .args([
+                "check",
+                copy_arc.to_str().unwrap(),
+                check_dest.to_str().unwrap(),
+                "--password",
+                password,
+                "--json",
+            ])
+            .output()
+            .expect("run unpackr check --password --json");
+        assert!(
+            chk_out.status.success(),
+            "check --password failed on {}: stdout={} stderr={}",
+            fixture,
+            String::from_utf8_lossy(&chk_out.stdout),
+            String::from_utf8_lossy(&chk_out.stderr)
+        );
+        let chk_stdout = String::from_utf8_lossy(&chk_out.stdout);
+        assert!(
+            !chk_stdout.contains(password),
+            "password leaked in check JSON"
+        );
+        let chk_json: Value = serde_json::from_str(&chk_stdout).expect("invalid check JSON");
+        assert_eq!(chk_json["can_extract"], true);
+        assert_eq!(chk_json["verdict"], "StandardOk");
+        assert_eq!(chk_json["mode"], "standard");
+
+        // 4. plan --password --json returns StandardOk with reclaim_supported=false.
+        let plan_out = Command::new(bin)
+            .args([
+                "plan",
+                copy_arc.to_str().unwrap(),
+                check_dest.to_str().unwrap(),
+                "--password",
+                password,
+                "--min-free-bytes",
+                "0",
+                "--json",
+            ])
+            .output()
+            .expect("run unpackr plan --password --json");
+        assert!(
+            plan_out.status.success(),
+            "plan --password failed on {}: {}",
+            fixture,
+            String::from_utf8_lossy(&plan_out.stderr)
+        );
+        let plan_stdout = String::from_utf8_lossy(&plan_out.stdout);
+        assert!(
+            !plan_stdout.contains(password),
+            "password leaked in plan JSON"
+        );
+        let plan_json: Value = serde_json::from_str(&plan_stdout).expect("invalid plan JSON");
+        assert_eq!(plan_json["verdict"], "StandardOk");
+        assert_eq!(plan_json["reclaim_supported"], false);
+        assert_eq!(plan_json["stream_reclaim_supported"], false);
+
+        // 5. --password WITH --reclaim-archive must STILL fail closed without modifying archive.
+        let rec_dest = work.path().join("reclaim_reject");
+        let rec_out = Command::new(bin)
+            .args([
+                "extract",
+                copy_arc.to_str().unwrap(),
+                rec_dest.to_str().unwrap(),
+                "--password",
+                password,
+                "--reclaim-archive",
+                "-y",
+            ])
+            .output()
+            .expect("run unpackr extract --password --reclaim-archive");
+        assert!(
+            !rec_out.status.success(),
+            "{} must reject --reclaim-archive even with valid password",
+            fixture
+        );
+        let rec_stderr = String::from_utf8_lossy(&rec_out.stderr);
+        assert!(
+            !rec_stderr.contains(password),
+            "password leaked in reclaim error"
+        );
+        assert!(
+            !rec_dest.exists(),
+            "dest must not be created on reclaim rejection"
+        );
+        assert_eq!(file_sha256_hex(&copy_arc), orig_sha);
+
+        // 6. extract --password succeeds byte-for-byte, manifest omits password, verify passes.
+        let ext_out = Command::new(bin)
+            .args([
+                "extract",
+                copy_arc.to_str().unwrap(),
+                check_dest.to_str().unwrap(),
+                "--password",
+                password,
+                "--json",
+            ])
+            .output()
+            .expect("run unpackr extract --password --json");
+        assert!(
+            ext_out.status.success(),
+            "extract --password failed on {}: {}",
+            fixture,
+            String::from_utf8_lossy(&ext_out.stderr)
+        );
+        let ext_stdout = String::from_utf8_lossy(&ext_out.stdout);
+        assert!(
+            !ext_stdout.contains(password),
+            "password leaked in extract JSON"
+        );
+        assert_extracted_matches_manifest(suite, fixture, &check_dest);
+
+        let manifest_text = fs::read_to_string(check_dest.join(".unpackr/manifest.json"))
+            .expect("read extraction manifest.json");
+        assert!(
+            !manifest_text.contains(password),
+            "password MUST NOT be written to manifest.json for {}",
+            fixture
+        );
+
+        let verify_out = Command::new(bin)
+            .args(["verify", check_dest.to_str().unwrap(), "--json"])
+            .output()
+            .expect("run unpackr verify --json");
+        assert!(
+            verify_out.status.success(),
+            "verify failed on {}: {}",
+            fixture,
+            String::from_utf8_lossy(&verify_out.stderr)
+        );
+        let vj: Value = serde_json::from_slice(&verify_out.stdout).expect("invalid verify JSON");
+        assert_eq!(vj["failures_count"], 0);
+        assert_eq!(file_sha256_hex(&copy_arc), orig_sha);
     }
 }
 

@@ -803,8 +803,20 @@ pub fn prepare_safe_entry(
     collision_policy: CollisionPolicy,
     limits: EntrySinkLimits,
 ) -> Result<PreparedEntry, ExtractionError> {
-    // 0. Reject encrypted entries before touching disk
-    if entry.is_encrypted() {
+    prepare_safe_entry_with_options(entry, dest_root, collision_policy, limits, false)
+}
+
+/// Like [`prepare_safe_entry`], allowing encrypted entries when the caller has already
+/// supplied a decryption password to a backend that supports it (e.g. RAR `-p`/`-hp`).
+pub fn prepare_safe_entry_with_options(
+    entry: &ArchiveEntryMetadata,
+    dest_root: &Path,
+    collision_policy: CollisionPolicy,
+    limits: EntrySinkLimits,
+    allow_encrypted: bool,
+) -> Result<PreparedEntry, ExtractionError> {
+    // 0. Reject encrypted entries before touching disk unless caller explicitly supplied a password
+    if entry.is_encrypted() && !allow_encrypted {
         return Err(ExtractionError::EncryptedEntry {
             entry: entry.name.clone(),
         });

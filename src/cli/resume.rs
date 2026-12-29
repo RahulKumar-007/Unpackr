@@ -30,6 +30,61 @@ pub fn run_resume(
     verbose: bool,
     quiet: bool,
 ) -> Result<()> {
+    run_resume_with_password(
+        target,
+        destination,
+        archive,
+        retry_failed,
+        verify_existing,
+        collision,
+        reclaim_archive,
+        stream_reclaim,
+        min_free_bytes,
+        max_disk_overhead,
+        stream_reclaim_interval,
+        io_buffer_size,
+        entry_order,
+        allow_sleep,
+        delete_archive_after_verify,
+        yes,
+        max_total_size,
+        max_file_size,
+        max_entries,
+        None,
+        json,
+        progress_json,
+        verbose,
+        quiet,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_resume_with_password(
+    target: &str,
+    destination: Option<PathBuf>,
+    archive: Option<PathBuf>,
+    retry_failed: bool,
+    verify_existing: bool,
+    collision: Option<CollisionPolicy>,
+    reclaim_archive: bool,
+    stream_reclaim: bool,
+    min_free_bytes: Option<u64>,
+    max_disk_overhead: Option<u64>,
+    stream_reclaim_interval: Option<u64>,
+    io_buffer_size: Option<u64>,
+    entry_order: crate::extraction::EntryOrder,
+    allow_sleep: bool,
+    delete_archive_after_verify: bool,
+    yes: bool,
+    max_total_size: Option<u64>,
+    max_file_size: Option<u64>,
+    max_entries: Option<usize>,
+    password: Option<String>,
+    json: bool,
+    progress_json: bool,
+    verbose: bool,
+    quiet: bool,
+) -> Result<()> {
     let collision_policy = collision;
 
     if reclaim_archive || stream_reclaim {
@@ -76,6 +131,7 @@ pub fn run_resume(
         allow_sleep,
         delete_archive_after_verify,
         entry_order,
+        password,
     };
 
     let mut renderer =

@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-29
+
+### Added
+- **RAR4 & RAR5 Archive Support** (pure-Rust `rars = "=0.13.6"`, Apache-2.0, zero C/C++ toolchain, no proprietary UnRAR license restriction; default-enabled `rar` Cargo feature with clean `--no-default-features` fallback).
+- **Safe Non-Solid RAR In-Place Reclamation**: Independent read-only RAR4/RAR5 block-header scanner verifies header CRCs and exact non-overlapping payload offsets so entry-level `--reclaim-archive` preserves interleaved headers, `QO`, `RR`, and `ENDARC` blocks. Solid, multi-volume, split, encrypted, overlapping, and truncated archives fail closed.
+- **Quick Check (`unpackr check` / GUI `Quick Check…` & per-row `Check`)**: Fast read-only feasibility check defaulting to a `0 B` safety floor to immediately answer `YES / NO` and show the exact shortfall (catching impossible drives upfront).
+- **Persistent Quick Check Modal & Queue Format Badges**: Desktop GUI now opens a structured Quick Check result modal with an **Open in Plan** action, per-row **Check** buttons in the file browser, and format/solid/multi-volume badges on resumable queue jobs.
+- **BLAKE3 & Safe Symlink Verification**: v1-compatible manifest additions (`format`, `is_solid`, `is_multi_volume`, `reclaim_supported`, `volumes`, `has_crc32`, `blake3`, `reclaimable`, `is_symlink`, `symlink_target`) with target-tamper detection for both RAR5 redirection and RAR4 payload symlinks.
+- **End-to-End RAR Test Suite**: Deterministic fixture generator (`tests/generate_test_rar_archives.py`) and integration suite (`tests/rar_test.rs`) verified against `rar 7.00` / `unrar 7.00` / `7z 23.01`.
+- **Encrypted RAR Support (`--password`)**: Added in-memory-only `--password` support across `inspect`, `check`, `plan`, `extract`, and `resume` for encrypted `-p` (data) and `-hp` (data + headers) RAR archives (redacted in `Debug`, never persisted to `manifest.json` or logs; read-only extraction only with in-place reclamation still failing closed).
+
+### Changed
+- **Format-Aware CLI & GUI**: `inspect`, `plan`, `bench`, `status`, `verify`, `progress`, desktop file pickers, drag-and-drop, breadcrumbs, archive map labels, and multi-volume post-verify cleanup now handle ZIP, Zip64, RAR4, and RAR5 seamlessly.
+- **CI Workflow**: Added `paths-ignore` for docs-only pushes and added `cargo test --no-default-features --test rar_test` to verify the disabled-RAR fallback path.
+
 ## [0.1.1] - 2026-09-28
 
 ### Fixed

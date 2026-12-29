@@ -221,11 +221,34 @@ pub fn render_plan_panel(
                         }
                     }
                     PlanVerdict::Infeasible => {
-                        let note = if short_stream > 0 {
+                        let note = if !reclaim_allowed {
+                            format!(
+                                "Needs ~{} free ({} short). Reclamation blocked: {}",
+                                format_bytes(p.peak_standard_overhead_bytes),
+                                format_bytes(short_std),
+                                reclaim_blocked_msg,
+                            )
+                        } else if p.same_volume && usable.is_some_and(|u| p.net_expansion_bytes > u)
+                        {
+                            let missing = usable
+                                .map(|u| p.net_expansion_bytes.saturating_sub(u))
+                                .unwrap_or(0);
+                            format!(
+                                "Impossible even after reclaiming the archive (needs {} uncompressed, short by {}).",
+                                format_bytes(p.total_uncompressed_bytes),
+                                format_bytes(missing),
+                            )
+                        } else if stream_allowed && short_stream > 0 {
                             format!(
                                 "Missing {} even with stream reclaim (safety floor {}).",
                                 format_bytes(short_stream),
                                 format_bytes(floor),
+                            )
+                        } else if !stream_allowed && short_entry > 0 {
+                            format!(
+                                "Entry-level reclaim is {} short (mid-entry streaming unavailable for {}).",
+                                format_bytes(short_entry),
+                                format_label,
                             )
                         } else {
                             p.reasons
@@ -608,6 +631,137 @@ pub fn render_reclaim_confirm_modal(
         });
     });
     decision
+}
+
+pub enum QuickCheckModalAction {
+    None,
+    Close,
+    OpenInPlan(std::path::PathBuf),
+}
+
+pub fn render_quick_check_modal(
+    ctx: &egui::Context,
+    t: &Theme,
+    res: &crate::cli::plan::QuickCheckResult,
+) -> QuickCheckModalAction {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return QuickCheckModalAction::Close;
+    }
+
+    let accent = if res.can_extract { t.green } else { t.red };
+    let title = if res.can_extract {
+        "Quick Check — Can Extract"
+    } else {
+        "Quick Check — Cannot Extract"
+    };
+    let archive_name = res
+        .archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| res.archive_path.display().to_string());
+
+    let mut action = QuickCheckModalAction::None;
+
+    egui::Window::new(
+        RichText::new(title)
+            .font(Theme::ui_semibold(FS_14))
+            .color(accent),
+    )
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    .default_width(480.0)
+    .min_width(480.0)
+    .max_width(480.0)
+    .frame(
+        Frame::none()
+            .fill(t.surface)
+            .stroke(Stroke::new(1.0_f32, accent))
+            .rounding(Rounding::same(RADIUS_CARD_LG))
+            .inner_margin(Margin::same(SP_16)),
+    )
+    .show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            format_pill(ui, t, &res.format, t.blue);
+            ui.add_space(SP_4);
+            format_pill(ui, t, if res.can_extract { "YES" } else { "NO" }, accent);
+            ui.add_space(SP_8);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&archive_name)
+                        .font(Theme::ui_semibold(FS_14))
+                        .color(t.text),
+                )
+                .truncate(true),
+            );
+        });
+        ui.add_space(SP_8);
+        ui.label(
+            RichText::new(&res.summary)
+                .font(Theme::ui_font(FS_12))
+                .color(accent),
+        );
+        ui.add_space(SP_12);
+        divider(ui, t);
+        kv_row(ui, t, "Archive size", &format_bytes(res.archive_bytes));
+        kv_row(
+            ui,
+            t,
+            "Uncompressed size",
+            &format_bytes(res.uncompressed_bytes),
+        );
+        if let Some(free) = res.free_bytes {
+            kv_row(
+                ui,
+                t,
+                if res.same_volume {
+                    "Free space (same volume)"
+                } else {
+                    "Free space (destination)"
+                },
+                &format_bytes(free),
+            );
+        }
+        if !res.can_extract && res.shortfall_bytes > 0 {
+            kv_row(ui, t, "Short by", &format_bytes(res.shortfall_bytes));
+        }
+        kv_row(ui, t, "Recommended mode", &res.mode);
+        if let Some(cmd) = &res.recommended_command {
+            ui.add_space(SP_8);
+            ui.label(RichText::new(cmd).font(Theme::mono(FS_11)).color(t.muted));
+        }
+        ui.add_space(SP_16);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Open in Plan")
+                                .font(Theme::ui_semibold(FS_12))
+                                .color(if res.can_extract { t.on_green } else { t.text }),
+                        )
+                        .fill(if res.can_extract { t.green } else { t.raised })
+                        .stroke(if res.can_extract {
+                            Stroke::NONE
+                        } else {
+                            Stroke::new(1.0_f32, t.line)
+                        })
+                        .rounding(Rounding::same(RADIUS_BTN))
+                        .min_size(Vec2::new(112.0, 32.0)),
+                    )
+                    .clicked()
+                {
+                    action = QuickCheckModalAction::OpenInPlan(res.archive_path.clone());
+                }
+                ui.add_space(SP_8);
+                if widgets::secondary_button(ui, t, "Close", Vec2::new(84.0, 32.0)).clicked() {
+                    action = QuickCheckModalAction::Close;
+                }
+            });
+        });
+    });
+
+    action
 }
 
 pub fn render_resume_banner(

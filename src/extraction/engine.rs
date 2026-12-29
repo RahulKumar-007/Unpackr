@@ -17,8 +17,8 @@ use crate::extraction::worker::{
 };
 #[cfg(feature = "rar")]
 use crate::extraction::worker::{
-    create_safe_symlink, prepare_safe_entry, BoundedSymlinkHandle, BoundedSymlinkWriter,
-    EntrySinkLimits, PreparedEntry, SafeEntrySinkHandle,
+    create_safe_symlink, prepare_safe_entry_with_options, BoundedSymlinkHandle,
+    BoundedSymlinkWriter, EntrySinkLimits, PreparedEntry, SafeEntrySinkHandle,
 };
 use crate::reclamation::{
     check_reclaim_writable, get_free_disk_bytes, get_physical_allocated_bytes,
@@ -69,7 +69,7 @@ pub fn sort_entries_by_order(
     sorted
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ExtractionOptions {
     pub destination: PathBuf,
     pub collision_policy: CollisionPolicy,
@@ -101,6 +101,42 @@ pub struct ExtractionOptions {
     pub delete_archive_after_verify: bool,
     #[serde(default)]
     pub entry_order: EntryOrder,
+    /// Optional password for encrypted RAR archives (-p / -hp). Kept strictly in memory.
+    #[serde(skip)]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for ExtractionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtractionOptions")
+            .field("destination", &self.destination)
+            .field("collision_policy", &self.collision_policy)
+            .field("enable_sparse", &self.enable_sparse)
+            .field("max_compression_ratio", &self.max_compression_ratio)
+            .field("reclaim_archive", &self.reclaim_archive)
+            .field("state_dir", &self.state_dir)
+            .field("verbose", &self.verbose)
+            .field("quiet", &self.quiet)
+            .field("max_total_size", &self.max_total_size)
+            .field("max_file_size", &self.max_file_size)
+            .field("max_entries", &self.max_entries)
+            .field("stream_reclaim", &self.stream_reclaim)
+            .field("min_free_bytes", &self.min_free_bytes)
+            .field("max_disk_overhead", &self.max_disk_overhead)
+            .field(
+                "stream_reclaim_interval_bytes",
+                &self.stream_reclaim_interval_bytes,
+            )
+            .field("io_buffer_bytes", &self.io_buffer_bytes)
+            .field("allow_sleep", &self.allow_sleep)
+            .field(
+                "delete_archive_after_verify",
+                &self.delete_archive_after_verify,
+            )
+            .field("entry_order", &self.entry_order)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 fn default_stream_reclaim_interval() -> u64 {
@@ -135,11 +171,12 @@ impl Default for ExtractionOptions {
             allow_sleep: false,
             delete_archive_after_verify: false,
             entry_order: EntryOrder::Offset,
+            password: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ResumeOptions {
     pub destination_override: Option<PathBuf>,
     pub archive_override: Option<PathBuf>,
@@ -173,6 +210,44 @@ pub struct ResumeOptions {
     pub delete_archive_after_verify: bool,
     #[serde(default)]
     pub entry_order: EntryOrder,
+    /// Optional password for encrypted RAR archives (-p / -hp). Kept strictly in memory.
+    #[serde(skip)]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for ResumeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResumeOptions")
+            .field("destination_override", &self.destination_override)
+            .field("archive_override", &self.archive_override)
+            .field("retry_failed", &self.retry_failed)
+            .field("verify_existing", &self.verify_existing)
+            .field("collision_policy", &self.collision_policy)
+            .field("enable_sparse", &self.enable_sparse)
+            .field("max_compression_ratio", &self.max_compression_ratio)
+            .field("reclaim_archive", &self.reclaim_archive)
+            .field("verbose", &self.verbose)
+            .field("quiet", &self.quiet)
+            .field("max_total_size", &self.max_total_size)
+            .field("max_file_size", &self.max_file_size)
+            .field("max_entries", &self.max_entries)
+            .field("stream_reclaim", &self.stream_reclaim)
+            .field("min_free_bytes", &self.min_free_bytes)
+            .field("max_disk_overhead", &self.max_disk_overhead)
+            .field(
+                "stream_reclaim_interval_bytes",
+                &self.stream_reclaim_interval_bytes,
+            )
+            .field("io_buffer_bytes", &self.io_buffer_bytes)
+            .field("allow_sleep", &self.allow_sleep)
+            .field(
+                "delete_archive_after_verify",
+                &self.delete_archive_after_verify,
+            )
+            .field("entry_order", &self.entry_order)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Default for ResumeOptions {
@@ -199,6 +274,7 @@ impl Default for ResumeOptions {
             allow_sleep: false,
             delete_archive_after_verify: false,
             entry_order: EntryOrder::Offset,
+            password: None,
         }
     }
 }
@@ -1067,6 +1143,7 @@ fn map_inspect_error(err: anyhow::Error) -> ExtractionError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_extraction_preflight(
     inspection: &ArchiveInspection,
     reclaim_archive: bool,
@@ -1074,6 +1151,7 @@ fn validate_extraction_preflight(
     effective_stream_reclaim: bool,
     max_entries: Option<usize>,
     max_total_size: Option<u64>,
+    has_password: bool,
 ) -> Result<(), ExtractionError> {
     // Security check: stream_reclaim requires reclaim_archive
     if stream_reclaim && !reclaim_archive {
@@ -1083,7 +1161,7 @@ fn validate_extraction_preflight(
     }
 
     // Security check: encrypted archive headers (-hp)
-    if inspection.has_encrypted_headers {
+    if inspection.has_encrypted_headers && !(inspection.format.is_rar() && has_password) {
         let message = inspection
             .reclaim_blocked_reason
             .clone()
@@ -1091,8 +1169,10 @@ fn validate_extraction_preflight(
         return Err(ExtractionError::EncryptedHeaders { message });
     }
 
-    // For RAR, fail closed before creating destination files or manifests if any entry is encrypted.
-    if inspection.format.is_rar() {
+    // For RAR, fail closed before creating destination files or manifests if any entry is encrypted
+    // and no password was supplied. Encrypted RAR archives with a password are allowed in
+    // read-only mode only (`reclaim_supported` remains `false`).
+    if inspection.format.is_rar() && !has_password {
         if let Some(enc_entry) = inspection.entries.iter().find(|e| e.is_encrypted()) {
             return Err(ExtractionError::EncryptedEntry {
                 entry: enc_entry.name.clone(),
@@ -1194,6 +1274,7 @@ struct RarProcessParams<'a> {
     initial_reclaimed_ranges: Vec<(u64, u64)>,
     cancel_token: Option<Arc<AtomicBool>>,
     pause_token: Option<Arc<AtomicBool>>,
+    has_password: bool,
 }
 
 #[cfg(feature = "rar")]
@@ -1609,7 +1690,13 @@ fn process_rar_entries<F: FnMut(ExtractionProgress)>(
             pause_token: params.pause_token.clone(),
         };
 
-        match prepare_safe_entry(entry, params.destination, params.collision_policy, limits) {
+        match prepare_safe_entry_with_options(
+            entry,
+            params.destination,
+            params.collision_policy,
+            limits,
+            params.has_password,
+        ) {
             Ok(PreparedEntry::Directory { path }) => {
                 tracker.set_entry_extracted(&entry.name);
                 if let Err(e) = tracker.set_entry_verified_and_reclaimed(&entry.name, path, false) {
@@ -1958,8 +2045,11 @@ impl ExtractionEngine {
         let start_time = Instant::now();
         let _sleep_guard = SleepGuard::acquire(!options.allow_sleep);
 
+        let password_bytes = options.password.as_deref().map(str::as_bytes);
+
         // 1. Inspect archive headers and resolve data offsets (format-dispatched ZIP/RAR4/RAR5)
-        let inspection = ArchiveInspector::inspect(archive_path).map_err(map_inspect_error)?;
+        let inspection = ArchiveInspector::inspect_with_password(archive_path, password_bytes)
+            .map_err(map_inspect_error)?;
 
         validate_extraction_preflight(
             &inspection,
@@ -1968,6 +2058,7 @@ impl ExtractionEngine {
             options.stream_reclaim,
             options.max_entries,
             options.max_total_size,
+            password_bytes.is_some(),
         )?;
 
         #[cfg(not(feature = "rar"))]
@@ -2073,12 +2164,13 @@ impl ExtractionEngine {
                 ExtractionError::Archive(format!("Failed to load existing manifest: {}", e))
             })?;
             // Verify archive identity
-            tr.verify_archive_identity(archive_path).map_err(|e| {
-                ExtractionError::Archive(format!(
-                    "Existing manifest archive validation failed: {}",
-                    e
-                ))
-            })?;
+            tr.verify_archive_identity_with_password(archive_path, password_bytes)
+                .map_err(|e| {
+                    ExtractionError::Archive(format!(
+                        "Existing manifest archive validation failed: {}",
+                        e
+                    ))
+                })?;
             // Reconcile and clean any in-flight state from interrupted previous run
             tr.reconcile_and_clean(false, false).map_err(|e| {
                 ExtractionError::Archive(format!("Failed to reconcile state: {}", e))
@@ -2153,7 +2245,8 @@ impl ExtractionEngine {
         if inspection.format.is_rar() {
             #[cfg(feature = "rar")]
             {
-                let session = RarExtractor::open(archive_path, None).map_err(map_inspect_error)?;
+                let session =
+                    RarExtractor::open(archive_path, password_bytes).map_err(map_inspect_error)?;
                 let rar_params = RarProcessParams {
                     archive_path,
                     volumes: &inspection.volumes,
@@ -2184,6 +2277,7 @@ impl ExtractionEngine {
                     initial_reclaimed_ranges: Vec::new(),
                     cancel_token,
                     pause_token,
+                    has_password: password_bytes.is_some(),
                 };
                 return process_rar_entries(
                     session,
@@ -2308,9 +2402,11 @@ impl ExtractionEngine {
             )));
         }
 
+        let password_bytes = options.password.as_deref().map(str::as_bytes);
+
         // 4. Verify archive identity against initial inspection (using cached inspection if matched, P2-10)
         let maybe_inspection = tracker
-            .verify_archive_identity_with_inspection(&archive_path)
+            .verify_archive_identity_with_password(&archive_path, password_bytes)
             .map_err(|e| {
                 ExtractionError::Archive(format!("Archive validation failed on resume: {}", e))
             })?;
@@ -2349,7 +2445,8 @@ impl ExtractionEngine {
         // 7. Inspect archive for entry metadata (reuse cached inspection if available)
         let inspection = match maybe_inspection {
             Some(insp) => insp,
-            None => ArchiveInspector::inspect(&archive_path).map_err(map_inspect_error)?,
+            None => ArchiveInspector::inspect_with_password(&archive_path, password_bytes)
+                .map_err(map_inspect_error)?,
         };
 
         let effective_stream_reclaim = if options.reclaim_archive {
@@ -2365,6 +2462,7 @@ impl ExtractionEngine {
             effective_stream_reclaim,
             options.max_entries,
             options.max_total_size,
+            password_bytes.is_some(),
         )?;
 
         #[cfg(not(feature = "rar"))]
@@ -2532,7 +2630,8 @@ impl ExtractionEngine {
         if inspection.format.is_rar() {
             #[cfg(feature = "rar")]
             {
-                let session = RarExtractor::open(&archive_path, None).map_err(map_inspect_error)?;
+                let session =
+                    RarExtractor::open(&archive_path, password_bytes).map_err(map_inspect_error)?;
                 let rar_params = RarProcessParams {
                     archive_path: &archive_path,
                     volumes: &inspection.volumes,
@@ -2563,6 +2662,7 @@ impl ExtractionEngine {
                     initial_reclaimed_ranges,
                     cancel_token,
                     pause_token,
+                    has_password: password_bytes.is_some(),
                 };
                 return process_rar_entries(
                     session,

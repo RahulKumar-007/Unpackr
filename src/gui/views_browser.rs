@@ -861,6 +861,7 @@ pub struct FsBrowserAction {
     pub open_archive: Option<PathBuf>,
     pub browse_dialog: bool,
     pub quick_check_dialog: bool,
+    pub quick_check_path: Option<PathBuf>,
 }
 
 pub fn render_fs_browser(
@@ -876,6 +877,7 @@ pub fn render_fs_browser(
         open_archive: None,
         browse_dialog: false,
         quick_check_dialog: false,
+        quick_check_path: None,
     };
 
     Frame::none()
@@ -999,7 +1001,7 @@ pub fn render_fs_browser(
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .column(Column::remainder().at_least(260.0))
                 .column(Column::exact(120.0))
-                .column(Column::exact(96.0));
+                .column(Column::exact(124.0));
 
             table
                 .header(30.0, |mut h| {
@@ -1117,7 +1119,27 @@ pub fn render_fs_browser(
                             let resp = ui.interact(r, egui::Id::new(("fs_k", idx)), Sense::click());
                             handle_row_click(&resp);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(SP_12);
+                                ui.add_space(SP_8);
+                                if !item.is_dir {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Check")
+                                                    .font(Theme::ui_medium(FS_11))
+                                                    .color(t.text),
+                                            )
+                                            .fill(t.raised)
+                                            .stroke(Stroke::new(1.0_f32, t.line))
+                                            .rounding(Rounding::same(RADIUS_BTN))
+                                            .min_size(Vec2::new(48.0, 22.0)),
+                                        )
+                                        .on_hover_text("Quick check if this archive fits on disk")
+                                        .clicked()
+                                    {
+                                        act.quick_check_path = Some(item.path.clone());
+                                    }
+                                    ui.add_space(SP_8);
+                                }
                                 ui.label(
                                     RichText::new(item.kind_label)
                                         .font(Theme::mono(FS_11))

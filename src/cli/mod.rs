@@ -165,6 +165,10 @@ pub enum Commands {
         /// Path to the target archive (.zip, .rar)
         archive: PathBuf,
 
+        /// Password for encrypted RAR archives (-p / -hp); kept in memory only
+        #[arg(long)]
+        password: Option<String>,
+
         /// Output inspection details in JSON format
         #[arg(long)]
         json: bool,
@@ -187,6 +191,10 @@ pub enum Commands {
         #[arg(long, visible_alias = "min-free-space", value_parser = parse_byte_size)]
         min_free_bytes: Option<u64>,
 
+        /// Password for encrypted RAR archives (-p / -hp); kept in memory only
+        #[arg(long)]
+        password: Option<String>,
+
         /// Output quick check result in JSON format
         #[arg(long)]
         json: bool,
@@ -204,6 +212,10 @@ pub enum Commands {
         /// Target minimum free disk space safety floor (e.g. 5GiB, 5GB, or bytes)
         #[arg(long, visible_alias = "min-free-space", value_parser = parse_byte_size)]
         min_free_bytes: Option<u64>,
+
+        /// Password for encrypted RAR archives (-p / -hp); kept in memory only
+        #[arg(long)]
+        password: Option<String>,
 
         /// Output pre-flight plan in JSON format
         #[arg(long)]
@@ -286,6 +298,10 @@ pub enum Commands {
         /// Custom state directory for crash recovery journals (default: `<destination>/.unpackr/`)
         #[arg(long)]
         state_dir: Option<PathBuf>,
+
+        /// Password for encrypted RAR archives (-p / -hp); kept in memory only, never persisted
+        #[arg(long)]
+        password: Option<String>,
 
         /// Output extraction summary in JSON format
         #[arg(long)]
@@ -372,6 +388,10 @@ pub enum Commands {
         /// Maximum allowed entry count in archive (DoS defense)
         #[arg(long)]
         max_entries: Option<usize>,
+
+        /// Password for encrypted RAR archives (-p / -hp); kept in memory only, never persisted
+        #[arg(long)]
+        password: Option<String>,
 
         /// Output resume summary in JSON format
         #[arg(long)]

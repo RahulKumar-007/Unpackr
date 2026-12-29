@@ -3,6 +3,10 @@ name: CI
 on:
   push:
     branches: [ "main", "master" ]
+    paths-ignore:
+      - "README.md"
+      - "CHANGELOG.md"
+      - "*.gif"
   pull_request:
     branches: [ "main", "master" ]
 
@@ -46,4 +50,6 @@ jobs:
         run: cargo test --all-targets
 
       - name: Run tests without default features
-        run: cargo test --no-default-features --lib
+        run: |
+          cargo test --no-default-features --lib
+          cargo test --no-default-features --test rar_test

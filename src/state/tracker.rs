@@ -72,6 +72,16 @@ impl StateTracker {
         &self,
         current_archive_path: &Path,
     ) -> Result<Option<ZipArchiveInspection>> {
+        self.verify_archive_identity_with_password(current_archive_path, None)
+    }
+
+    /// Verifies archive identity, passing an optional `password` when re-inspecting
+    /// reclaimed archives whose headers are encrypted (e.g. RAR `-hp`).
+    pub fn verify_archive_identity_with_password(
+        &self,
+        current_archive_path: &Path,
+        password: Option<&[u8]>,
+    ) -> Result<Option<ZipArchiveInspection>> {
         let is_rar = self.manifest.archive.format.is_rar();
         let is_multi_volume_rar = is_rar
             && self.manifest.archive.is_multi_volume
@@ -135,8 +145,9 @@ impl StateTracker {
         // If entries have already been reclaimed, in-place hole punching has legally altered
         // the payload blocks and filesystem mtime. We verify structural archive identity.
         if is_rar {
-            let inspection = ArchiveInspector::inspect(current_archive_path)
-                .with_context(|| "Failed to inspect headers of reclaimed RAR archive")?;
+            let inspection =
+                ArchiveInspector::inspect_with_password(current_archive_path, password)
+                    .with_context(|| "Failed to inspect headers of reclaimed RAR archive")?;
 
             if inspection.format != self.manifest.archive.format {
                 bail!(

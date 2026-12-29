@@ -357,6 +357,7 @@ fn build_plan_from_inspection(
     archive_free_bytes: Option<u64>,
     same_volume: bool,
     min_free_bytes: Option<u64>,
+    has_password: bool,
 ) -> ExtractionPlan {
     let mut method_counts = MethodCounts {
         stored: 0,
@@ -474,11 +475,18 @@ fn build_plan_from_inspection(
         ));
     }
     if encrypted_entries > 0 {
-        verdict = PlanVerdict::Blocked;
-        reasons.push(format!(
-            "{} entries are encrypted (unsupported)",
-            encrypted_entries
-        ));
+        if has_password && inspection.format.is_rar() {
+            reasons.push(format!(
+                "{} encrypted RAR entries (read-only extraction with supplied password; in-place reclamation disabled)",
+                encrypted_entries
+            ));
+        } else {
+            verdict = PlanVerdict::Blocked;
+            reasons.push(format!(
+                "{} entries are encrypted (unsupported)",
+                encrypted_entries
+            ));
+        }
     }
 
     if verdict != PlanVerdict::Blocked {
@@ -637,7 +645,18 @@ pub fn compute_extraction_plan(
     dest_dir: &Path,
     min_free_bytes: Option<u64>,
 ) -> Result<ExtractionPlan> {
-    let inspection = ArchiveInspector::inspect(archive_path)?;
+    compute_extraction_plan_with_password(archive_path, dest_dir, min_free_bytes, None)
+}
+
+/// Builds a strictly read-only pre-flight extraction plan, passing an optional `password`
+/// for encrypted RAR (`-p`/`-hp`) archives. The password is never echoed or stored in the plan.
+pub fn compute_extraction_plan_with_password(
+    archive_path: &Path,
+    dest_dir: &Path,
+    min_free_bytes: Option<u64>,
+    password: Option<&[u8]>,
+) -> Result<ExtractionPlan> {
+    let inspection = ArchiveInspector::inspect_with_password(archive_path, password)?;
     let archive_physical_bytes = if inspection.is_multi_volume && !inspection.volumes.is_empty() {
         inspection
             .volumes
@@ -681,6 +700,7 @@ pub fn compute_extraction_plan(
         archive_free_bytes,
         same_volume,
         min_free_bytes,
+        password.is_some(),
     ))
 }
 
@@ -703,6 +723,17 @@ pub struct QuickCheckResult {
     pub reasons: Vec<String>,
 }
 
+fn quote_cli_arg(path: &Path) -> String {
+    let s = path.display().to_string();
+    if s.chars()
+        .any(|c| c.is_whitespace() || "\"'\\$`!&;|()<>".contains(c))
+    {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        s
+    }
+}
+
 /// Fast read-only feasibility check answering whether an archive can physically be extracted.
 /// Defaults the safety floor to `0` so the check reflects real disk capacity instead of a 5 GiB cap.
 pub fn compute_quick_check(
@@ -710,14 +741,28 @@ pub fn compute_quick_check(
     destination: &Path,
     min_free_bytes: Option<u64>,
 ) -> Result<QuickCheckResult> {
+    compute_quick_check_with_password(archive_path, destination, min_free_bytes, None)
+}
+
+/// Fast read-only feasibility check, passing an optional `password` for encrypted RAR archives.
+pub fn compute_quick_check_with_password(
+    archive_path: &Path,
+    destination: &Path,
+    min_free_bytes: Option<u64>,
+    password: Option<&[u8]>,
+) -> Result<QuickCheckResult> {
     let floor = min_free_bytes.unwrap_or(0);
-    let plan = compute_extraction_plan(archive_path, destination, Some(floor))?;
+    let plan =
+        compute_extraction_plan_with_password(archive_path, destination, Some(floor), password)?;
 
     let format = if !plan.format.is_rar() && plan.is_zip64 {
         "Zip64".to_string()
     } else {
         plan.format.display_name().to_string()
     };
+
+    let quoted_archive = quote_cli_arg(&plan.archive_path);
+    let quoted_dest = quote_cli_arg(&plan.destination);
 
     let (can_extract, mode, required_bytes, recommended_command) = match plan.verdict {
         PlanVerdict::StandardOk => (
@@ -726,8 +771,7 @@ pub fn compute_quick_check(
             plan.peak_standard_overhead_bytes,
             Some(format!(
                 "unpackr extract {} {}",
-                plan.archive_path.display(),
-                plan.destination.display()
+                quoted_archive, quoted_dest
             )),
         ),
         PlanVerdict::EntryReclaimOk => (
@@ -736,8 +780,7 @@ pub fn compute_quick_check(
             plan.peak_entry_reclaim_overhead_bytes,
             Some(format!(
                 "unpackr extract --reclaim-archive {} {}",
-                plan.archive_path.display(),
-                plan.destination.display()
+                quoted_archive, quoted_dest
             )),
         ),
         PlanVerdict::StreamReclaimRequired => (
@@ -746,8 +789,7 @@ pub fn compute_quick_check(
             plan.peak_stream_reclaim_overhead_bytes,
             Some(format!(
                 "unpackr extract --reclaim-archive --stream-reclaim {} {}",
-                plan.archive_path.display(),
-                plan.destination.display()
+                quoted_archive, quoted_dest
             )),
         ),
         PlanVerdict::Infeasible => (
@@ -792,7 +834,18 @@ pub fn compute_quick_check(
                 .unwrap_or("archive cannot be extracted")
         ),
         PlanVerdict::Infeasible => {
-            if plan.same_volume && plan.net_expansion_bytes > usable {
+            if !plan.reclaim_supported {
+                let blocked_reason = plan
+                    .reclaim_blocked_reason
+                    .as_deref()
+                    .unwrap_or("in-place reclamation is unavailable");
+                format!(
+                    "NO — not enough free space (needs ~{}, short by {}; reclaim blocked: {})",
+                    format_bytes(required_bytes),
+                    format_bytes(shortfall_bytes),
+                    blocked_reason
+                )
+            } else if plan.same_volume && plan.net_expansion_bytes > usable {
                 format!(
                     "NO — impossible even after reclaiming the archive (needs {} uncompressed, short by {})",
                     format_bytes(plan.total_uncompressed_bytes),
@@ -835,11 +888,21 @@ pub fn run_check(
     min_free_bytes: Option<u64>,
     json: bool,
 ) -> Result<()> {
+    run_check_with_password(archive_path, destination, min_free_bytes, None, json)
+}
+
+pub fn run_check_with_password(
+    archive_path: &Path,
+    destination: Option<PathBuf>,
+    min_free_bytes: Option<u64>,
+    password: Option<&[u8]>,
+    json: bool,
+) -> Result<()> {
     let dest = destination
         .or_else(|| archive_path.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let res = compute_quick_check(archive_path, &dest, min_free_bytes)?;
+    let res = compute_quick_check_with_password(archive_path, &dest, min_free_bytes, password)?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&res)?);
@@ -875,11 +938,22 @@ pub fn run_plan(
     min_free_bytes: Option<u64>,
     json: bool,
 ) -> Result<()> {
+    run_plan_with_password(archive_path, destination, min_free_bytes, None, json)
+}
+
+pub fn run_plan_with_password(
+    archive_path: &Path,
+    destination: Option<PathBuf>,
+    min_free_bytes: Option<u64>,
+    password: Option<&[u8]>,
+    json: bool,
+) -> Result<()> {
     let dest = destination
         .or_else(|| archive_path.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let plan = compute_extraction_plan(archive_path, &dest, min_free_bytes)?;
+    let plan =
+        compute_extraction_plan_with_password(archive_path, &dest, min_free_bytes, password)?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -1371,6 +1445,7 @@ mod tests {
             Some(256 * 1024),
             true,
             Some(0),
+            false,
         );
         assert_eq!(plan_blocked.verdict, PlanVerdict::Blocked);
         assert!(plan_blocked.recommended_command.is_none());
@@ -1475,6 +1550,7 @@ mod tests {
                 Some(600 * 1024),
                 true,
                 Some(0),
+                false,
             );
             assert_eq!(plan_entry.verdict, PlanVerdict::EntryReclaimOk);
             let cmd = plan_entry.recommended_command.unwrap();
@@ -1496,6 +1572,7 @@ mod tests {
                 Some(400 * 1024),
                 true,
                 Some(0),
+                false,
             );
             assert_eq!(plan_infeasible.verdict, PlanVerdict::Infeasible);
             assert!(plan_infeasible.recommended_command.is_none());
@@ -1504,5 +1581,39 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("not supported for RAR5")));
         }
+    }
+
+    #[test]
+    fn test_quote_cli_arg_and_quick_check() {
+        assert_eq!(quote_cli_arg(Path::new("/tmp/plain.rar")), "/tmp/plain.rar");
+        assert_eq!(
+            quote_cli_arg(Path::new("/tmp/My Game/part 1.rar")),
+            "\"/tmp/My Game/part 1.rar\""
+        );
+        assert_eq!(
+            quote_cli_arg(Path::new("/tmp/a\"b.zip")),
+            "\"/tmp/a\\\"b.zip\""
+        );
+
+        let dir = TempDir::new().unwrap();
+        let spaced = dir.path().join("my test archive.zip");
+        make_raw_stored_zip(&spaced, "a.bin", 0, b"hello quick check world");
+
+        let ok = compute_quick_check(&spaced, dir.path(), Some(0)).unwrap();
+        assert!(ok.can_extract);
+        assert_eq!(ok.verdict, PlanVerdict::StandardOk);
+        assert_eq!(ok.shortfall_bytes, 0);
+        assert!(ok.summary.starts_with("YES"));
+        let cmd = ok.recommended_command.unwrap();
+        assert!(cmd.contains('"'));
+        assert!(cmd.contains("my test archive.zip"));
+
+        let enc = dir.path().join("locked.zip");
+        make_raw_stored_zip(&enc, "secret.bin", 0x0001, b"secret");
+        let blocked = compute_quick_check(&enc, dir.path(), Some(0)).unwrap();
+        assert!(!blocked.can_extract);
+        assert_eq!(blocked.verdict, PlanVerdict::Blocked);
+        assert!(blocked.summary.starts_with("NO"));
+        assert!(blocked.recommended_command.is_none());
     }
 }

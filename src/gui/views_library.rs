@@ -119,6 +119,52 @@ pub fn render_queue_view(
                             );
                             ui.add_space(SP_8);
                             Frame::none()
+                                .fill(t.blue.gamma_multiply(0.14))
+                                .stroke(Stroke::new(1.0_f32, t.blue))
+                                .rounding(Rounding::same(RADIUS_BTN))
+                                .inner_margin(Margin::symmetric(SP_8, 2.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(m.archive.format.display_name())
+                                            .font(Theme::mono(FS_11))
+                                            .color(t.blue),
+                                    );
+                                });
+                            if m.archive.is_solid {
+                                ui.add_space(SP_4);
+                                Frame::none()
+                                    .fill(t.amber.gamma_multiply(0.14))
+                                    .stroke(Stroke::new(1.0_f32, t.amber))
+                                    .rounding(Rounding::same(RADIUS_BTN))
+                                    .inner_margin(Margin::symmetric(SP_8, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("SOLID")
+                                                .font(Theme::mono(FS_11))
+                                                .color(t.amber),
+                                        );
+                                    });
+                            }
+                            if m.archive.is_multi_volume {
+                                ui.add_space(SP_4);
+                                Frame::none()
+                                    .fill(t.amber.gamma_multiply(0.14))
+                                    .stroke(Stroke::new(1.0_f32, t.amber))
+                                    .rounding(Rounding::same(RADIUS_BTN))
+                                    .inner_margin(Margin::symmetric(SP_8, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} VOLS",
+                                                m.archive.volumes.len().max(2)
+                                            ))
+                                            .font(Theme::mono(FS_11))
+                                            .color(t.amber),
+                                        );
+                                    });
+                            }
+                            ui.add_space(SP_4);
+                            Frame::none()
                                 .fill(mode_badge.1.gamma_multiply(0.14))
                                 .stroke(Stroke::new(1.0_f32, mode_badge.1))
                                 .rounding(Rounding::same(RADIUS_BTN))

@@ -76,7 +76,8 @@ mod gui_impl {
     };
     use super::views_live::render_live_view;
     use super::views_plan::{
-        render_plan_panel, render_reclaim_confirm_modal, render_resume_banner,
+        render_plan_panel, render_quick_check_modal, render_reclaim_confirm_modal,
+        render_resume_banner, QuickCheckModalAction,
     };
     use super::widgets;
 
@@ -237,6 +238,7 @@ mod gui_impl {
         active_job_reclaim: bool,
         confirm_reclaim_modal: bool,
         confirm_delete_skeleton: bool,
+        quick_check_result: Option<crate::cli::plan::QuickCheckResult>,
 
         // Browser state + caches (avoid per-frame fs crawl / sorting)
         expanded_folders: HashSet<String>,
@@ -313,6 +315,7 @@ mod gui_impl {
                 active_job_reclaim: false,
                 confirm_reclaim_modal: false,
                 confirm_delete_skeleton: false,
+                quick_check_result: None,
                 expanded_folders: HashSet::new(),
                 expanded_version: 0,
                 selected_archive_entry: None,
@@ -355,7 +358,10 @@ mod gui_impl {
         }
 
         fn has_modal_open(&self) -> bool {
-            self.confirm_reclaim_modal || self.confirm_delete_skeleton || self.settings_open
+            self.confirm_reclaim_modal
+                || self.confirm_delete_skeleton
+                || self.settings_open
+                || self.quick_check_result.is_some()
         }
 
         fn active_task_label(&self) -> Option<&'static str> {
@@ -505,28 +511,28 @@ mod gui_impl {
             }
         }
 
+        fn run_quick_check(&mut self, path: PathBuf) {
+            let dest = path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            match crate::cli::plan::compute_quick_check(&path, &dest, Some(0)) {
+                Ok(res) => {
+                    self.quick_check_result = Some(res);
+                }
+                Err(e) => {
+                    self.set_toast(format!("Quick check failed: {}", e), true);
+                }
+            }
+        }
+
         fn quick_check_dialog(&mut self) {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("Archives (ZIP, RAR)", &["zip", "ZIP", "rar", "RAR"])
                 .add_filter("All files", &["*"])
                 .pick_file()
             {
-                let dest = path
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(|| PathBuf::from("."));
-                match crate::cli::plan::compute_quick_check(&path, &dest, Some(0)) {
-                    Ok(res) => {
-                        let name = path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.display().to_string());
-                        self.set_toast(format!("{}: {}", name, res.summary), !res.can_extract);
-                    }
-                    Err(e) => {
-                        self.set_toast(format!("Quick check failed: {}", e), true);
-                    }
-                }
+                self.run_quick_check(path);
             }
         }
 
@@ -711,6 +717,7 @@ mod gui_impl {
                 allow_sleep: self.settings.allow_sleep,
                 delete_archive_after_verify: false,
                 entry_order: effective_order,
+                password: None,
             };
 
             let (tx, rx) = mpsc::channel::<WorkerMsg>();
@@ -786,6 +793,7 @@ mod gui_impl {
                 allow_sleep: self.settings.allow_sleep,
                 delete_archive_after_verify: false,
                 entry_order: self.settings.entry_order,
+                password: None,
             };
 
             let (tx, rx) = mpsc::channel::<WorkerMsg>();
@@ -1972,6 +1980,9 @@ mod gui_impl {
                             if act.quick_check_dialog {
                                 self.quick_check_dialog();
                             }
+                            if let Some(qc_path) = act.quick_check_path {
+                                self.run_quick_check(qc_path);
+                            }
                             if let Some(sub) = act.open_dir {
                                 self.navigate_to(NavTarget::Location(sub));
                             }
@@ -1996,6 +2007,9 @@ mod gui_impl {
                             }
                             if act.quick_check_dialog {
                                 self.quick_check_dialog();
+                            }
+                            if let Some(qc_path) = act.quick_check_path {
+                                self.run_quick_check(qc_path);
                             }
                             if let Some(sub) = act.open_dir {
                                 self.navigate_to(NavTarget::Location(sub));
@@ -2094,6 +2108,20 @@ mod gui_impl {
                             self.settings_open = false;
                         }
                     });
+            }
+
+            // Quick Check feasibility result modal
+            if let Some(ref res) = self.quick_check_result.clone() {
+                match render_quick_check_modal(ctx, &t, res) {
+                    QuickCheckModalAction::Close => {
+                        self.quick_check_result = None;
+                    }
+                    QuickCheckModalAction::OpenInPlan(path) => {
+                        self.quick_check_result = None;
+                        self.open_archive(path);
+                    }
+                    QuickCheckModalAction::None => {}
+                }
             }
 
             // Reclaim confirmation dialog (naming the exact file)

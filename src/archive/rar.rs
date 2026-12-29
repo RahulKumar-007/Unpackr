@@ -1028,12 +1028,17 @@ impl RarInspector {
                 any_split = true;
             }
 
+            // RAR5 encrypted members commonly replace the header CRC-32 with a keyed MAC
+            // (which `rars` verifies internally during decryption). Do not treat it as a
+            // plaintext file CRC-32 for SafeEntrySink or on-disk `verify`; BLAKE3 is recorded
+            // for every extracted plaintext file instead.
             let crc_opt = member.crc32();
             let (crc32, has_crc32) = match crc_opt {
                 Some(c)
-                    if !(is_symlink
-                        && c == 0
-                        && (is_redir_symlink || member.meta.packed_size == 0)) =>
+                    if !is_encrypted
+                        && !(is_symlink
+                            && c == 0
+                            && (is_redir_symlink || member.meta.packed_size == 0)) =>
                 {
                     (c, true)
                 }

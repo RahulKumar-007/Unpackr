@@ -13,27 +13,47 @@ fn run(cli: Cli) -> Result<()> {
         }
         Some(Commands::Inspect {
             archive,
+            password,
             json,
             limit,
         }) => {
             let limit_opt = if limit == 0 { None } else { Some(limit) };
-            unpackr::cli::inspect::run_inspect(&archive, json, limit_opt)?;
+            unpackr::cli::inspect::run_inspect_with_password(
+                &archive,
+                json,
+                limit_opt,
+                password.as_deref().map(str::as_bytes),
+            )?;
         }
         Some(Commands::Check {
             archive,
             destination,
             min_free_bytes,
+            password,
             json,
         }) => {
-            unpackr::cli::plan::run_check(&archive, destination, min_free_bytes, json)?;
+            unpackr::cli::plan::run_check_with_password(
+                &archive,
+                destination,
+                min_free_bytes,
+                password.as_deref().map(str::as_bytes),
+                json,
+            )?;
         }
         Some(Commands::Plan {
             archive,
             destination,
             min_free_bytes,
+            password,
             json,
         }) => {
-            unpackr::cli::plan::run_plan(&archive, destination, min_free_bytes, json)?;
+            unpackr::cli::plan::run_plan_with_password(
+                &archive,
+                destination,
+                min_free_bytes,
+                password.as_deref().map(str::as_bytes),
+                json,
+            )?;
         }
         Some(Commands::Extract {
             archive,
@@ -55,6 +75,7 @@ fn run(cli: Cli) -> Result<()> {
             max_file_size,
             max_entries,
             state_dir,
+            password,
             json,
             progress_json,
         }) => {
@@ -95,6 +116,7 @@ fn run(cli: Cli) -> Result<()> {
                 allow_sleep,
                 delete_archive_after_verify,
                 entry_order,
+                password,
             };
 
             let mut renderer = unpackr::cli::progress::ProgressRenderer::new(
@@ -213,10 +235,11 @@ fn run(cli: Cli) -> Result<()> {
             max_total_size,
             max_file_size,
             max_entries,
+            password,
             json,
             progress_json,
         }) => {
-            unpackr::cli::resume::run_resume(
+            unpackr::cli::resume::run_resume_with_password(
                 &target,
                 destination,
                 archive,
@@ -236,6 +259,7 @@ fn run(cli: Cli) -> Result<()> {
                 max_total_size,
                 max_file_size,
                 max_entries,
+                password,
                 json,
                 progress_json,
                 cli.verbose,

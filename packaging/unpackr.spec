@@ -1,5 +1,5 @@
 Name:           unpackr
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Low-disk-space archive extraction engine and native GUI
 
@@ -19,7 +19,7 @@ BuildRequires:  fontconfig-devel
 Unpackr is a production-quality, low-disk-space archive extraction engine
 and native desktop GUI. It eliminates the classic 2x disk capacity requirement
 by progressively punching filesystem holes in already-extracted archive payload
-blocks in-place while strictly preserving ZIP structure, CRC-32 integrity,
+blocks in-place while strictly preserving ZIP/RAR structure, CRC-32/BLAKE3 integrity,
 and crash resumability.
 
 %prep
