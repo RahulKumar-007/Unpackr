@@ -270,6 +270,14 @@ pub struct SevenZSession {
     entry_count: usize,
 }
 
+impl Drop for SevenZSession {
+    fn drop(&mut self) {
+        if let Some(pw) = self.password.as_mut() {
+            zeroize::Zeroize::zeroize(pw);
+        }
+    }
+}
+
 impl SevenZSession {
     pub fn is_solid(&self) -> bool {
         self.is_solid

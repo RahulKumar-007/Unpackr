@@ -42,7 +42,7 @@ assets = [
 clap = { version = "4.5", features = ["derive"] }
 flate2 = "1.0"
 crc32fast = "1.4"
-zstd = { version = "0.13", optional = true }
+zstd = { version = "0.14", optional = true }
 bzip2 = { version = "0.6", optional = true }
 deflate64 = { version = "0.1", optional = true }
 serde = { version = "1.0", features = ["derive"] }
@@ -61,7 +61,7 @@ sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256
 aes = { version = "0.9", optional = true }
 hmac = { version = "0.13", optional = true }
 sha1 = { version = "0.11", optional = true }
-zeroize = { version = "1.8", optional = true }
+zeroize = "1.8"
 rpassword = "8.0.0"
 globset = "0.4.22"
 clap_complete = "4.5"
@@ -93,7 +93,7 @@ bench = ["dep:zip"]
 rar = ["dep:rars", "dep:blake2s_simd"]
 tar = ["dep:tar", "dep:lzma-rust2"]
 sevenz = ["dep:sevenz-rust2"]
-zip-aes = ["dep:aes", "dep:hmac", "dep:sha1", "dep:zeroize"]
+zip-aes = ["dep:aes", "dep:hmac", "dep:sha1"]
 gui = ["dep:eframe", "dep:egui_extras", "dep:rfd"]
 zstd = ["dep:zstd", "sevenz-rust2?/zstd"]
 bzip2 = ["dep:bzip2"]
