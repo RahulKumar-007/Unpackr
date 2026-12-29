@@ -47,13 +47,16 @@ mod gui_impl {
     use crate::archive::{detect_archive_format, ArchiveInspection, ArchiveInspector};
     use crate::cli::bench::{compute_benchmark_report, BenchmarkReport};
     use crate::cli::parse_byte_size;
-    use crate::cli::plan::{compute_extraction_plan, ExtractionPlan};
+    use crate::cli::plan::{
+        compute_extraction_plan_with_password, compute_quick_check_with_password, ExtractionPlan,
+    };
     use crate::extraction::{
         CollisionPolicy, EntryOrder, ExtractionEngine, ExtractionOptions, ExtractionProgress,
         ExtractionSummary, ResumeOptions, DEFAULT_MAX_ENTRIES,
     };
     use crate::reclamation::{
-        get_process_rss_bytes, get_volume_info, list_volumes, user_downloads_dir, VolumeInfo,
+        get_process_rss_bytes, get_volume_info, list_volumes, user_downloads_dir, ReclaimMode,
+        VolumeInfo,
     };
     use crate::state::job::global_jobs_dir;
     use crate::state::manifest::ExtractionManifest;
@@ -67,17 +70,18 @@ mod gui_impl {
         SIDEBAR_WIDTH, SIDEBAR_WIDTH_COMPACT, SP_12, SP_16, SP_4, SP_8, TOOLBAR_HEIGHT,
     };
     use super::views_browser::{
-        build_archive_rows, format_badge_label, is_archive_drop_extension, list_directory_items,
-        render_archive_icon_view, render_archive_list_view, render_fs_browser, DisplayRow,
-        FsBrowserItem, SortCol, ViewMode,
+        archive_stem, build_archive_rows, build_include_patterns, format_badge_label,
+        is_archive_drop_extension, list_directory_items, render_archive_icon_view,
+        render_archive_list_view, render_fs_browser, toggle_row_selection, DisplayRow,
+        FsBrowserItem, SortCol, ViewMode, ARCHIVE_DIALOG_EXTENSIONS,
     };
     use super::views_library::{
         render_history_view, render_queue_view, render_settings_modal, JobRecord,
     };
     use super::views_live::render_live_view;
     use super::views_plan::{
-        render_plan_panel, render_quick_check_modal, render_reclaim_confirm_modal,
-        render_resume_banner, QuickCheckModalAction,
+        render_password_modal, render_plan_panel, render_quick_check_modal,
+        render_reclaim_confirm_modal, render_resume_banner, QuickCheckModalAction,
     };
     use super::widgets;
 
@@ -89,6 +93,10 @@ mod gui_impl {
         min_free_space: String,
         #[serde(default)]
         max_disk_overhead: String,
+        #[serde(default = "default_max_ratio")]
+        max_ratio: f64,
+        #[serde(default)]
+        collision_policy: CollisionPolicy,
         #[serde(default = "default_io_mb")]
         io_buffer_mb: u64,
         #[serde(default = "default_stream_mb")]
@@ -99,10 +107,19 @@ mod gui_impl {
         enable_sparse: bool,
         #[serde(default)]
         allow_sleep: bool,
+        #[serde(default = "default_true")]
+        default_dest_subdir: bool,
+        #[serde(default)]
+        auto_open_dest: bool,
+        #[serde(default)]
+        notify_on_complete: bool,
     }
 
     fn default_min_free() -> String {
         "5GiB".to_string()
+    }
+    fn default_max_ratio() -> f64 {
+        100.0
     }
     fn default_io_mb() -> u64 {
         4
@@ -120,13 +137,27 @@ mod gui_impl {
                 theme_mode: ThemeMode::System,
                 min_free_space: default_min_free(),
                 max_disk_overhead: String::new(),
+                max_ratio: default_max_ratio(),
+                collision_policy: CollisionPolicy::Fail,
                 io_buffer_mb: default_io_mb(),
                 stream_interval_mb: default_stream_mb(),
                 entry_order: EntryOrder::Offset,
                 enable_sparse: true,
                 allow_sleep: false,
+                default_dest_subdir: true,
+                auto_open_dest: false,
+                notify_on_complete: false,
             }
         }
+    }
+
+    fn is_password_error(msg: &str) -> bool {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("password")
+            || lower.contains("encrypted header")
+            || lower.contains("encrypted (header")
+            || lower.contains("is encrypted")
+            || lower.contains("decryption")
     }
 
     fn settings_path() -> Option<PathBuf> {
@@ -190,6 +221,33 @@ mod gui_impl {
         None,
     }
 
+    #[derive(Debug, Clone)]
+    enum PasswordPurpose {
+        Inspect(PathBuf),
+        QuickCheck(PathBuf),
+        Extract,
+        Resume {
+            target: String,
+            reclaim: bool,
+            stream_reclaim: bool,
+        },
+    }
+
+    impl PasswordPurpose {
+        fn display_name(&self, current_archive: Option<&Path>) -> String {
+            match self {
+                PasswordPurpose::Inspect(p) | PasswordPurpose::QuickCheck(p) => p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.display().to_string()),
+                PasswordPurpose::Extract | PasswordPurpose::Resume { .. } => current_archive
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "archive".to_string()),
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum ActiveTask {
         Extract,
@@ -236,15 +294,25 @@ mod gui_impl {
         // Reclaim option (strictly OFF by default!)
         reclaim_archive: bool,
         stream_reclaim: bool,
+        reclaim_mode: ReclaimMode,
         active_job_reclaim: bool,
         confirm_reclaim_modal: bool,
         confirm_delete_skeleton: bool,
         quick_check_result: Option<crate::cli::plan::QuickCheckResult>,
 
+        // In-memory-only password state (NEVER persisted to disk or logs!)
+        session_password: Option<String>,
+        password_modal: Option<PasswordPurpose>,
+        password_input: String,
+        password_error: Option<String>,
+        password_focus: bool,
+        last_extract_purpose: Option<PasswordPurpose>,
+
         // Browser state + caches (avoid per-frame fs crawl / sorting)
         expanded_folders: HashSet<String>,
         expanded_version: u64,
         selected_archive_entry: Option<String>,
+        selected_include_paths: HashSet<String>,
         selected_fs_entry: Option<PathBuf>,
         sort_col: SortCol,
         sort_asc: bool,
@@ -314,13 +382,21 @@ mod gui_impl {
                 dismissed_resume_banner: false,
                 reclaim_archive: false,
                 stream_reclaim: false,
+                reclaim_mode: ReclaimMode::Auto,
                 active_job_reclaim: false,
                 confirm_reclaim_modal: false,
                 confirm_delete_skeleton: false,
                 quick_check_result: None,
+                session_password: None,
+                password_modal: None,
+                password_input: String::new(),
+                password_error: None,
+                password_focus: false,
+                last_extract_purpose: None,
                 expanded_folders: HashSet::new(),
                 expanded_version: 0,
                 selected_archive_entry: None,
+                selected_include_paths: HashSet::new(),
                 selected_fs_entry: None,
                 sort_col: SortCol::Name,
                 sort_asc: true,
@@ -364,6 +440,21 @@ mod gui_impl {
                 || self.confirm_delete_skeleton
                 || self.settings_open
                 || self.quick_check_result.is_some()
+                || self.password_modal.is_some()
+        }
+
+        fn clear_passwords(&mut self) {
+            self.session_password = None;
+            self.password_input.clear();
+            self.password_error = None;
+            self.password_focus = false;
+        }
+
+        fn prompt_password(&mut self, purpose: PasswordPurpose, error_note: Option<String>) {
+            self.password_input.clear();
+            self.password_error = error_note;
+            self.password_focus = true;
+            self.password_modal = Some(purpose);
         }
 
         fn active_task_label(&self) -> Option<&'static str> {
@@ -456,16 +547,21 @@ mod gui_impl {
         }
 
         fn open_archive(&mut self, path: PathBuf) {
+            self.clear_passwords();
+            self.open_archive_with_password(path, None);
+        }
+
+        fn open_archive_with_password(&mut self, path: PathBuf, password: Option<String>) {
             if !path.is_file() {
                 self.set_toast(format!("File not found: {}", path.display()), true);
                 return;
             }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("extracted");
             let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            let default_dest = parent.join(stem);
+            let default_dest = if self.settings.default_dest_subdir {
+                parent.join(archive_stem(&path))
+            } else {
+                parent.to_path_buf()
+            };
 
             self.archive_path = Some(path.clone());
             self.dest_path = default_dest.display().to_string();
@@ -473,10 +569,12 @@ mod gui_impl {
             self.expanded_version = self.expanded_version.wrapping_add(1);
             self.cached_rows_key = None;
             self.selected_archive_entry = None;
+            self.selected_include_paths.clear();
             self.search_query.clear();
             self.dismissed_resume_banner = false;
             self.reclaim_archive = false;
             self.stream_reclaim = false;
+            self.reclaim_mode = ReclaimMode::Auto;
             self.last_summary = None;
             self.show_live_view = false;
 
@@ -487,8 +585,13 @@ mod gui_impl {
             self.recent_archives.truncate(10);
             save_recent_archives(&self.recent_archives);
 
-            match ArchiveInspector::inspect(&path) {
+            let pw_bytes = password.as_deref().map(|s| s.as_bytes());
+            match ArchiveInspector::inspect_with_password(&path, pw_bytes) {
                 Ok(insp) => {
+                    self.session_password = password;
+                    self.password_modal = None;
+                    self.password_input.clear();
+                    self.password_error = None;
                     self.inspection = Some(insp);
                     self.inspection_error = None;
                     self.recompute_plan();
@@ -496,18 +599,37 @@ mod gui_impl {
                     self.navigate_to(NavTarget::ArchiveFolder(String::new()));
                 }
                 Err(e) => {
-                    self.inspection = None;
-                    self.plan = None;
-                    self.inspection_error = Some(e.to_string());
-                    self.set_toast(format!("Failed to inspect archive: {}", e), true);
-                    self.navigate_to(NavTarget::ArchiveFolder(String::new()));
+                    let msg = e.to_string();
+                    if is_password_error(&msg) {
+                        let note = if password.is_some() {
+                            Some(
+                                "Incorrect password or encrypted headers. Please try again."
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        };
+                        self.session_password = None;
+                        self.inspection = None;
+                        self.plan = None;
+                        self.inspection_error = Some(msg);
+                        self.prompt_password(PasswordPurpose::Inspect(path), note);
+                        self.navigate_to(NavTarget::ArchiveFolder(String::new()));
+                    } else {
+                        self.clear_passwords();
+                        self.inspection = None;
+                        self.plan = None;
+                        self.inspection_error = Some(msg.clone());
+                        self.set_toast(format!("Failed to inspect archive: {}", msg), true);
+                        self.navigate_to(NavTarget::ArchiveFolder(String::new()));
+                    }
                 }
             }
         }
 
         fn pick_archive_dialog(&mut self) {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Archives (ZIP, RAR)", &["zip", "ZIP", "rar", "RAR"])
+                .add_filter("Archives (ZIP, RAR, TAR, 7z)", ARCHIVE_DIALOG_EXTENSIONS)
                 .add_filter("All files", &["*"])
                 .pick_file()
             {
@@ -516,27 +638,57 @@ mod gui_impl {
         }
 
         fn run_quick_check(&mut self, path: PathBuf) {
+            self.run_quick_check_with_password(path, None);
+        }
+
+        fn run_quick_check_with_password(&mut self, path: PathBuf, password: Option<String>) {
             let dest = path
                 .parent()
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            match crate::cli::plan::compute_quick_check(&path, &dest, Some(0)) {
+            let pw_bytes = password.as_deref().map(|s| s.as_bytes());
+            match compute_quick_check_with_password(&path, &dest, Some(0), pw_bytes) {
                 Ok(res) => {
+                    self.password_modal = None;
+                    self.password_input.clear();
+                    self.password_error = None;
                     self.quick_check_result = Some(res);
                 }
                 Err(e) => {
-                    self.set_toast(format!("Quick check failed: {}", e), true);
+                    let msg = e.to_string();
+                    if is_password_error(&msg) {
+                        let note = if password.is_some() {
+                            Some("Incorrect password. Please try again.".to_string())
+                        } else {
+                            None
+                        };
+                        self.prompt_password(PasswordPurpose::QuickCheck(path), note);
+                    } else {
+                        self.password_input.clear();
+                        self.password_error = None;
+                        self.set_toast(format!("Quick check failed: {}", msg), true);
+                    }
                 }
             }
         }
 
         fn quick_check_dialog(&mut self) {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Archives (ZIP, RAR)", &["zip", "ZIP", "rar", "RAR"])
+                .add_filter("Archives (ZIP, RAR, TAR, 7z)", ARCHIVE_DIALOG_EXTENSIONS)
                 .add_filter("All files", &["*"])
                 .pick_file()
             {
                 self.run_quick_check(path);
+            }
+        }
+
+        fn pick_benchmark_archive_dialog(&mut self) {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Archives (ZIP, RAR, TAR, 7z)", ARCHIVE_DIALOG_EXTENSIONS)
+                .add_filter("All files", &["*"])
+                .pick_file()
+            {
+                self.start_benchmark_for(Some(path));
             }
         }
 
@@ -566,7 +718,8 @@ mod gui_impl {
             let min_free = Self::parse_optional_size(&self.settings.min_free_space)
                 .ok()
                 .flatten();
-            self.plan = compute_extraction_plan(arch, &dest, min_free).ok();
+            let pw_bytes = self.session_password.as_deref().map(|s| s.as_bytes());
+            self.plan = compute_extraction_plan_with_password(arch, &dest, min_free, pw_bytes).ok();
         }
 
         fn check_existing_manifest(&mut self) {
@@ -670,16 +823,40 @@ mod gui_impl {
                     }
                 };
 
-            let reclaim_allowed = self
+            let has_encrypted = self
                 .inspection
                 .as_ref()
-                .map(|i| i.reclaim_supported)
+                .map(|i| i.entries.iter().any(|e| e.is_encrypted()))
                 .unwrap_or(false);
-            let stream_allowed = self
-                .inspection
-                .as_ref()
-                .map(|i| i.reclaim_supported && i.stream_reclaim_supported)
-                .unwrap_or(false);
+            if has_encrypted && self.session_password.is_none() {
+                self.prompt_password(PasswordPurpose::Extract, None);
+                return;
+            }
+
+            let has_subset = !self.selected_include_paths.is_empty();
+            let include_patterns = if has_subset {
+                build_include_patterns(&self.selected_include_paths)
+            } else {
+                Vec::new()
+            };
+            let reclaim_allowed = !has_subset
+                && self
+                    .inspection
+                    .as_ref()
+                    .map(|i| i.reclaim_supported)
+                    .unwrap_or(false);
+            let stream_allowed = !has_subset
+                && self
+                    .inspection
+                    .as_ref()
+                    .map(|i| i.reclaim_supported && i.stream_reclaim_supported)
+                    .unwrap_or(false);
+            let tail_truncate_allowed = !has_subset
+                && self
+                    .inspection
+                    .as_ref()
+                    .map(|i| i.tail_truncate_supported())
+                    .unwrap_or(false);
             let is_solid = self
                 .inspection
                 .as_ref()
@@ -687,6 +864,13 @@ mod gui_impl {
                 .unwrap_or(false);
             let effective_reclaim = self.reclaim_archive && reclaim_allowed;
             let effective_stream = effective_reclaim && self.stream_reclaim && stream_allowed;
+            let effective_mode = if !effective_reclaim
+                || (!tail_truncate_allowed && self.reclaim_mode == ReclaimMode::TailTruncate)
+            {
+                ReclaimMode::Auto
+            } else {
+                self.reclaim_mode
+            };
             let effective_order = if is_solid {
                 EntryOrder::Offset
             } else {
@@ -695,15 +879,21 @@ mod gui_impl {
             if !reclaim_allowed {
                 self.reclaim_archive = false;
                 self.stream_reclaim = false;
-            } else if !stream_allowed {
-                self.stream_reclaim = false;
+                self.reclaim_mode = ReclaimMode::Auto;
+            } else {
+                if !stream_allowed {
+                    self.stream_reclaim = false;
+                }
+                if !tail_truncate_allowed && self.reclaim_mode == ReclaimMode::TailTruncate {
+                    self.reclaim_mode = ReclaimMode::Auto;
+                }
             }
 
             let options = ExtractionOptions {
                 destination,
-                collision_policy: CollisionPolicy::Fail,
+                collision_policy: self.settings.collision_policy,
                 enable_sparse: self.settings.enable_sparse,
-                max_compression_ratio: 100.0,
+                max_compression_ratio: self.settings.max_ratio.max(1.0),
                 reclaim_archive: effective_reclaim,
                 state_dir: None,
                 verbose: false,
@@ -721,12 +911,14 @@ mod gui_impl {
                 allow_sleep: self.settings.allow_sleep,
                 delete_archive_after_verify: false,
                 entry_order: effective_order,
-                password: None,
-                reclaim_mode: crate::reclamation::ReclaimMode::Auto,
-                include_patterns: Vec::new(),
+                password: self.session_password.clone(),
+                reclaim_mode: effective_mode,
+                include_patterns,
                 exclude_patterns: Vec::new(),
                 dry_run: false,
             };
+
+            self.last_extract_purpose = Some(PasswordPurpose::Extract);
 
             let (tx, rx) = mpsc::channel::<WorkerMsg>();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -782,9 +974,9 @@ mod gui_impl {
                 archive_override: None,
                 retry_failed: true,
                 verify_existing: false,
-                collision_policy: Some(CollisionPolicy::Fail),
+                collision_policy: Some(self.settings.collision_policy),
                 enable_sparse: self.settings.enable_sparse,
-                max_compression_ratio: 100.0,
+                max_compression_ratio: self.settings.max_ratio.max(1.0),
                 reclaim_archive: reclaim,
                 verbose: false,
                 quiet: true,
@@ -801,12 +993,18 @@ mod gui_impl {
                 allow_sleep: self.settings.allow_sleep,
                 delete_archive_after_verify: false,
                 entry_order: self.settings.entry_order,
-                password: None,
-                reclaim_mode: crate::reclamation::ReclaimMode::Auto,
+                password: self.session_password.clone(),
+                reclaim_mode: self.reclaim_mode,
                 include_patterns: Vec::new(),
                 exclude_patterns: Vec::new(),
                 dry_run: false,
             };
+
+            self.last_extract_purpose = Some(PasswordPurpose::Resume {
+                target: target.clone(),
+                reclaim,
+                stream_reclaim,
+            });
 
             let (tx, rx) = mpsc::channel::<WorkerMsg>();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -867,7 +1065,7 @@ mod gui_impl {
             });
         }
 
-        fn start_benchmark(&mut self) {
+        fn start_benchmark_for(&mut self, archive: Option<PathBuf>) {
             if self.worker_rx.is_some() {
                 return;
             }
@@ -875,7 +1073,7 @@ mod gui_impl {
             self.worker_rx = Some(rx);
             self.active_task = Some(ActiveTask::Benchmark);
             thread::spawn(move || {
-                let res = compute_benchmark_report(None, 6, 3, true, false);
+                let res = compute_benchmark_report(archive, 6, 3, true, false);
                 let _ = tx.send(WorkerMsg::BenchmarkDone(res.map_err(|e| e.to_string())));
             });
         }
@@ -947,26 +1145,54 @@ mod gui_impl {
                         self.pause_token = None;
                         match result {
                             Ok(sum) => {
+                                self.clear_passwords();
+                                self.last_extract_purpose = None;
                                 self.last_summary = Some(sum.clone());
-                                self.set_toast(
-                                    format!(
-                                        "Extraction complete: {} files verified ({:.0} MiB/s)",
-                                        sum.extracted_files, sum.throughput_mb_per_sec
-                                    ),
-                                    false,
+                                let summary_msg = format!(
+                                    "Extraction complete: {} files verified ({:.0} MiB/s)",
+                                    sum.extracted_files, sum.throughput_mb_per_sec
                                 );
+                                self.set_toast(summary_msg.clone(), false);
+                                if self.settings.notify_on_complete {
+                                    send_os_notification("Unpackr — Complete", &summary_msg);
+                                }
+                                if self.settings.auto_open_dest && !self.dest_path.trim().is_empty()
+                                {
+                                    open_in_file_manager(Path::new(self.dest_path.trim()));
+                                }
                             }
                             Err(err) => {
                                 if was_cancelled {
+                                    self.clear_passwords();
+                                    self.last_extract_purpose = None;
                                     self.set_toast(
                                         "Stopped safely. Manifest saved for resume.",
                                         false,
                                     );
+                                } else if is_password_error(&err) {
+                                    let had_pw = self.session_password.is_some();
+                                    self.clear_passwords();
+                                    if let Some(purpose) = self.last_extract_purpose.take() {
+                                        let note = if had_pw {
+                                            Some("Incorrect password or decryption failed. Please try again.".to_string())
+                                        } else {
+                                            None
+                                        };
+                                        self.prompt_password(purpose, note);
+                                    } else {
+                                        self.set_toast(format!("Extraction error: {}", err), true);
+                                    }
                                 } else {
+                                    self.clear_passwords();
+                                    self.last_extract_purpose = None;
                                     if err.to_lowercase().contains("crc") {
                                         self.last_crc_failures = self.last_crc_failures.max(1);
                                     }
-                                    self.set_toast(format!("Extraction error: {}", err), true);
+                                    let err_msg = format!("Extraction error: {}", err);
+                                    self.set_toast(err_msg.clone(), true);
+                                    if self.settings.notify_on_complete {
+                                        send_os_notification("Unpackr — Failed", &err_msg);
+                                    }
                                 }
                             }
                         }
@@ -1090,12 +1316,15 @@ mod gui_impl {
         }
 
         fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
-            let dropped: Vec<PathBuf> = ctx.input(|i| {
-                i.raw
-                    .dropped_files
-                    .iter()
-                    .filter_map(|f| f.path.clone())
-                    .collect()
+            let (dropped, shift_held): (Vec<PathBuf>, bool) = ctx.input(|i| {
+                (
+                    i.raw
+                        .dropped_files
+                        .iter()
+                        .filter_map(|f| f.path.clone())
+                        .collect(),
+                    i.modifiers.shift,
+                )
             });
             for p in dropped {
                 if p.is_file() {
@@ -1105,9 +1334,16 @@ mod gui_impl {
                         .map(is_archive_drop_extension)
                         .unwrap_or(false);
                     if has_known_ext || detect_archive_format(&p).is_ok() {
-                        self.open_archive(p);
+                        if shift_held {
+                            self.run_quick_check(p);
+                        } else {
+                            self.open_archive(p);
+                        }
                     } else {
-                        self.set_toast("Unsupported file. Drop a ZIP or RAR archive.", true);
+                        self.set_toast(
+                            "Unsupported file. Drop a ZIP, RAR, TAR, or 7z archive.",
+                            true,
+                        );
                     }
                     break;
                 }
@@ -2002,6 +2238,8 @@ mod gui_impl {
                                 &self.settings.max_disk_overhead,
                                 &mut self.reclaim_archive,
                                 &mut self.stream_reclaim,
+                                &mut self.reclaim_mode,
+                                self.selected_include_paths.len(),
                                 self.existing_manifest.is_some(),
                             );
 
@@ -2162,7 +2400,10 @@ mod gui_impl {
                                 self.open_archive(rp);
                             }
                             if act.run_benchmark {
-                                self.start_benchmark();
+                                self.start_benchmark_for(None);
+                            }
+                            if act.benchmark_archive {
+                                self.pick_benchmark_archive_dialog();
                             }
                         }
                         NavTarget::ArchiveFolder(prefix) => {
@@ -2283,6 +2524,12 @@ mod gui_impl {
                                 let sort_asc = self.sort_asc;
                                 let sel_copy = self.selected_archive_entry.clone();
                                 let search_copy = self.search_query.clone();
+                                let checked_copy = self.selected_include_paths.clone();
+                                let entries_copy = self
+                                    .inspection
+                                    .as_ref()
+                                    .map(|i| i.entries.clone())
+                                    .unwrap_or_default();
 
                                 let rows = self.get_cached_archive_rows(&prefix);
                                 let b_act = match view_mode {
@@ -2290,7 +2537,9 @@ mod gui_impl {
                                         ui,
                                         &t,
                                         rows,
+                                        &entries_copy,
                                         sel_copy.as_deref(),
+                                        &checked_copy,
                                         sort_col,
                                         sort_asc,
                                         &search_copy,
@@ -2314,6 +2563,37 @@ mod gui_impl {
                                 }
                                 if let Some(sel) = b_act.select_path {
                                     self.selected_archive_entry = Some(sel);
+                                }
+                                if let Some(row) = b_act.toggle_check {
+                                    if let Some(ref insp) = self.inspection {
+                                        toggle_row_selection(
+                                            &row,
+                                            &insp.entries,
+                                            &mut self.selected_include_paths,
+                                        );
+                                        if !self.selected_include_paths.is_empty() {
+                                            self.reclaim_archive = false;
+                                            self.stream_reclaim = false;
+                                            self.reclaim_mode = ReclaimMode::Auto;
+                                        }
+                                    }
+                                }
+                                if b_act.select_all {
+                                    if let Some(ref insp) = self.inspection {
+                                        for e in &insp.entries {
+                                            if !e.is_dir {
+                                                self.selected_include_paths.insert(e.name.clone());
+                                            }
+                                        }
+                                        if !self.selected_include_paths.is_empty() {
+                                            self.reclaim_archive = false;
+                                            self.stream_reclaim = false;
+                                            self.reclaim_mode = ReclaimMode::Auto;
+                                        }
+                                    }
+                                }
+                                if b_act.clear_selection {
+                                    self.selected_include_paths.clear();
                                 }
                                 if let Some(exp) = b_act.toggle_expand {
                                     if !self.expanded_folders.remove(&exp) {
@@ -2392,6 +2672,7 @@ mod gui_impl {
 
             // Drag-hover highlight overlay with clear prompt
             if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+                let shift_held = ctx.input(|i| i.modifiers.shift);
                 let rect = ctx.screen_rect();
                 let painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
@@ -2403,10 +2684,15 @@ mod gui_impl {
                     t.blue.gamma_multiply(0.10),
                     Stroke::new(2.0_f32, t.blue),
                 );
+                let drop_prompt = if shift_held {
+                    "Release to Quick Check archive (Shift held)"
+                } else {
+                    "Drop archive to open  ·  Hold Shift for Quick Check"
+                };
                 painter.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Drop ZIP or RAR archive to open",
+                    drop_prompt,
                     Theme::ui_semibold(FS_14),
                     t.text,
                 );
@@ -2477,6 +2763,8 @@ mod gui_impl {
                                 &self.settings.max_disk_overhead,
                                 &mut self.reclaim_archive,
                                 &mut self.stream_reclaim,
+                                &mut self.reclaim_mode,
+                                self.selected_include_paths.len(),
                                 self.existing_manifest.is_some(),
                             );
                             if p_act.choose_dest {
@@ -2503,6 +2791,50 @@ mod gui_impl {
                     });
             }
 
+            // In-memory-only masked password prompt modal
+            if let Some(purpose) = self.password_modal.clone() {
+                let archive_name = purpose.display_name(self.archive_path.as_deref());
+                match render_password_modal(
+                    ctx,
+                    &t,
+                    &archive_name,
+                    &mut self.password_input,
+                    self.password_error.as_deref(),
+                    &mut self.password_focus,
+                ) {
+                    Some(None) => {
+                        self.password_modal = None;
+                        self.clear_passwords();
+                    }
+                    Some(Some(pw)) => {
+                        self.password_modal = None;
+                        self.password_input.clear();
+                        self.password_error = None;
+                        match purpose {
+                            PasswordPurpose::Inspect(path) => {
+                                self.open_archive_with_password(path, Some(pw));
+                            }
+                            PasswordPurpose::QuickCheck(path) => {
+                                self.run_quick_check_with_password(path, Some(pw));
+                            }
+                            PasswordPurpose::Extract => {
+                                self.session_password = Some(pw);
+                                self.start_extraction();
+                            }
+                            PasswordPurpose::Resume {
+                                target,
+                                reclaim,
+                                stream_reclaim,
+                            } => {
+                                self.session_password = Some(pw);
+                                self.start_resume(target, reclaim, stream_reclaim);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+
             // Quick Check feasibility result modal
             if let Some(ref res) = self.quick_check_result.clone() {
                 match render_quick_check_modal(ctx, &t, res) {
@@ -2512,6 +2844,9 @@ mod gui_impl {
                     QuickCheckModalAction::OpenInPlan(path) => {
                         self.quick_check_result = None;
                         self.open_archive(path);
+                    }
+                    QuickCheckModalAction::CopiedCommand => {
+                        self.set_toast("Command copied to clipboard.", false);
                     }
                     QuickCheckModalAction::None => {}
                 }
@@ -2730,11 +3065,16 @@ mod gui_impl {
                     &mut self.settings.theme_mode,
                     &mut self.settings.min_free_space,
                     &mut self.settings.max_disk_overhead,
+                    &mut self.settings.max_ratio,
+                    &mut self.settings.collision_policy,
                     &mut self.settings.io_buffer_mb,
                     &mut self.settings.stream_interval_mb,
                     &mut self.settings.entry_order,
                     &mut self.settings.enable_sparse,
                     &mut self.settings.allow_sleep,
+                    &mut self.settings.default_dest_subdir,
+                    &mut self.settings.auto_open_dest,
+                    &mut self.settings.notify_on_complete,
                 );
                 if changed {
                     save_settings(&self.settings);
@@ -2807,6 +3147,34 @@ mod gui_impl {
         }
     }
 
+    fn send_os_notification(title: &str, body: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .arg("--app-name=Unpackr")
+                .arg(title)
+                .arg(body)
+                .spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                esc(body),
+                esc(title)
+            );
+            let _ = std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(script)
+                .spawn();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = (title, body);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn ensure_utf8_xkb_locale() {
         for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
@@ -2853,5 +3221,38 @@ mod gui_impl {
             Box::new(move |cc| Box::new(UnpackrApp::new(cc, initial_archive))),
         )
         .map_err(|e| anyhow::anyhow!("Failed to launch native GUI: {}", e))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_ui_settings_backward_compat_defaults() {
+            let parsed: UiSettings = serde_json::from_str("{}").unwrap();
+            assert_eq!(parsed.max_ratio, 100.0);
+            assert_eq!(parsed.collision_policy, CollisionPolicy::Fail);
+            assert_eq!(parsed.io_buffer_mb, 4);
+            assert_eq!(parsed.stream_interval_mb, 32);
+            assert!(parsed.enable_sparse);
+            assert!(!parsed.allow_sleep);
+            assert!(parsed.default_dest_subdir);
+            assert!(!parsed.auto_open_dest);
+            assert!(!parsed.notify_on_complete);
+        }
+
+        #[test]
+        fn test_is_password_error_detection() {
+            assert!(is_password_error(
+                "RAR archive has encrypted headers (-hp); supply a password"
+            ));
+            assert!(is_password_error(
+                "7-Zip archive is encrypted (header or data); supply a password"
+            ));
+            assert!(is_password_error("Invalid password or corrupt data"));
+            assert!(is_password_error("Decryption failed: bad HMAC"));
+            assert!(!is_password_error("No such file or directory"));
+            assert!(!is_password_error("CRC32 mismatch on entry foo.bin"));
+        }
     }
 }

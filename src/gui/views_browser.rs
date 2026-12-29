@@ -44,13 +44,140 @@ pub struct DisplayRow {
     pub is_expanded: bool,
 }
 
-/// Human-readable archive format badge label (`"ZIP"`, `"Zip64"`, `"RAR4"`, or `"RAR5"`).
+/// Human-readable archive format badge label (`"ZIP"`, `"Zip64"`, `"RAR4"`, `"RAR5"`, `"TAR"`, `"TAR.GZ"`, `"TAR.BZ2"`, `"TAR.XZ"`, `"TAR.ZST"`, or `"7Z"`).
 pub fn format_badge_label(inspection: &ArchiveInspection) -> &'static str {
     if inspection.is_zip64 && inspection.format == ArchiveFormat::Zip {
         "Zip64"
     } else {
         inspection.format.display_name()
     }
+}
+
+/// All archive file extensions recognized by file dialogs (mixed case for cross-platform dialogs).
+pub const ARCHIVE_DIALOG_EXTENSIONS: &[&str] = &[
+    "zip", "ZIP", "rar", "RAR", "tar", "TAR", "gz", "GZ", "tgz", "TGZ", "bz2", "BZ2", "tbz2",
+    "TBZ2", "xz", "XZ", "txz", "TXZ", "zst", "ZST", "tzst", "TZST", "7z", "7Z",
+];
+
+/// Suffixes matched case-insensitively for openable tar/7z/zip archives.
+const NON_RAR_ARCHIVE_SUFFIXES: &[&str] = &[
+    ".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".tar",
+    ".7z",
+];
+
+/// Extracts a clean folder stem for an archive path, stripping compound TAR extensions
+/// like `.tar.gz`, `.tar.bz2`, `.tar.xz`, and `.tar.zst`.
+pub fn archive_stem(path: &Path) -> String {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("extracted");
+    let lower = fname.to_ascii_lowercase();
+    for suffix in [
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst", ".zip",
+        ".rar", ".tar", ".7z",
+    ] {
+        if lower.ends_with(suffix) && fname.len() > suffix.len() {
+            return fname[..fname.len() - suffix.len()].to_string();
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("extracted")
+        .to_string()
+}
+
+/// Escapes glob metacharacters so `SelectionMatcher::compile` matches the literal entry path.
+/// Uses character classes (`[*]`, `[?]`, `[[]`, `[]]`, `[{]`, `[}]`) because `SelectionMatcher`
+/// normalizes `\` to `/` before compiling globs.
+pub fn escape_glob_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '*' => out.push_str("[*]"),
+            '?' => out.push_str("[?]"),
+            '[' => out.push_str("[[]"),
+            ']' => out.push_str("[]]"),
+            '{' => out.push_str("[{]"),
+            '}' => out.push_str("[}]"),
+            '\\' => out.push('/'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Returns all non-directory entry names contained under `folder_prefix`.
+pub fn folder_descendant_files(
+    entries: &[ArchiveEntryMetadata],
+    folder_prefix: &str,
+) -> Vec<String> {
+    let prefix = if folder_prefix.is_empty() || folder_prefix.ends_with('/') {
+        folder_prefix.to_string()
+    } else {
+        format!("{}/", folder_prefix)
+    };
+    entries
+        .iter()
+        .filter(|e| !e.is_dir && e.name.starts_with(&prefix))
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+/// Returns `(checked, indeterminate)` for a browser row given the selected file path set.
+pub fn row_selection_state(
+    row: &DisplayRow,
+    entries: &[ArchiveEntryMetadata],
+    selected: &HashSet<String>,
+) -> (bool, bool) {
+    if !row.is_dir {
+        return (selected.contains(&row.path), false);
+    }
+    let files = folder_descendant_files(entries, &row.path);
+    if files.is_empty() {
+        return (selected.contains(&row.path), false);
+    }
+    let hit = files.iter().filter(|f| selected.contains(*f)).count();
+    (hit == files.len(), hit > 0 && hit < files.len())
+}
+
+/// Toggles selection for a single file or recursively for a folder row.
+pub fn toggle_row_selection(
+    row: &DisplayRow,
+    entries: &[ArchiveEntryMetadata],
+    selected: &mut HashSet<String>,
+) {
+    if !row.is_dir {
+        if !selected.remove(&row.path) {
+            selected.insert(row.path.clone());
+        }
+        return;
+    }
+    let files = folder_descendant_files(entries, &row.path);
+    if files.is_empty() {
+        if !selected.remove(&row.path) {
+            selected.insert(row.path.clone());
+        }
+        return;
+    }
+    let all_selected = files.iter().all(|f| selected.contains(f));
+    if all_selected {
+        for f in files {
+            selected.remove(&f);
+        }
+    } else {
+        for f in files {
+            selected.insert(f);
+        }
+    }
+}
+
+/// Converts selected literal entry paths into deterministic glob-escaped include patterns.
+pub fn build_include_patterns(selected: &HashSet<String>) -> Vec<String> {
+    let mut paths: Vec<&String> = selected.iter().collect();
+    paths.sort();
+    paths.into_iter().map(|p| escape_glob_literal(p)).collect()
 }
 
 /// Returns `true` for secondary multi-volume RAR files like `.part2.rar` or `.part003.rar`.
@@ -73,7 +200,7 @@ pub fn is_secondary_rar_volume(name: &str) -> bool {
 /// Returns `true` if `name` should be listed as an openable archive in the filesystem browser.
 pub fn is_archive_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".zip") {
+    if NON_RAR_ARCHIVE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
         true
     } else if lower.ends_with(".rar") {
         !is_secondary_rar_volume(&lower)
@@ -86,7 +213,7 @@ pub fn is_archive_filename(name: &str) -> bool {
 /// (including legacy split RAR parts `.r00`..`.r99`).
 pub fn is_archive_drop_extension(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".zip") || lower.ends_with(".rar") {
+    if lower.ends_with(".rar") || NON_RAR_ARCHIVE_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
         return true;
     }
     if let Some((_, ext)) = lower.rsplit_once('.') {
@@ -104,15 +231,28 @@ pub fn is_archive_drop_extension(name: &str) -> bool {
 
 fn detect_kind_label(path: &Path, name: &str) -> &'static str {
     if let Ok(mut file) = fs::File::open(path) {
-        let mut head = [0u8; 8];
+        let mut head = [0u8; 264];
         if let Ok(n) = file.read(&mut head) {
             if let Some(fmt) = detect_archive_format_from_bytes(&head[..n]) {
                 return fmt.display_name();
             }
         }
     }
-    if name.to_ascii_lowercase().ends_with(".rar") {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".rar") {
         "RAR"
+    } else if lower.ends_with(".7z") {
+        "7Z"
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        "TAR.GZ"
+    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+        "TAR.BZ2"
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        "TAR.XZ"
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        "TAR.ZST"
+    } else if lower.ends_with(".tar") {
+        "TAR"
     } else {
         "ZIP"
     }
@@ -372,14 +512,20 @@ pub struct BrowserAction {
     pub open_folder: Option<String>,
     pub select_path: Option<String>,
     pub sort_click: Option<SortCol>,
+    pub toggle_check: Option<DisplayRow>,
+    pub select_all: bool,
+    pub clear_selection: bool,
 }
 
 /// Renders the virtualized list view with seamless 36px striped rows and live-computed column widths.
+#[allow(clippy::too_many_arguments)]
 pub fn render_archive_list_view(
     ui: &mut egui::Ui,
     t: &Theme,
     rows: &[DisplayRow],
+    entries: &[ArchiveEntryMetadata],
     selected_path: Option<&str>,
+    checked_paths: &HashSet<String>,
     sort_col: SortCol,
     sort_asc: bool,
     search_query: &str,
@@ -389,6 +535,9 @@ pub fn render_archive_list_view(
         open_folder: None,
         select_path: None,
         sort_click: None,
+        toggle_check: None,
+        select_all: false,
+        clear_selection: false,
     };
 
     if rows.is_empty() {
@@ -411,6 +560,38 @@ pub fn render_archive_list_view(
                 );
             });
         return act;
+    }
+
+    if !checked_paths.is_empty() {
+        Frame::none()
+            .fill(t.blue.gamma_multiply(if t.is_dark { 0.14 } else { 0.08 }))
+            .stroke(Stroke::new(1.0_f32, t.blue))
+            .rounding(Rounding::same(RADIUS_BTN))
+            .inner_margin(Margin::symmetric(SP_12, 6.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} selected for extraction", checked_paths.len()))
+                            .font(Theme::ui_medium(FS_12))
+                            .color(t.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::compact_button(ui, t, "Clear", Vec2::new(64.0, 24.0), true)
+                            .clicked()
+                        {
+                            act.clear_selection = true;
+                        }
+                        ui.add_space(SP_8);
+                        if widgets::compact_button(ui, t, "Select all", Vec2::new(82.0, 24.0), true)
+                            .clicked()
+                        {
+                            act.select_all = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(SP_8);
     }
 
     let avail_outer_w = ui.available_width().max(240.0);
@@ -575,9 +756,60 @@ pub fn render_archive_list_view(
 
                     // Disclosure triangle slot (clamped so deep nesting never bleeds into SIZE)
                     let max_indent =
-                        ((x_size - row_rect.left() - 80.0).max(0.0) / SP_16).floor() as usize;
+                        ((x_size - row_rect.left() - 104.0).max(0.0) / SP_16).floor() as usize;
                     let visual_depth = item.depth.min(max_indent);
-                    let tri_x = row_rect.left() + SP_12 + visual_depth as f32 * SP_16;
+                    let cb_rect = egui::Rect::from_min_size(
+                        egui::pos2(row_rect.left() + SP_12, row_rect.center().y - 7.0),
+                        Vec2::splat(14.0),
+                    );
+                    let (is_checked, is_indeterminate) =
+                        row_selection_state(item, entries, checked_paths);
+                    let cb_resp = ui
+                        .interact(cb_rect, egui::Id::new(("row_cb", idx)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(if item.is_dir {
+                            "Toggle all files in folder for selective extraction"
+                        } else {
+                            "Include file in selective extraction"
+                        });
+                    let cb_stroke_col = if is_checked || is_indeterminate {
+                        if is_selected {
+                            t.on_blue
+                        } else {
+                            t.blue
+                        }
+                    } else if cb_resp.hovered() {
+                        fg
+                    } else {
+                        fg_muted
+                    };
+                    let cb_fill = if is_checked || is_indeterminate {
+                        if is_selected {
+                            t.on_blue.gamma_multiply(0.25)
+                        } else {
+                            t.blue
+                        }
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    ui.painter().rect(
+                        cb_rect,
+                        Rounding::same(3.0),
+                        cb_fill,
+                        Stroke::new(1.2_f32, cb_stroke_col),
+                    );
+                    if is_checked {
+                        icons::paint_check_icon(ui.painter(), cb_rect.center(), 10.0, t.on_blue);
+                    } else if is_indeterminate {
+                        ui.painter().hline(
+                            (cb_rect.left() + 3.0)..=(cb_rect.right() - 3.0),
+                            cb_rect.center().y,
+                            Stroke::new(1.6_f32, t.on_blue),
+                        );
+                    }
+                    let cb_clicked = cb_resp.clicked();
+
+                    let tri_x = cb_rect.right() + 6.0 + visual_depth as f32 * SP_16;
                     let tri_rect = egui::Rect::from_min_size(
                         egui::pos2(tri_x, row_rect.center().y - 8.0),
                         Vec2::splat(16.0),
@@ -703,7 +935,9 @@ pub fn render_archive_list_view(
                     let row_resp = row_resp
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(row_tip);
-                    if tri_clicked {
+                    if cb_clicked {
+                        act.toggle_check = Some(item.clone());
+                    } else if tri_clicked {
                         act.toggle_expand = Some(item.path.clone());
                     } else if row_resp.double_clicked() && item.is_dir {
                         act.open_folder = Some(item.path.clone());
@@ -769,6 +1003,9 @@ pub fn render_archive_icon_view(
         open_folder: None,
         select_path: None,
         sort_click: None,
+        toggle_check: None,
+        select_all: false,
+        clear_selection: false,
     };
 
     if rows.is_empty() {
@@ -990,7 +1227,7 @@ pub fn render_fs_browser(
                 }
                 ui.add_space(SP_8);
                 if widgets::compact_button(ui, t, "Quick Check…", Vec2::new(112.0, 32.0), true)
-                    .on_hover_text("Fast read-only check if a ZIP or RAR fits on disk")
+                    .on_hover_text("Fast read-only check if an archive fits on disk")
                     .clicked()
                 {
                     act.quick_check_dialog = true;
@@ -1008,7 +1245,7 @@ pub fn render_fs_browser(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "Drop a ZIP or RAR archive onto this window or select one below",
+                                        "Drop an archive (ZIP, RAR, TAR, 7z) here or select one below",
                                     )
                                     .font(Theme::ui_semibold(FS_14))
                                     .color(t.text),
@@ -1034,7 +1271,7 @@ pub fn render_fs_browser(
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Drop a ZIP or RAR archive onto this window or select one below",
+                            "Drop an archive (ZIP, RAR, TAR, 7z) here or select one below",
                         )
                         .font(Theme::ui_semibold(FS_14))
                         .color(t.text),
@@ -1123,7 +1360,7 @@ pub fn render_fs_browser(
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new("No folders, .zip, or .rar archives found in this location.")
+                    RichText::new("No folders or supported archives (.zip, .rar, .tar*, .7z) found in this location.")
                         .font(Theme::ui_font(FS_12))
                         .color(t.muted),
                 );
@@ -1461,7 +1698,17 @@ mod tests {
         assert!(!is_archive_filename("split.part003.rar"));
         assert!(!is_archive_filename("split.r00"));
         assert!(!is_archive_filename("notes.txt"));
-        assert!(!is_archive_filename("archive.tar.gz"));
+        assert!(is_archive_filename("archive.tar.gz"));
+        assert!(is_archive_filename("archive.tgz"));
+        assert!(is_archive_filename("archive.tar.bz2"));
+        assert!(is_archive_filename("archive.tbz2"));
+        assert!(is_archive_filename("archive.tar.xz"));
+        assert!(is_archive_filename("archive.txz"));
+        assert!(is_archive_filename("archive.tar.zst"));
+        assert!(is_archive_filename("archive.tzst"));
+        assert!(is_archive_filename("archive.tar"));
+        assert!(is_archive_filename("archive.7z"));
+        assert!(is_archive_filename("ARCHIVE.7Z"));
 
         assert!(is_secondary_rar_volume("movie.part2.rar"));
         assert!(is_secondary_rar_volume("movie.PART10.RAR"));
@@ -1471,6 +1718,16 @@ mod tests {
 
         assert!(is_archive_drop_extension("a.zip"));
         assert!(is_archive_drop_extension("a.rar"));
+        assert!(is_archive_drop_extension("a.tar"));
+        assert!(is_archive_drop_extension("a.tar.gz"));
+        assert!(is_archive_drop_extension("a.tgz"));
+        assert!(is_archive_drop_extension("a.tar.bz2"));
+        assert!(is_archive_drop_extension("a.tbz2"));
+        assert!(is_archive_drop_extension("a.tar.xz"));
+        assert!(is_archive_drop_extension("a.txz"));
+        assert!(is_archive_drop_extension("a.tar.zst"));
+        assert!(is_archive_drop_extension("a.tzst"));
+        assert!(is_archive_drop_extension("a.7z"));
         assert!(is_archive_drop_extension("a.r00"));
         assert!(is_archive_drop_extension("a.R99"));
         assert!(!is_archive_drop_extension("r00"));
@@ -1479,16 +1736,113 @@ mod tests {
     }
 
     #[test]
+    fn test_archive_stem_compound_extensions() {
+        assert_eq!(archive_stem(Path::new("/tmp/data.zip")), "data");
+        assert_eq!(archive_stem(Path::new("/tmp/backup.tar.gz")), "backup");
+        assert_eq!(archive_stem(Path::new("/tmp/backup.tar.bz2")), "backup");
+        assert_eq!(archive_stem(Path::new("/tmp/backup.tar.xz")), "backup");
+        assert_eq!(archive_stem(Path::new("/tmp/backup.tar.zst")), "backup");
+        assert_eq!(archive_stem(Path::new("/tmp/backup.tgz")), "backup");
+        assert_eq!(archive_stem(Path::new("/tmp/backup.7z")), "backup");
+    }
+
+    #[test]
     fn test_format_badge_label() {
         let zip = make_inspection(ArchiveFormat::Zip, false, false, true, vec![]);
         let zip64 = make_inspection(ArchiveFormat::Zip, true, false, true, vec![]);
         let rar4 = make_inspection(ArchiveFormat::Rar4, false, false, false, vec![]);
         let rar5 = make_inspection(ArchiveFormat::Rar5, false, true, false, vec![]);
+        let tar = make_inspection(ArchiveFormat::Tar, false, false, false, vec![]);
+        let tar_gz = make_inspection(ArchiveFormat::TarGz, false, false, false, vec![]);
+        let tar_bz2 = make_inspection(ArchiveFormat::TarBz2, false, false, false, vec![]);
+        let tar_xz = make_inspection(ArchiveFormat::TarXz, false, false, false, vec![]);
+        let tar_zst = make_inspection(ArchiveFormat::TarZst, false, false, false, vec![]);
+        let sevenz = make_inspection(ArchiveFormat::SevenZ, false, false, false, vec![]);
 
         assert_eq!(format_badge_label(&zip), "ZIP");
         assert_eq!(format_badge_label(&zip64), "Zip64");
         assert_eq!(format_badge_label(&rar4), "RAR4");
         assert_eq!(format_badge_label(&rar5), "RAR5");
+        assert_eq!(format_badge_label(&tar), "TAR");
+        assert_eq!(format_badge_label(&tar_gz), "TAR.GZ");
+        assert_eq!(format_badge_label(&tar_bz2), "TAR.BZ2");
+        assert_eq!(format_badge_label(&tar_xz), "TAR.XZ");
+        assert_eq!(format_badge_label(&tar_zst), "TAR.ZST");
+        assert_eq!(format_badge_label(&sevenz), "7Z");
+    }
+
+    #[test]
+    fn test_escape_glob_literal_matches_exactly() {
+        let weird_names = [
+            "dir/file[1].txt",
+            "dir/what?.bin",
+            "dir/star*.log",
+            "dir/{a,b}.dat",
+            "dir/normal.txt",
+        ];
+        for target in weird_names {
+            let escaped = escape_glob_literal(target);
+            let matcher = crate::extraction::SelectionMatcher::compile(&[escaped], &[]).unwrap();
+            assert!(matcher.matches(target), "should match literal {}", target);
+            assert!(!matcher.matches("dir/file1.txt") || target == "dir/file1.txt");
+            assert!(!matcher.matches("dir/whatX.bin"));
+            assert!(!matcher.matches("dir/starXYZ.log"));
+            assert!(!matcher.matches("dir/a.dat"));
+        }
+    }
+
+    #[test]
+    fn test_selective_extraction_folder_toggle_and_patterns() {
+        let entries = vec![
+            make_entry(0, "docs/", true, 0, 0, CompressionMethod::Stored),
+            make_entry(1, "docs/a.txt", false, 10, 10, CompressionMethod::Stored),
+            make_entry(
+                2,
+                "docs/sub/b[1].txt",
+                false,
+                20,
+                20,
+                CompressionMethod::Stored,
+            ),
+            make_entry(3, "other.txt", false, 5, 5, CompressionMethod::Stored),
+        ];
+        let folder_row = DisplayRow {
+            path: "docs/".to_string(),
+            display_name: "docs".to_string(),
+            depth: 0,
+            is_dir: true,
+            size: 30,
+            packed: 30,
+            codec: "2 items".to_string(),
+            is_expanded: false,
+        };
+        let mut selected = HashSet::new();
+        assert_eq!(
+            row_selection_state(&folder_row, &entries, &selected),
+            (false, false)
+        );
+
+        // Select one file -> indeterminate
+        selected.insert("docs/a.txt".to_string());
+        assert_eq!(
+            row_selection_state(&folder_row, &entries, &selected),
+            (false, true)
+        );
+
+        // Toggle folder when partial -> selects all descendants
+        toggle_row_selection(&folder_row, &entries, &mut selected);
+        assert_eq!(
+            row_selection_state(&folder_row, &entries, &selected),
+            (true, false)
+        );
+        assert_eq!(selected.len(), 2);
+
+        let patterns = build_include_patterns(&selected);
+        assert_eq!(patterns, vec!["docs/a.txt", "docs/sub/b[[]1[]].txt"]);
+
+        // Toggle folder again when all selected -> clears descendants
+        toggle_row_selection(&folder_row, &entries, &mut selected);
+        assert!(selected.is_empty());
     }
 
     #[test]

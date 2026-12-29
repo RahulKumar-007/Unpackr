@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 use std::path::PathBuf;
 
-use crate::archive::ArchiveInspection;
+use crate::archive::{ArchiveFormat, ArchiveInspection};
 use crate::cli::plan::{ExtractionPlan, PlanVerdict};
 use crate::extraction::EntryOrder;
 use crate::gui::icons;
@@ -14,6 +14,7 @@ use crate::gui::theme::{
 };
 use crate::gui::views_browser::{format_badge_label, truncate_middle};
 use crate::gui::widgets;
+use crate::reclamation::ReclaimMode;
 
 pub struct PlanPanelAction {
     pub start_extract: bool,
@@ -36,6 +37,8 @@ pub fn render_plan_panel(
     max_overhead_label: &str,
     reclaim_archive: &mut bool,
     stream_reclaim: &mut bool,
+    reclaim_mode: &mut ReclaimMode,
+    selected_count: usize,
     has_existing_manifest: bool,
 ) -> PlanPanelAction {
     let mut act = PlanPanelAction {
@@ -48,21 +51,43 @@ pub fn render_plan_panel(
     };
 
     let format_label = inspection.map(format_badge_label).unwrap_or("archive");
-    let reclaim_allowed = inspection.map(|i| i.reclaim_supported).unwrap_or(false);
-    let stream_allowed = inspection
-        .map(|i| i.reclaim_supported && i.stream_reclaim_supported)
+    let subset_selected = selected_count > 0;
+    let base_reclaim_allowed = inspection.map(|i| i.reclaim_supported).unwrap_or(false);
+    let reclaim_allowed = base_reclaim_allowed && !subset_selected;
+    let stream_allowed = !subset_selected
+        && inspection
+            .map(|i| i.reclaim_supported && i.stream_reclaim_supported)
+            .unwrap_or(false);
+    let tail_truncate_supported = inspection
+        .map(|i| i.tail_truncate_supported())
+        .unwrap_or(false);
+    let is_rar5_stream = inspection
+        .map(|i| i.format == ArchiveFormat::Rar5 && i.stream_reclaim_supported)
         .unwrap_or(false);
     let is_solid = inspection.map(|i| i.is_solid).unwrap_or(false);
-    let reclaim_blocked_msg = inspection
-        .and_then(|i| i.reclaim_blocked_reason.as_deref())
-        .unwrap_or("In-place reclamation is unavailable for this archive.");
+    let has_encrypted_entries = inspection
+        .map(|i| i.entries.iter().any(|e| e.is_encrypted()))
+        .unwrap_or(false);
+    let reclaim_blocked_msg = if subset_selected {
+        "Disabled while extracting a subset of files"
+    } else {
+        inspection
+            .and_then(|i| i.reclaim_blocked_reason.as_deref())
+            .unwrap_or("In-place reclamation is unavailable for this archive.")
+    };
 
-    // Fail closed: never allow reclaim toggles to stay enabled when unsupported.
+    // Fail closed: never allow reclaim toggles to stay enabled when unsupported or subset selected.
     if !reclaim_allowed {
         *reclaim_archive = false;
         *stream_reclaim = false;
-    } else if !stream_allowed {
-        *stream_reclaim = false;
+        *reclaim_mode = ReclaimMode::Auto;
+    } else {
+        if !stream_allowed {
+            *stream_reclaim = false;
+        }
+        if !tail_truncate_supported && *reclaim_mode == ReclaimMode::TailTruncate {
+            *reclaim_mode = ReclaimMode::Auto;
+        }
     }
 
     let (verdict_title, verdict_note, verdict_color, is_ok, can_extract, needs_stream_highlight) =
@@ -81,7 +106,8 @@ pub fn render_plan_panel(
                 ),
                 None => (
                     "No plan yet".to_string(),
-                    "Open a ZIP or RAR archive to calculate exact disk requirements.".to_string(),
+                    "Open an archive (ZIP, RAR, TAR, 7z) to calculate exact disk requirements."
+                        .to_string(),
                     t.muted,
                     false,
                     false,
@@ -286,12 +312,14 @@ pub fn render_plan_panel(
             act.rerun_plan = true;
         }
         ui.add_space(SP_8);
-        let primary_label = if *reclaim_archive {
-            "Extract and reclaim"
+        let primary_label = if subset_selected {
+            format!("Extract selected ({})", selected_count)
+        } else if *reclaim_archive {
+            "Extract and reclaim".to_string()
         } else {
-            "Extract"
+            "Extract".to_string()
         };
-        if widgets::primary_button(ui, t, primary_label, can_extract).clicked() {
+        if widgets::primary_button(ui, t, &primary_label, can_extract).clicked() {
             if *reclaim_archive {
                 act.request_reclaim_confirm = true;
             } else {
@@ -343,6 +371,8 @@ pub fn render_plan_panel(
                                 }
                                 if insp.has_encrypted_headers {
                                     format_pill(ui, t, "ENCRYPTED HEADERS", t.amber);
+                                } else if has_encrypted_entries {
+                                    format_pill(ui, t, "ENCRYPTED", t.amber);
                                 }
                                 if insp.has_overlapping_entries {
                                     format_pill(ui, t, "OVERLAPPING", t.red);
@@ -618,6 +648,76 @@ pub fn render_plan_panel(
                                         Vec2::new(box_inner_w, 24.0),
                                         Layout::left_to_right(Align::Center),
                                         |ui| {
+                                            ui.label(
+                                                RichText::new("Reclaim mode")
+                                                    .font(Theme::ui_semibold(FS_11))
+                                                    .color(t.text),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    let mode_cb_w =
+                                                        (box_inner_w - 92.0).clamp(96.0, 140.0);
+                                                    egui::ComboBox::from_id_source("plan_reclaim_mode_cb")
+                                                        .width(mode_cb_w)
+                                                        .selected_text(
+                                                            RichText::new(reclaim_mode_label(
+                                                                *reclaim_mode,
+                                                            ))
+                                                            .font(Theme::mono(FS_11))
+                                                            .color(t.text),
+                                                        )
+                                                        .show_ui(ui, |ui| {
+                                                            ui.selectable_value(
+                                                                reclaim_mode,
+                                                                ReclaimMode::Auto,
+                                                                "Auto",
+                                                            );
+                                                            ui.selectable_value(
+                                                                reclaim_mode,
+                                                                ReclaimMode::HolePunch,
+                                                                "Hole-punch",
+                                                            );
+                                                            let resp = ui.add_enabled(
+                                                                tail_truncate_supported,
+                                                                egui::SelectableLabel::new(
+                                                                    *reclaim_mode
+                                                                        == ReclaimMode::TailTruncate,
+                                                                    "Tail-truncate",
+                                                                ),
+                                                            );
+                                                            if resp.clicked()
+                                                                && tail_truncate_supported
+                                                            {
+                                                                *reclaim_mode =
+                                                                    ReclaimMode::TailTruncate;
+                                                            }
+                                                            if !tail_truncate_supported {
+                                                                resp.on_disabled_hover_text(
+                                                                    "Tail-truncation is only supported for single-volume, non-overlapping, unencrypted ZIP archives.",
+                                                                );
+                                                            }
+                                                        });
+                                                },
+                                            );
+                                        },
+                                    );
+                                    if !tail_truncate_supported {
+                                        ui.add_space(SP_4);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Tail-truncate unavailable (unencrypted single-volume ZIP only).")
+                                                    .font(Theme::ui_font(FS_11))
+                                                    .color(t.muted),
+                                            )
+                                            .wrap(true),
+                                        );
+                                    }
+                                    ui.add_space(SP_8);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(box_inner_w, 24.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
                                             let lbl_w = (box_inner_w - 46.0).max(60.0);
                                             ui.allocate_ui(Vec2::new(lbl_w, 22.0), |ui| {
                                                 ui.add(
@@ -671,6 +771,16 @@ pub fn render_plan_panel(
                                             )
                                             .wrap(true),
                                         );
+                                    } else if is_rar5_stream {
+                                        ui.add_space(SP_4);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("RAR5 supports per-block mid-entry stream-reclaim.")
+                                                    .font(Theme::ui_font(FS_11))
+                                                    .color(t.blue),
+                                            )
+                                            .wrap(true),
+                                        );
                                     }
                                 } else {
                                     ui.add(
@@ -691,6 +801,16 @@ pub fn render_plan_panel(
                                                 RichText::new("Intra-entry streaming reclamation is unavailable for this archive format.")
                                                     .font(Theme::ui_font(FS_11))
                                                     .color(t.muted),
+                                            )
+                                            .wrap(true),
+                                        );
+                                    } else if is_rar5_stream {
+                                        ui.add_space(SP_4);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("RAR5 supports per-block mid-entry stream-reclaim.")
+                                                    .font(Theme::ui_font(FS_11))
+                                                    .color(t.blue),
                                             )
                                             .wrap(true),
                                         );
@@ -803,6 +923,7 @@ pub enum QuickCheckModalAction {
     None,
     Close,
     OpenInPlan(std::path::PathBuf),
+    CopiedCommand,
 }
 
 pub fn render_quick_check_modal(
@@ -918,10 +1039,33 @@ pub fn render_quick_check_modal(
         kv_row_bounded(ui, t, content_w, "Recommended mode", &res.mode, None);
         if let Some(cmd) = &res.recommended_command {
             ui.add_space(SP_8);
-            ui.add(
-                egui::Label::new(RichText::new(cmd).font(Theme::mono(FS_11)).color(t.muted))
-                    .wrap(true),
-            );
+            Frame::none()
+                .fill(t.raised)
+                .stroke(Stroke::new(1.0_f32, t.line))
+                .rounding(Rounding::same(RADIUS_BTN))
+                .inner_margin(Margin::symmetric(SP_8, 6.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let cmd_w = (content_w - 92.0).max(80.0);
+                        ui.allocate_ui(Vec2::new(cmd_w, 24.0), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(cmd).font(Theme::mono(FS_11)).color(t.muted),
+                                )
+                                .wrap(true),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::compact_button(ui, t, "Copy", Vec2::new(62.0, 24.0), true)
+                                .on_hover_text("Copy CLI command to clipboard")
+                                .clicked()
+                            {
+                                ui.output_mut(|o| o.copied_text = cmd.clone());
+                                action = QuickCheckModalAction::CopiedCommand;
+                            }
+                        });
+                    });
+                });
         }
         ui.add_space(SP_16);
         ui.horizontal(|ui| {
@@ -1154,4 +1298,112 @@ pub fn order_label(order: EntryOrder) -> &'static str {
         EntryOrder::SmallestFirst => "smallest-first",
         EntryOrder::BestRatio => "best-ratio",
     }
+}
+
+pub fn reclaim_mode_label(mode: ReclaimMode) -> &'static str {
+    match mode {
+        ReclaimMode::Auto => "Auto",
+        ReclaimMode::HolePunch => "Hole-punch",
+        ReclaimMode::TailTruncate => "Tail-truncate",
+    }
+}
+
+/// Renders an in-memory-only masked password prompt modal.
+/// Returns `None` while open, `Some(None)` on cancel/Escape, or `Some(Some(password))` on submit/Enter.
+pub fn render_password_modal(
+    ctx: &egui::Context,
+    t: &Theme,
+    archive_name: &str,
+    password_buf: &mut String,
+    error_note: Option<&str>,
+    request_focus: &mut bool,
+) -> Option<Option<String>> {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return Some(None);
+    }
+
+    let mut result = None;
+    let modal_w = (ctx.screen_rect().width() - 32.0).clamp(280.0, 420.0);
+    egui::Window::new(
+        RichText::new("Password required")
+            .font(Theme::ui_semibold(FS_14))
+            .color(t.text),
+    )
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    .default_width(modal_w)
+    .min_width(modal_w)
+    .max_width(modal_w)
+    .frame(
+        Frame::none()
+            .fill(t.surface)
+            .stroke(Stroke::new(1.0_f32, t.blue))
+            .rounding(Rounding::same(RADIUS_CARD_LG))
+            .inner_margin(Margin::same(SP_16)),
+    )
+    .show(ctx, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "\"{}\" is encrypted. Enter the password to continue (kept strictly in memory — never saved).",
+                    archive_name
+                ))
+                .font(Theme::ui_font(FS_12))
+                .color(t.muted),
+            )
+            .wrap(true),
+        );
+        if let Some(err) = error_note {
+            ui.add_space(SP_8);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(err)
+                        .font(Theme::ui_font(FS_12))
+                        .color(t.red),
+                )
+                .wrap(true),
+            );
+        }
+        ui.add_space(SP_12);
+        let te_resp = ui.add_sized(
+            Vec2::new((modal_w - SP_16 * 2.0).max(200.0), 30.0),
+            egui::TextEdit::singleline(password_buf)
+                .password(true)
+                .hint_text("Archive password")
+                .font(Theme::mono(FS_12)),
+        );
+        if *request_focus {
+            te_resp.request_focus();
+            *request_focus = false;
+        }
+        let enter_pressed =
+            te_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(SP_16);
+        ui.horizontal(|ui| {
+            if widgets::compact_button(ui, t, "Cancel", Vec2::new(88.0, 32.0), true).clicked() {
+                result = Some(None);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_submit = !password_buf.is_empty();
+                let btn_clicked = widgets::accent_button(
+                    ui,
+                    t,
+                    "Unlock",
+                    FS_12,
+                    t.blue,
+                    t.on_blue,
+                    None,
+                    Vec2::new(96.0, 32.0),
+                    can_submit,
+                )
+                .clicked();
+                if (btn_clicked || enter_pressed) && can_submit {
+                    result = Some(Some(password_buf.clone()));
+                }
+            });
+        });
+    });
+
+    result
 }

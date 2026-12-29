@@ -4,7 +4,7 @@ use eframe::egui::{
 use std::path::PathBuf;
 
 use crate::cli::bench::BenchmarkReport;
-use crate::extraction::EntryOrder;
+use crate::extraction::{CollisionPolicy, EntryOrder};
 use crate::gui::theme::{
     format_bytes_compact, format_display_path, Theme, ThemeMode, FS_11, FS_12, FS_14, FS_22,
     RADIUS_BTN, RADIUS_CARD, RADIUS_CARD_LG, SP_12, SP_16, SP_4, SP_8,
@@ -26,6 +26,7 @@ pub struct LibraryAction {
     pub open_recent: Option<PathBuf>,
     pub refresh_jobs: bool,
     pub run_benchmark: bool,
+    pub benchmark_archive: bool,
 }
 
 pub fn render_queue_view(
@@ -42,6 +43,7 @@ pub fn render_queue_view(
         open_recent: None,
         refresh_jobs: false,
         run_benchmark: false,
+        benchmark_archive: false,
     };
     let is_busy = active_task_label.is_some();
 
@@ -317,6 +319,7 @@ pub fn render_history_view(
         open_recent: None,
         refresh_jobs: false,
         run_benchmark: false,
+        benchmark_archive: false,
     };
     let is_busy = active_task_label.is_some();
 
@@ -337,9 +340,23 @@ pub fn render_history_view(
                 "Run benchmark"
             };
             if widgets::compact_button(ui, t, bench_label, Vec2::new(124.0, 32.0), !is_busy)
+                .on_hover_text("Run synthetic ZIP benchmark")
                 .clicked()
             {
                 act.run_benchmark = true;
+            }
+            ui.add_space(SP_8);
+            if widgets::compact_button(
+                ui,
+                t,
+                "Benchmark archive…",
+                Vec2::new(142.0, 32.0),
+                !is_busy,
+            )
+            .on_hover_text("Pick any supported archive (.zip, .rar, .tar*, .7z) to benchmark")
+            .clicked()
+            {
+                act.benchmark_archive = true;
             }
         });
     });
@@ -357,17 +374,53 @@ pub fn render_history_view(
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!(
-                            "Peak space saved: {:.1}% ({})  ·  Standard peak {} vs Unpackr peak {}",
-                            b.peak_space_saved_percent,
-                            format_bytes_compact(b.peak_space_saved_bytes),
-                            format_bytes_compact(b.standard_peak_bytes),
-                            format_bytes_compact(b.reclaim_peak_bytes),
+                            "{}  ·  {} files  ·  {}",
+                            b.workload,
+                            b.total_entries,
+                            format_bytes_compact(b.uncompressed_bytes)
                         ))
-                        .font(Theme::mono(FS_12))
-                        .color(t.green),
+                        .font(Theme::ui_medium(FS_12))
+                        .color(t.text),
                     )
                     .wrap(true),
                 );
+                ui.add_space(SP_4);
+                if b.reclaim_supported {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Peak space saved: {:.1}% ({})  ·  Standard peak {} ({:.1} MB/s) vs Reclaim peak {} ({:.1} MB/s)  ·  Reclaimed {}",
+                                b.peak_space_saved_percent,
+                                format_bytes_compact(b.peak_space_saved_bytes),
+                                format_bytes_compact(b.standard_peak_bytes),
+                                b.standard_throughput_mb_s,
+                                format_bytes_compact(b.reclaim_peak_bytes),
+                                b.reclaim_throughput_mb_s,
+                                format_bytes_compact(b.archive_bytes_reclaimed),
+                            ))
+                            .font(Theme::mono(FS_12))
+                            .color(if b.integrity_verified { t.green } else { t.red }),
+                        )
+                        .wrap(true),
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Standard peak {}  ·  {:.2}s ({:.1} MB/s)  ·  Reclaim skipped: {}",
+                                format_bytes_compact(b.standard_peak_bytes),
+                                b.standard_duration_secs,
+                                b.standard_throughput_mb_s,
+                                b.reclaim_skipped_reason
+                                    .as_deref()
+                                    .unwrap_or("unsupported for this format"),
+                            ))
+                            .font(Theme::mono(FS_12))
+                            .color(t.amber),
+                        )
+                        .wrap(true),
+                    );
+                }
             });
             ui.add_space(SP_12);
         }
@@ -545,11 +598,16 @@ pub fn render_settings_modal(
     theme_mode: &mut ThemeMode,
     min_free_input: &mut String,
     max_overhead_input: &mut String,
+    max_ratio: &mut f64,
+    collision_policy: &mut CollisionPolicy,
     io_buffer_mb: &mut u64,
     stream_interval_mb: &mut u64,
     entry_order: &mut EntryOrder,
     enable_sparse: &mut bool,
     allow_sleep: &mut bool,
+    default_dest_subdir: &mut bool,
+    auto_open_dest: &mut bool,
+    notify_on_complete: &mut bool,
 ) -> bool {
     let mut changed = false;
     let mut keep_open = *open;
@@ -669,14 +727,69 @@ pub fn render_settings_modal(
                 }
                 ui.end_row();
 
+                ui.label(RichText::new("Max compression ratio").font(Theme::ui_font(FS_12)).color(t.text));
+                if ui
+                    .add(egui::DragValue::new(max_ratio).clamp_range(1.0..=10_000.0).speed(1.0))
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label(RichText::new("Collision policy").font(Theme::ui_font(FS_12)).color(t.text));
+                let prev_col = *collision_policy;
+                egui::ComboBox::from_id_source("settings_collision")
+                    .width(140.0)
+                    .selected_text(
+                        RichText::new(collision_policy_label(*collision_policy))
+                            .font(Theme::mono(FS_12)),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(collision_policy, CollisionPolicy::Fail, "Fail");
+                        ui.selectable_value(collision_policy, CollisionPolicy::Skip, "Skip");
+                        ui.selectable_value(
+                            collision_policy,
+                            CollisionPolicy::Overwrite,
+                            "Overwrite",
+                        );
+                        ui.selectable_value(collision_policy, CollisionPolicy::Rename, "Rename");
+                    });
+                if *collision_policy != prev_col {
+                    changed = true;
+                }
+                ui.end_row();
+
                 ui.label(RichText::new("I/O buffer (MiB)").font(Theme::ui_font(FS_12)).color(t.text));
-                if ui.add(egui::Slider::new(io_buffer_mb, 1..=64)).changed() {
+                let prev_io = *io_buffer_mb;
+                egui::ComboBox::from_id_source("settings_io_buf")
+                    .width(140.0)
+                    .selected_text(
+                        RichText::new(format!("{} MiB", *io_buffer_mb)).font(Theme::mono(FS_12)),
+                    )
+                    .show_ui(ui, |ui| {
+                        for mb in [1u64, 4, 8, 16] {
+                            ui.selectable_value(io_buffer_mb, mb, format!("{} MiB", mb));
+                        }
+                    });
+                if *io_buffer_mb != prev_io {
                     changed = true;
                 }
                 ui.end_row();
 
                 ui.label(RichText::new("Stream interval (MiB)").font(Theme::ui_font(FS_12)).color(t.text));
-                if ui.add(egui::Slider::new(stream_interval_mb, 8..=128)).changed() {
+                let prev_stream = *stream_interval_mb;
+                egui::ComboBox::from_id_source("settings_stream_int")
+                    .width(140.0)
+                    .selected_text(
+                        RichText::new(format!("{} MiB", *stream_interval_mb))
+                            .font(Theme::mono(FS_12)),
+                    )
+                    .show_ui(ui, |ui| {
+                        for mb in [8u64, 16, 32, 64] {
+                            ui.selectable_value(stream_interval_mb, mb, format!("{} MiB", mb));
+                        }
+                    });
+                if *stream_interval_mb != prev_stream {
                     changed = true;
                 }
                 ui.end_row();
@@ -689,6 +802,27 @@ pub fn render_settings_modal(
 
                 ui.label(RichText::new("Allow system sleep").font(Theme::ui_font(FS_12)).color(t.text));
                 if widgets::toggle_switch(ui, t, allow_sleep, t.blue, t.on_blue).changed() {
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label(RichText::new("Default dest subdir").font(Theme::ui_font(FS_12)).color(t.text))
+                    .on_hover_text("Default extraction destination to <archive-dir>/<archive-stem>");
+                if widgets::toggle_switch(ui, t, default_dest_subdir, t.blue, t.on_blue).changed() {
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label(RichText::new("Auto-open destination").font(Theme::ui_font(FS_12)).color(t.text))
+                    .on_hover_text("Open output folder automatically when extraction finishes");
+                if widgets::toggle_switch(ui, t, auto_open_dest, t.blue, t.on_blue).changed() {
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label(RichText::new("OS notifications").font(Theme::ui_font(FS_12)).color(t.text))
+                    .on_hover_text("Show desktop notification on completion or failure");
+                if widgets::toggle_switch(ui, t, notify_on_complete, t.blue, t.on_blue).changed() {
                     changed = true;
                 }
                 ui.end_row();
@@ -715,4 +849,13 @@ pub fn render_settings_modal(
 
     *open = keep_open;
     changed
+}
+
+pub fn collision_policy_label(policy: CollisionPolicy) -> &'static str {
+    match policy {
+        CollisionPolicy::Fail => "Fail",
+        CollisionPolicy::Skip => "Skip",
+        CollisionPolicy::Overwrite => "Overwrite",
+        CollisionPolicy::Rename => "Rename",
+    }
 }
