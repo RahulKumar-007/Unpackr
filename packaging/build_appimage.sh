@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.1}"
 ARCH="${ARCH:-x86_64}"
 DIST_DIR="${DIST_DIR:-$(pwd)/dist}"
 BIN_SOURCE="${BIN_SOURCE:-target/release/unpackr}"

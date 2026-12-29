@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.1}"
 ARCH="${ARCH:-amd64}"
 PKG_NAME="unpackr_${VERSION}_${ARCH}"
 STAGE_DIR="/tmp/${PKG_NAME}"
@@ -67,8 +67,8 @@ Description: Low-disk-space archive extraction engine and native GUI
  Unpackr is a production-quality, low-disk-space archive extraction engine
  and native desktop GUI. It eliminates the classic 2x disk capacity requirement
  by progressively punching filesystem holes in already-extracted archive payload
- blocks in-place while strictly preserving ZIP structure, CRC-32 integrity,
- and crash resumability.
+ blocks in-place across ZIP, RAR, TAR, and 7z archives while strictly preserving
+ CRC-32/BLAKE3 integrity and crash resumability.
 EOF
 
 mkdir -p "${DIST_DIR}"
