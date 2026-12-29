@@ -1,5 +1,7 @@
-use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2};
-use egui_extras::{Column, TableBuilder};
+use eframe::egui::{
+    self, Align, CursorIcon, Frame, Layout, Margin, RichText, Rounding, ScrollArea, Sense, Stroke,
+    Vec2,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,11 +10,12 @@ use crate::archive::{
     detect_archive_format_from_bytes, ArchiveEntryMetadata, ArchiveFormat, ArchiveInspection,
     CompressionMethod,
 };
-use crate::cli::inspect::format_bytes;
 use crate::gui::icons;
 use crate::gui::theme::{
-    Theme, FS_11, FS_12, FS_14, LIST_ROW_HEIGHT, RADIUS_BTN, RADIUS_CARD, SP_12, SP_16, SP_4, SP_8,
+    format_bytes_compact, format_bytes_tooltip, format_display_path, Theme, FS_11, FS_12, FS_14,
+    LIST_ROW_HEIGHT, RADIUS_BTN, RADIUS_CARD, SP_12, SP_16, SP_4, SP_8,
 };
+use crate::gui::widgets;
 use std::io::Read;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +206,7 @@ pub fn build_archive_rows(
                 is_dir: true,
                 size: agg.size,
                 packed: agg.packed,
-                codec: format!("{} items", agg.children),
+                codec: format_item_count(agg.children),
                 is_expanded,
             }
         })
@@ -294,7 +297,7 @@ fn append_expanded_children(
                 is_dir: true,
                 size: sz,
                 packed: pk,
-                codec: format!("{} items", cnt),
+                codec: format_item_count(cnt),
                 is_expanded: expanded_folders.contains(full),
             }
         })
@@ -332,6 +335,14 @@ fn append_expanded_children(
     }
 }
 
+fn format_item_count(n: usize) -> String {
+    if n == 1 {
+        "1 item".to_string()
+    } else {
+        format!("{} items", n)
+    }
+}
+
 fn codec_label(m: CompressionMethod) -> &'static str {
     m.as_str()
 }
@@ -363,7 +374,7 @@ pub struct BrowserAction {
     pub sort_click: Option<SortCol>,
 }
 
-/// Renders the virtualized `egui_extras::TableBuilder` list view with seamless 36px striped rows.
+/// Renders the virtualized list view with seamless 36px striped rows and live-computed column widths.
 pub fn render_archive_list_view(
     ui: &mut egui::Ui,
     t: &Theme,
@@ -402,241 +413,306 @@ pub fn render_archive_list_view(
         return act;
     }
 
-    Frame::none()
-        .fill(t.surface)
-        .stroke(Stroke::new(1.0_f32, t.line))
-        .rounding(Rounding::same(RADIUS_CARD))
-        .inner_margin(Margin::symmetric(0.0, SP_4))
-        .show(ui, |ui| {
-            // Eliminate 8px column seam gaps for seamless striped & solid blue selection rows
-            ui.spacing_mut().item_spacing.x = 0.0;
+    let avail_outer_w = ui.available_width().max(240.0);
+    let avail_outer_h = ui.available_height().max(120.0);
+    let card_rect =
+        egui::Rect::from_min_size(ui.cursor().min, Vec2::new(avail_outer_w, avail_outer_h));
+    let (_, _) = ui.allocate_exact_size(card_rect.size(), Sense::hover());
+    ui.painter().rect(
+        card_rect,
+        Rounding::same(RADIUS_CARD),
+        t.surface,
+        Stroke::new(1.0_f32, t.line),
+    );
 
-            let table = TableBuilder::new(ui)
-                .striped(false)
-                .resizable(false)
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::remainder().at_least(220.0))
-                .column(Column::exact(104.0))
-                .column(Column::exact(104.0))
-                .column(Column::exact(104.0))
-                .min_scrolled_height(160.0);
+    let inner_rect = card_rect.shrink2(Vec2::new(1.0, SP_4));
+    let table_clip = inner_rect.intersect(ui.clip_rect());
+    let inner_w = inner_rect.width().max(200.0);
+    let header_h = 32.0_f32;
 
-            table
-                .header(32.0, |mut header| {
-                    header.col(|ui| {
-                        ui.add_space(SP_12);
-                        if header_sort_btn(ui, t, "NAME", SortCol::Name, sort_col, sort_asc, false)
-                        {
-                            act.sort_click = Some(SortCol::Name);
-                        }
-                    });
-                    header.col(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_space(SP_8);
-                            if header_sort_btn(
-                                ui,
-                                t,
-                                "SIZE",
-                                SortCol::Size,
-                                sort_col,
-                                sort_asc,
-                                true,
-                            ) {
-                                act.sort_click = Some(SortCol::Size);
-                            }
-                        });
-                    });
-                    header.col(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_space(SP_8);
-                            if header_sort_btn(
-                                ui,
-                                t,
-                                "PACKED",
-                                SortCol::Packed,
-                                sort_col,
-                                sort_asc,
-                                true,
-                            ) {
-                                act.sort_click = Some(SortCol::Packed);
-                            }
-                        });
-                    });
-                    header.col(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_space(SP_12);
-                            if header_sort_btn(
-                                ui,
-                                t,
-                                "CODEC",
-                                SortCol::Codec,
-                                sort_col,
-                                sort_asc,
-                                true,
-                            ) {
-                                act.sort_click = Some(SortCol::Codec);
-                            }
-                        });
-                    });
-                })
-                .body(|body| {
-                    body.rows(LIST_ROW_HEIGHT, rows.len(), |mut row| {
-                        let idx = row.index();
-                        let item = &rows[idx];
-                        let is_selected = selected_path == Some(item.path.as_str());
-                        let row_bg = if is_selected {
-                            t.blue
-                        } else if idx % 2 == 1 {
-                            t.stripe
-                        } else {
-                            t.surface
-                        };
-                        let fg = if is_selected { t.on_blue } else { t.text };
-                        let fg_muted = if is_selected { t.on_blue } else { t.muted };
+    let show_packed = inner_w >= 500.0;
+    let show_codec = inner_w >= 390.0;
+    let size_w = if show_packed { 88.0 } else { 80.0 };
+    let packed_w = if show_packed { 88.0 } else { 0.0 };
+    let codec_w = if show_codec {
+        if show_packed {
+            92.0
+        } else {
+            78.0
+        }
+    } else {
+        0.0
+    };
+    let name_w = (inner_w - size_w - packed_w - codec_w).max(100.0);
 
-                        row.col(|ui| {
-                            let full_rect = ui.max_rect();
-                            ui.painter().rect_filled(full_rect, Rounding::ZERO, row_bg);
+    // Exact column X spans recomputed fresh every frame (zero stale cache on resize!)
+    let x_name = inner_rect.left();
+    let x_size = x_name + name_w;
+    let x_packed = x_size + size_w;
+    let x_codec = x_packed + packed_w;
+    let x_end = inner_rect.right();
 
-                            ui.add_space(SP_12 + item.depth as f32 * SP_16);
+    let header_rect = egui::Rect::from_min_max(
+        inner_rect.min,
+        egui::pos2(x_end, inner_rect.top() + header_h),
+    );
+    ui.allocate_ui_at_rect(header_rect, |ui| {
+        ui.set_clip_rect(header_rect.intersect(table_clip));
 
-                            // Dedicated disclosure triangle slot (blank for files so names align cleanly)
-                            let (tri_rect, tri_resp) = ui.allocate_exact_size(
-                                Vec2::splat(16.0),
-                                if item.is_dir {
-                                    Sense::click()
-                                } else {
-                                    Sense::hover()
-                                },
-                            );
-                            if item.is_dir {
-                                icons::paint_disclosure_triangle(
-                                    ui.painter(),
-                                    tri_rect.center(),
-                                    9.0,
-                                    item.is_expanded,
-                                    fg_muted,
-                                );
-                                if tri_resp.clicked() {
-                                    act.toggle_expand = Some(item.path.clone());
-                                }
-                            }
-
-                            // Remaining clickable area for row select / double-click open
-                            let rest_rect = egui::Rect::from_min_max(
-                                egui::pos2(tri_rect.right(), full_rect.top()),
-                                full_rect.max,
-                            );
-                            let resp = ui.interact(
-                                rest_rect,
-                                egui::Id::new(("row_name", idx)),
-                                Sense::click(),
-                            );
-                            if resp.clicked() {
-                                act.select_path = Some(item.path.clone());
-                            }
-                            if resp.double_clicked() && item.is_dir {
-                                act.open_folder = Some(item.path.clone());
-                            }
-
-                            // Shared icon slot aligned for both folders and files
-                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                            if item.is_dir {
-                                icons::paint_folder_icon(
-                                    ui.painter(),
-                                    ir.center(),
-                                    14.0,
-                                    if is_selected { t.on_blue } else { t.blue },
-                                    true,
-                                );
-                            } else {
-                                icons::paint_file_icon(ui.painter(), ir.center(), 13.0, fg_muted);
-                            }
-                            ui.add_space(SP_8);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&item.display_name)
-                                        .font(Theme::ui_medium(FS_12))
-                                        .color(fg),
-                                )
-                                .truncate(true),
-                            );
-                        });
-
-                        row.col(|ui| {
-                            let full_rect = ui.max_rect();
-                            ui.painter().rect_filled(full_rect, Rounding::ZERO, row_bg);
-                            let resp = ui.interact(
-                                full_rect,
-                                egui::Id::new(("row_sz", idx)),
-                                Sense::click(),
-                            );
-                            if resp.clicked() {
-                                act.select_path = Some(item.path.clone());
-                            }
-                            if resp.double_clicked() && item.is_dir {
-                                act.open_folder = Some(item.path.clone());
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(SP_8);
-                                ui.label(
-                                    RichText::new(format_bytes(item.size))
-                                        .font(Theme::mono(FS_12))
-                                        .color(fg),
-                                );
-                            });
-                        });
-
-                        row.col(|ui| {
-                            let full_rect = ui.max_rect();
-                            ui.painter().rect_filled(full_rect, Rounding::ZERO, row_bg);
-                            let resp = ui.interact(
-                                full_rect,
-                                egui::Id::new(("row_pk", idx)),
-                                Sense::click(),
-                            );
-                            if resp.clicked() {
-                                act.select_path = Some(item.path.clone());
-                            }
-                            if resp.double_clicked() && item.is_dir {
-                                act.open_folder = Some(item.path.clone());
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(SP_8);
-                                ui.label(
-                                    RichText::new(format_bytes(item.packed))
-                                        .font(Theme::mono(FS_12))
-                                        .color(fg_muted),
-                                );
-                            });
-                        });
-
-                        row.col(|ui| {
-                            let full_rect = ui.max_rect();
-                            ui.painter().rect_filled(full_rect, Rounding::ZERO, row_bg);
-                            let resp = ui.interact(
-                                full_rect,
-                                egui::Id::new(("row_cd", idx)),
-                                Sense::click(),
-                            );
-                            if resp.clicked() {
-                                act.select_path = Some(item.path.clone());
-                            }
-                            if resp.double_clicked() && item.is_dir {
-                                act.open_folder = Some(item.path.clone());
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(SP_12);
-                                ui.label(
-                                    RichText::new(&item.codec)
-                                        .font(Theme::mono(FS_11))
-                                        .color(fg_muted),
-                                );
-                            });
-                        });
-                    });
-                });
+        let name_h =
+            egui::Rect::from_min_max(header_rect.min, egui::pos2(x_size, header_rect.bottom()));
+        ui.allocate_ui_at_rect(name_h, |ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add_space(SP_12);
+                if header_sort_btn(ui, t, "NAME", SortCol::Name, sort_col, sort_asc, false) {
+                    act.sort_click = Some(SortCol::Name);
+                }
+            });
         });
+
+        let size_h = egui::Rect::from_min_max(
+            egui::pos2(x_size, header_rect.top()),
+            egui::pos2(x_packed, header_rect.bottom()),
+        );
+        ui.allocate_ui_at_rect(size_h, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(if show_packed || show_codec {
+                    SP_8
+                } else {
+                    SP_12
+                });
+                if header_sort_btn(ui, t, "SIZE", SortCol::Size, sort_col, sort_asc, true) {
+                    act.sort_click = Some(SortCol::Size);
+                }
+            });
+        });
+
+        if show_packed {
+            let packed_h = egui::Rect::from_min_max(
+                egui::pos2(x_packed, header_rect.top()),
+                egui::pos2(x_codec, header_rect.bottom()),
+            );
+            ui.allocate_ui_at_rect(packed_h, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(SP_8);
+                    if header_sort_btn(ui, t, "PACKED", SortCol::Packed, sort_col, sort_asc, true) {
+                        act.sort_click = Some(SortCol::Packed);
+                    }
+                });
+            });
+        }
+
+        if show_codec {
+            let codec_h = egui::Rect::from_min_max(
+                egui::pos2(x_codec, header_rect.top()),
+                egui::pos2(x_end, header_rect.bottom()),
+            );
+            ui.allocate_ui_at_rect(codec_h, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(SP_12);
+                    if header_sort_btn(ui, t, "CODEC", SortCol::Codec, sort_col, sort_asc, true) {
+                        act.sort_click = Some(SortCol::Codec);
+                    }
+                });
+            });
+        }
+
+        ui.painter().hline(
+            inner_rect.x_range(),
+            header_rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, t.line),
+        );
+    });
+
+    let body_rect = egui::Rect::from_min_max(
+        egui::pos2(inner_rect.left(), header_rect.bottom()),
+        egui::pos2(x_end, inner_rect.bottom()),
+    );
+    ui.allocate_ui_at_rect(body_rect, |ui| {
+        ui.set_clip_rect(body_rect.intersect(table_clip));
+        ScrollArea::vertical()
+            .id_source("archive_rows_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, LIST_ROW_HEIGHT, rows.len(), |ui, row_range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for idx in row_range {
+                    let item = &rows[idx];
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(inner_w, LIST_ROW_HEIGHT), Sense::click());
+                    let is_selected = selected_path == Some(item.path.as_str());
+                    let is_hovered = !is_selected && row_resp.hovered();
+                    let row_bg = if is_selected {
+                        t.blue
+                    } else if is_hovered {
+                        t.hover_bg
+                    } else if idx % 2 == 1 {
+                        t.stripe
+                    } else {
+                        t.surface
+                    };
+                    let fg = if is_selected { t.on_blue } else { t.text };
+                    let fg_muted = if is_selected { t.on_blue } else { t.muted };
+                    let row_tip = if item.is_dir {
+                        format!(
+                            "{}\nSize: {}\nPacked: {}\n{}",
+                            item.path,
+                            format_bytes_tooltip(item.size),
+                            format_bytes_tooltip(item.packed),
+                            item.codec
+                        )
+                    } else {
+                        format!(
+                            "{}\nSize: {}\nPacked: {}\nCodec: {}",
+                            item.path,
+                            format_bytes_tooltip(item.size),
+                            format_bytes_tooltip(item.packed),
+                            item.codec
+                        )
+                    };
+
+                    // Seamless full-row background
+                    ui.painter().rect_filled(row_rect, Rounding::ZERO, row_bg);
+
+                    // Disclosure triangle slot (clamped so deep nesting never bleeds into SIZE)
+                    let max_indent =
+                        ((x_size - row_rect.left() - 80.0).max(0.0) / SP_16).floor() as usize;
+                    let visual_depth = item.depth.min(max_indent);
+                    let tri_x = row_rect.left() + SP_12 + visual_depth as f32 * SP_16;
+                    let tri_rect = egui::Rect::from_min_size(
+                        egui::pos2(tri_x, row_rect.center().y - 8.0),
+                        Vec2::splat(16.0),
+                    );
+                    let name_clip = egui::Rect::from_min_max(
+                        row_rect.min,
+                        egui::pos2((x_size - SP_8).max(row_rect.left()), row_rect.bottom()),
+                    )
+                    .intersect(table_clip);
+                    let mut tri_clicked = false;
+                    if item.is_dir {
+                        let tri_resp = ui
+                            .interact(tri_rect, egui::Id::new(("row_tri", idx)), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        icons::paint_disclosure_triangle(
+                            &ui.painter().with_clip_rect(name_clip),
+                            tri_rect.center(),
+                            9.0,
+                            item.is_expanded,
+                            fg_muted,
+                        );
+                        tri_clicked = tri_resp.clicked();
+                    }
+
+                    // Icon + truncated display name
+                    let icon_rect = egui::Rect::from_min_size(
+                        egui::pos2(tri_rect.right() + 2.0, row_rect.center().y - 8.0),
+                        Vec2::splat(16.0),
+                    );
+                    if item.is_dir {
+                        icons::paint_folder_icon(
+                            &ui.painter().with_clip_rect(name_clip),
+                            icon_rect.center(),
+                            14.0,
+                            if is_selected { t.on_blue } else { t.blue },
+                            true,
+                        );
+                    } else {
+                        icons::paint_file_icon(
+                            &ui.painter().with_clip_rect(name_clip),
+                            icon_rect.center(),
+                            13.0,
+                            fg_muted,
+                        );
+                    }
+                    let name_text_rect = egui::Rect::from_min_max(
+                        egui::pos2(icon_rect.right() + SP_8, row_rect.top()),
+                        egui::pos2(
+                            (x_size - SP_8).max(icon_rect.right() + SP_8),
+                            row_rect.bottom(),
+                        ),
+                    );
+                    if name_text_rect.width() > 8.0 {
+                        ui.allocate_ui_at_rect(name_text_rect, |ui| {
+                            ui.set_clip_rect(name_text_rect.intersect(table_clip));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&item.display_name)
+                                            .font(Theme::ui_medium(FS_12))
+                                            .color(fg),
+                                    )
+                                    .truncate(true),
+                                );
+                            });
+                        });
+                    }
+
+                    // SIZE column
+                    let size_pad = if show_packed || show_codec {
+                        SP_8
+                    } else {
+                        SP_12
+                    };
+                    let size_rect = egui::Rect::from_min_max(
+                        egui::pos2(x_size + 4.0, row_rect.top()),
+                        egui::pos2(x_packed - size_pad, row_rect.bottom()),
+                    );
+                    ui.painter()
+                        .with_clip_rect(size_rect.intersect(table_clip))
+                        .text(
+                            egui::pos2(size_rect.right(), row_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            format_bytes_compact(item.size),
+                            Theme::mono(FS_12),
+                            fg,
+                        );
+
+                    // PACKED column
+                    if show_packed {
+                        let packed_rect = egui::Rect::from_min_max(
+                            egui::pos2(x_packed + 4.0, row_rect.top()),
+                            egui::pos2(x_codec - SP_8, row_rect.bottom()),
+                        );
+                        ui.painter()
+                            .with_clip_rect(packed_rect.intersect(table_clip))
+                            .text(
+                                egui::pos2(packed_rect.right(), row_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                format_bytes_compact(item.packed),
+                                Theme::mono(FS_12),
+                                fg_muted,
+                            );
+                    }
+
+                    // CODEC column
+                    if show_codec {
+                        let codec_rect = egui::Rect::from_min_max(
+                            egui::pos2(x_codec + 4.0, row_rect.top()),
+                            egui::pos2(x_end - SP_12, row_rect.bottom()),
+                        );
+                        ui.painter()
+                            .with_clip_rect(codec_rect.intersect(table_clip))
+                            .text(
+                                egui::pos2(codec_rect.right(), row_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                &item.codec,
+                                Theme::mono(FS_11),
+                                fg_muted,
+                            );
+                    }
+
+                    let row_resp = row_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(row_tip);
+                    if tri_clicked {
+                        act.toggle_expand = Some(item.path.clone());
+                    } else if row_resp.double_clicked() && item.is_dir {
+                        act.open_folder = Some(item.path.clone());
+                    } else if row_resp.clicked() {
+                        act.select_path = Some(item.path.clone());
+                    }
+                }
+            });
+    });
 
     act
 }
@@ -658,21 +734,23 @@ fn header_sort_btn(
         if right_aligned && active {
             let (ar, r) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::click());
             icons::paint_sort_triangle(ui.painter(), ar.center(), 8.0, asc, color);
-            clicked |= r.clicked();
+            clicked |= r.on_hover_cursor(CursorIcon::PointingHand).clicked();
         }
-        let resp = ui.add(
-            egui::Label::new(
-                RichText::new(label)
-                    .font(Theme::ui_semibold(FS_11))
-                    .color(color),
+        let resp = ui
+            .add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .font(Theme::ui_semibold(FS_11))
+                        .color(color),
+                )
+                .sense(Sense::click()),
             )
-            .sense(Sense::click()),
-        );
+            .on_hover_cursor(CursorIcon::PointingHand);
         clicked |= resp.clicked();
         if !right_aligned && active {
             let (ar, r) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::click());
             icons::paint_sort_triangle(ui.painter(), ar.center(), 8.0, asc, color);
-            clicked |= r.clicked();
+            clicked |= r.on_hover_cursor(CursorIcon::PointingHand).clicked();
         }
     });
     clicked
@@ -721,80 +799,84 @@ pub fn render_archive_icon_view(
         .floor()
         .max(2.0) as usize;
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for chunk in rows.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = SP_12;
-                for item in chunk {
-                    let is_sel = selected_path == Some(item.path.as_str());
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
-                    let bg = if is_sel {
-                        t.blue
-                    } else if resp.hovered() {
-                        t.hover_bg
-                    } else {
-                        t.surface
-                    };
-                    let fg = if is_sel { t.on_blue } else { t.text };
-                    let muted = if is_sel { t.on_blue } else { t.muted };
-                    let border = if is_sel {
-                        Stroke::NONE
-                    } else {
-                        Stroke::new(1.0_f32, t.line)
-                    };
-                    ui.painter()
-                        .rect(rect, Rounding::same(RADIUS_CARD), bg, border);
-                    if resp.has_focus() {
-                        icons::paint_focus_ring(ui.painter(), rect, RADIUS_CARD, t.blue);
-                    }
+    egui::ScrollArea::vertical()
+        .id_source("archive_icon_scroll")
+        .show(ui, |ui| {
+            for chunk in rows.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = SP_12;
+                    for item in chunk {
+                        let is_sel = selected_path == Some(item.path.as_str());
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+                        let bg = if is_sel {
+                            t.blue
+                        } else if resp.hovered() {
+                            t.hover_bg
+                        } else {
+                            t.surface
+                        };
+                        let fg = if is_sel { t.on_blue } else { t.text };
+                        let muted = if is_sel { t.on_blue } else { t.muted };
+                        let border = if is_sel {
+                            Stroke::NONE
+                        } else {
+                            Stroke::new(1.0_f32, t.line)
+                        };
+                        ui.painter()
+                            .rect(rect, Rounding::same(RADIUS_CARD), bg, border);
+                        if resp.has_focus() {
+                            icons::paint_focus_ring(ui.painter(), rect, RADIUS_CARD, t.blue);
+                        }
 
-                    let icon_center = egui::pos2(rect.center().x, rect.top() + 34.0);
-                    if item.is_dir {
-                        icons::paint_folder_icon(
-                            ui.painter(),
-                            icon_center,
-                            36.0,
-                            if is_sel { t.on_blue } else { t.blue },
-                            true,
+                        let icon_center = egui::pos2(rect.center().x, rect.top() + 34.0);
+                        if item.is_dir {
+                            icons::paint_folder_icon(
+                                ui.painter(),
+                                icon_center,
+                                36.0,
+                                if is_sel { t.on_blue } else { t.blue },
+                                true,
+                            );
+                        } else {
+                            icons::paint_file_icon(ui.painter(), icon_center, 32.0, fg);
+                        }
+
+                        let name_trunc = truncate_middle(&item.display_name, 16);
+                        let tile_clip = rect.shrink2(Vec2::new(SP_8, 0.0));
+                        ui.painter().with_clip_rect(tile_clip).text(
+                            egui::pos2(rect.center().x, rect.top() + 68.0),
+                            egui::Align2::CENTER_CENTER,
+                            &name_trunc,
+                            Theme::ui_medium(FS_12),
+                            fg,
                         );
-                    } else {
-                        icons::paint_file_icon(ui.painter(), icon_center, 32.0, fg);
-                    }
+                        ui.painter().with_clip_rect(tile_clip).text(
+                            egui::pos2(rect.center().x, rect.top() + 86.0),
+                            egui::Align2::CENTER_CENTER,
+                            format_bytes_compact(item.size),
+                            Theme::mono(FS_11),
+                            muted,
+                        );
 
-                    let name_trunc = truncate_middle(&item.display_name, 16);
-                    ui.painter().text(
-                        egui::pos2(rect.center().x, rect.top() + 68.0),
-                        egui::Align2::CENTER_CENTER,
-                        &name_trunc,
-                        Theme::ui_medium(FS_12),
-                        fg,
-                    );
-                    ui.painter().text(
-                        egui::pos2(rect.center().x, rect.top() + 86.0),
-                        egui::Align2::CENTER_CENTER,
-                        format_bytes(item.size),
-                        Theme::mono(FS_11),
-                        muted,
-                    );
-
-                    if resp.clicked() {
-                        act.select_path = Some(item.path.clone());
+                        if resp.clicked() {
+                            act.select_path = Some(item.path.clone());
+                        }
+                        if resp.double_clicked() && item.is_dir {
+                            act.open_folder = Some(item.path.clone());
+                        }
+                        resp.on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{}\n{} ({})",
+                                item.path,
+                                format_bytes_tooltip(item.size),
+                                item.codec
+                            ));
                     }
-                    if resp.double_clicked() && item.is_dir {
-                        act.open_folder = Some(item.path.clone());
-                    }
-                    resp.on_hover_text(format!(
-                        "{}\n{} ({})",
-                        item.path,
-                        format_bytes(item.size),
-                        item.codec
-                    ));
-                }
-            });
-            ui.add_space(SP_12);
-        }
-    });
+                });
+                ui.add_space(SP_12);
+            }
+        });
 
     act
 }
@@ -880,64 +962,99 @@ pub fn render_fs_browser(
         quick_check_path: None,
     };
 
+    let banner_outer_w = ui.available_width().max(240.0);
+    let banner_inner_w = (banner_outer_w - SP_16 * 2.0).max(160.0);
+    let wide_banner = banner_outer_w >= 580.0;
     Frame::none()
         .fill(t.surface)
         .stroke(Stroke::new(1.0_f32, t.line))
         .rounding(Rounding::same(RADIUS_CARD))
         .inner_margin(Margin::symmetric(SP_16, SP_12))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
+            ui.set_width(banner_inner_w);
+            let draw_buttons = |ui: &mut egui::Ui, act: &mut FsBrowserAction| {
+                if widgets::accent_button(
+                    ui,
+                    t,
+                    "Open Archive…",
+                    FS_12,
+                    t.green,
+                    t.on_green,
+                    None,
+                    Vec2::new(124.0, 32.0),
+                    true,
+                )
+                .clicked()
+                {
+                    act.browse_dialog = true;
+                }
+                ui.add_space(SP_8);
+                if widgets::compact_button(ui, t, "Quick Check…", Vec2::new(112.0, 32.0), true)
+                    .on_hover_text("Fast read-only check if a ZIP or RAR fits on disk")
+                    .clicked()
+                {
+                    act.quick_check_dialog = true;
+                }
+            };
+
+            let dir_display = format_display_path(current_dir);
+            if wide_banner {
+                let inner_w = ui.available_width();
+                let btn_reserve = 256.0_f32;
+                let left_w = (inner_w - btn_reserve).max(160.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui(Vec2::new(left_w, 38.0), |ui| {
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Drop a ZIP or RAR archive onto this window or select one below",
+                                    )
+                                    .font(Theme::ui_semibold(FS_14))
+                                    .color(t.text),
+                                )
+                                .truncate(true),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&dir_display)
+                                        .font(Theme::mono(FS_11))
+                                        .color(t.muted),
+                                )
+                                .truncate(true),
+                            )
+                            .on_hover_text(&dir_display);
+                        });
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        draw_buttons(ui, &mut act);
+                    });
+                });
+            } else {
+                ui.add(
+                    egui::Label::new(
                         RichText::new(
                             "Drop a ZIP or RAR archive onto this window or select one below",
                         )
                         .font(Theme::ui_semibold(FS_14))
                         .color(t.text),
-                    );
-                    ui.label(
-                        RichText::new(current_dir.display().to_string())
+                    )
+                    .wrap(true),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&dir_display)
                             .font(Theme::mono(FS_11))
                             .color(t.muted),
-                    );
+                    )
+                    .truncate(true),
+                )
+                .on_hover_text(&dir_display);
+                ui.add_space(SP_8);
+                ui.horizontal(|ui| {
+                    draw_buttons(ui, &mut act);
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Open Archive…")
-                                    .font(Theme::ui_semibold(FS_12))
-                                    .color(t.on_green),
-                            )
-                            .fill(t.green)
-                            .stroke(Stroke::NONE)
-                            .rounding(Rounding::same(RADIUS_BTN))
-                            .min_size(Vec2::new(124.0, 32.0)),
-                        )
-                        .clicked()
-                    {
-                        act.browse_dialog = true;
-                    }
-                    ui.add_space(SP_8);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Quick Check…")
-                                    .font(Theme::ui_semibold(FS_12))
-                                    .color(t.text),
-                            )
-                            .fill(t.surface)
-                            .stroke(Stroke::new(1.0_f32, t.line))
-                            .rounding(Rounding::same(RADIUS_BTN))
-                            .min_size(Vec2::new(112.0, 32.0)),
-                        )
-                        .on_hover_text("Fast read-only check if a ZIP or RAR fits on disk")
-                        .clicked()
-                    {
-                        act.quick_check_dialog = true;
-                    }
-                });
-            });
+            }
         });
 
     ui.add_space(SP_12);
@@ -949,25 +1066,50 @@ pub fn render_fs_browser(
                 .color(t.muted),
         );
         ui.add_space(SP_4);
+        let row_w = ui.available_width();
         for p in recent_archives {
             let name = p
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| p.display().to_string());
-            let btn = ui.add(
-                egui::Button::new(
-                    RichText::new(format!("{}  ·  {}", name, p.display()))
-                        .font(Theme::mono(FS_12))
-                        .color(t.text),
-                )
-                .fill(t.surface)
-                .stroke(Stroke::new(1.0_f32, t.line))
-                .rounding(Rounding::same(RADIUS_BTN))
-                .min_size(Vec2::new(ui.available_width(), LIST_ROW_HEIGHT)),
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(row_w, LIST_ROW_HEIGHT), Sense::click());
+            let bg = if resp.hovered() {
+                t.hover_bg
+            } else {
+                t.surface
+            };
+            let border = if resp.hovered() { t.muted } else { t.line };
+            ui.painter().rect(
+                rect,
+                Rounding::same(RADIUS_BTN),
+                bg,
+                Stroke::new(1.0_f32, border),
             );
-            if btn.clicked() {
+            let text_rect = rect.shrink2(Vec2::new(SP_12, 0.0));
+            let path_display = format_display_path(p);
+            let row_label = format!("{}  ·  {}", name, path_display);
+            ui.allocate_ui_at_rect(text_rect, |ui| {
+                ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&row_label)
+                                .font(Theme::mono(FS_12))
+                                .color(t.text),
+                        )
+                        .truncate(true),
+                    );
+                });
+            });
+            if resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(&path_display)
+                .clicked()
+            {
                 act.open_archive = Some(p.clone());
             }
+            ui.add_space(SP_4);
         }
         return act;
     }
@@ -979,6 +1121,7 @@ pub fn render_fs_browser(
             .rounding(Rounding::same(RADIUS_CARD))
             .inner_margin(Margin::same(SP_16))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("No folders, .zip, or .rar archives found in this location.")
                         .font(Theme::ui_font(FS_12))
@@ -988,168 +1131,227 @@ pub fn render_fs_browser(
         return act;
     }
 
-    Frame::none()
-        .fill(t.surface)
-        .stroke(Stroke::new(1.0_f32, t.line))
-        .rounding(Rounding::same(RADIUS_CARD))
-        .inner_margin(Margin::symmetric(0.0, SP_4))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+    let avail_outer_w = ui.available_width().max(240.0);
+    let avail_outer_h = ui.available_height().max(120.0);
+    let card_rect =
+        egui::Rect::from_min_size(ui.cursor().min, Vec2::new(avail_outer_w, avail_outer_h));
+    let (_, _) = ui.allocate_exact_size(card_rect.size(), Sense::hover());
+    ui.painter().rect(
+        card_rect,
+        Rounding::same(RADIUS_CARD),
+        t.surface,
+        Stroke::new(1.0_f32, t.line),
+    );
 
-            let table = TableBuilder::new(ui)
-                .striped(false)
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .column(Column::remainder().at_least(260.0))
-                .column(Column::exact(120.0))
-                .column(Column::exact(124.0));
+    let inner_rect = card_rect.shrink2(Vec2::new(1.0, SP_4));
+    let table_clip = inner_rect.intersect(ui.clip_rect());
+    let inner_w = inner_rect.width().max(200.0);
+    let header_h = 30.0_f32;
+    let show_size = inner_w >= 430.0;
+    let size_w = if show_size { 96.0 } else { 0.0 };
+    let kind_w = 126.0;
+    let name_w = (inner_w - size_w - kind_w).max(100.0);
 
-            table
-                .header(30.0, |mut h| {
-                    h.col(|ui| {
-                        ui.add_space(SP_12);
-                        ui.label(
-                            RichText::new("NAME")
-                                .font(Theme::ui_semibold(FS_11))
-                                .color(t.muted),
+    let x_name = inner_rect.left();
+    let x_size = x_name + name_w;
+    let x_kind = x_size + size_w;
+    let x_end = inner_rect.right();
+
+    let header_rect = egui::Rect::from_min_max(
+        inner_rect.min,
+        egui::pos2(x_end, inner_rect.top() + header_h),
+    );
+    ui.allocate_ui_at_rect(header_rect, |ui| {
+        ui.set_clip_rect(header_rect.intersect(table_clip));
+        ui.painter().text(
+            egui::pos2(x_name + SP_12, header_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "NAME",
+            Theme::ui_semibold(FS_11),
+            t.muted,
+        );
+        if show_size {
+            ui.painter().text(
+                egui::pos2(x_kind - SP_8, header_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "SIZE",
+                Theme::ui_semibold(FS_11),
+                t.muted,
+            );
+        }
+        ui.painter().text(
+            egui::pos2(x_end - SP_12, header_rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "KIND",
+            Theme::ui_semibold(FS_11),
+            t.muted,
+        );
+        ui.painter().hline(
+            inner_rect.x_range(),
+            header_rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, t.line),
+        );
+    });
+
+    let body_rect = egui::Rect::from_min_max(
+        egui::pos2(inner_rect.left(), header_rect.bottom()),
+        egui::pos2(x_end, inner_rect.bottom()),
+    );
+    ui.allocate_ui_at_rect(body_rect, |ui| {
+        ui.set_clip_rect(body_rect.intersect(table_clip));
+        ScrollArea::vertical()
+            .id_source("fs_rows_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, LIST_ROW_HEIGHT, items.len(), |ui, row_range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for idx in row_range {
+                    let item = &items[idx];
+                    let (row_rect, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(inner_w, LIST_ROW_HEIGHT), Sense::click());
+                    let is_sel = selected_fs_path.as_ref() == Some(&item.path);
+                    let is_hovered = !is_sel && row_resp.hovered();
+                    let bg = if is_sel {
+                        t.blue
+                    } else if is_hovered {
+                        t.hover_bg
+                    } else if idx % 2 == 1 {
+                        t.stripe
+                    } else {
+                        t.surface
+                    };
+                    let fg = if is_sel { t.on_blue } else { t.text };
+                    let muted = if is_sel { t.on_blue } else { t.muted };
+                    let item_path_display = format_display_path(&item.path);
+                    let item_tip = if item.is_dir {
+                        item_path_display
+                    } else {
+                        format!(
+                            "{}\nSize: {}\nType: {}",
+                            item_path_display,
+                            format_bytes_tooltip(item.size),
+                            item.kind_label
+                        )
+                    };
+
+                    ui.painter().rect_filled(row_rect, Rounding::ZERO, bg);
+
+                    let icon_rect = egui::Rect::from_min_size(
+                        egui::pos2(x_name + SP_12, row_rect.center().y - 8.0),
+                        Vec2::splat(16.0),
+                    );
+                    if item.is_dir {
+                        icons::paint_folder_icon(
+                            ui.painter(),
+                            icon_rect.center(),
+                            14.0,
+                            if is_sel { t.on_blue } else { t.blue },
+                            true,
                         );
-                    });
-                    h.col(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_space(SP_8);
-                            ui.label(
-                                RichText::new("SIZE")
-                                    .font(Theme::ui_semibold(FS_11))
-                                    .color(t.muted),
-                            );
-                        });
-                    });
-                    h.col(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add_space(SP_12);
-                            ui.label(
-                                RichText::new("KIND")
-                                    .font(Theme::ui_semibold(FS_11))
-                                    .color(t.muted),
-                            );
-                        });
-                    });
-                })
-                .body(|body| {
-                    body.rows(LIST_ROW_HEIGHT, items.len(), |mut row| {
-                        let idx = row.index();
-                        let item = &items[idx];
-                        let is_sel = selected_fs_path.as_ref() == Some(&item.path);
-                        let bg = if is_sel {
-                            t.blue
-                        } else if idx % 2 == 1 {
-                            t.stripe
-                        } else {
-                            t.surface
-                        };
-                        let fg = if is_sel { t.on_blue } else { t.text };
-                        let muted = if is_sel { t.on_blue } else { t.muted };
+                    } else {
+                        icons::paint_archive_icon(
+                            ui.painter(),
+                            icon_rect.center(),
+                            14.0,
+                            if is_sel { t.on_blue } else { t.green },
+                        );
+                    }
 
-                        let mut handle_row_click = |resp: &egui::Response| {
-                            if resp.clicked() {
-                                *selected_fs_path = Some(item.path.clone());
-                            }
-                            if resp.double_clicked() {
+                    let name_text_rect = egui::Rect::from_min_max(
+                        egui::pos2(icon_rect.right() + SP_8, row_rect.top()),
+                        egui::pos2(
+                            (x_size - SP_8).max(icon_rect.right() + SP_8),
+                            row_rect.bottom(),
+                        ),
+                    );
+                    if name_text_rect.width() > 8.0 {
+                        ui.allocate_ui_at_rect(name_text_rect, |ui| {
+                            ui.set_clip_rect(name_text_rect.intersect(table_clip));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&item.name)
+                                            .font(Theme::ui_medium(FS_12))
+                                            .color(fg),
+                                    )
+                                    .truncate(true),
+                                );
+                            });
+                        });
+                    }
+
+                    if show_size {
+                        let size_rect = egui::Rect::from_min_max(
+                            egui::pos2(x_size + 4.0, row_rect.top()),
+                            egui::pos2(x_kind - SP_8, row_rect.bottom()),
+                        );
+                        ui.painter()
+                            .with_clip_rect(size_rect.intersect(table_clip))
+                            .text(
+                                egui::pos2(size_rect.right(), row_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
                                 if item.is_dir {
-                                    act.open_dir = Some(item.path.clone());
-                                } else if item.is_archive {
-                                    act.open_archive = Some(item.path.clone());
-                                }
-                            }
-                        };
+                                    "—".to_string()
+                                } else {
+                                    format_bytes_compact(item.size)
+                                },
+                                Theme::mono(FS_12),
+                                muted,
+                            );
+                    }
 
-                        row.col(|ui| {
-                            let r = ui.max_rect();
-                            ui.painter().rect_filled(r, Rounding::ZERO, bg);
-                            let resp = ui.interact(r, egui::Id::new(("fs_n", idx)), Sense::click());
-                            handle_row_click(&resp);
+                    // KIND column (+ Check button for archives)
+                    let mut check_clicked = false;
+                    let kind_rect = egui::Rect::from_min_max(
+                        egui::pos2(x_kind, row_rect.top()),
+                        egui::pos2(x_end, row_rect.bottom()),
+                    );
+                    ui.allocate_ui_at_rect(kind_rect, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(SP_12);
-                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                            if item.is_dir {
-                                icons::paint_folder_icon(
-                                    ui.painter(),
-                                    ir.center(),
-                                    14.0,
-                                    if is_sel { t.on_blue } else { t.blue },
+                            if !item.is_dir {
+                                if widgets::accent_button(
+                                    ui,
+                                    t,
+                                    "Check",
+                                    FS_11,
+                                    if is_sel { t.surface } else { t.raised },
+                                    t.text,
+                                    Some(if is_sel { t.on_blue } else { t.line }),
+                                    Vec2::new(50.0, 22.0),
                                     true,
-                                );
-                            } else {
-                                icons::paint_archive_icon(
-                                    ui.painter(),
-                                    ir.center(),
-                                    14.0,
-                                    if is_sel { t.on_blue } else { t.green },
-                                );
-                            }
-                            ui.add_space(SP_8);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&item.name)
-                                        .font(Theme::ui_medium(FS_12))
-                                        .color(fg),
                                 )
-                                .truncate(true),
+                                .on_hover_text("Quick check if this archive fits on disk")
+                                .clicked()
+                                {
+                                    check_clicked = true;
+                                }
+                                ui.add_space(SP_8);
+                            }
+                            ui.label(
+                                RichText::new(item.kind_label)
+                                    .font(Theme::mono(FS_11))
+                                    .color(muted),
                             );
                         });
-                        row.col(|ui| {
-                            let r = ui.max_rect();
-                            ui.painter().rect_filled(r, Rounding::ZERO, bg);
-                            let resp = ui.interact(r, egui::Id::new(("fs_s", idx)), Sense::click());
-                            handle_row_click(&resp);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(SP_8);
-                                ui.label(
-                                    RichText::new(if item.is_dir {
-                                        "—".into()
-                                    } else {
-                                        format_bytes(item.size)
-                                    })
-                                    .font(Theme::mono(FS_12))
-                                    .color(muted),
-                                );
-                            });
-                        });
-                        row.col(|ui| {
-                            let r = ui.max_rect();
-                            ui.painter().rect_filled(r, Rounding::ZERO, bg);
-                            let resp = ui.interact(r, egui::Id::new(("fs_k", idx)), Sense::click());
-                            handle_row_click(&resp);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.add_space(SP_8);
-                                if !item.is_dir {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Check")
-                                                    .font(Theme::ui_medium(FS_11))
-                                                    .color(t.text),
-                                            )
-                                            .fill(t.raised)
-                                            .stroke(Stroke::new(1.0_f32, t.line))
-                                            .rounding(Rounding::same(RADIUS_BTN))
-                                            .min_size(Vec2::new(48.0, 22.0)),
-                                        )
-                                        .on_hover_text("Quick check if this archive fits on disk")
-                                        .clicked()
-                                    {
-                                        act.quick_check_path = Some(item.path.clone());
-                                    }
-                                    ui.add_space(SP_8);
-                                }
-                                ui.label(
-                                    RichText::new(item.kind_label)
-                                        .font(Theme::mono(FS_11))
-                                        .color(muted),
-                                );
-                            });
-                        });
                     });
-                });
-        });
+
+                    let row_resp = row_resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(item_tip);
+                    if check_clicked {
+                        act.quick_check_path = Some(item.path.clone());
+                    } else if row_resp.double_clicked() {
+                        if item.is_dir {
+                            act.open_dir = Some(item.path.clone());
+                        } else if item.is_archive {
+                            act.open_archive = Some(item.path.clone());
+                        }
+                    } else if row_resp.clicked() {
+                        *selected_fs_path = Some(item.path.clone());
+                    }
+                }
+            });
+    });
 
     act
 }
@@ -1315,7 +1517,7 @@ mod tests {
         assert_eq!(rows[0].display_name, "docs");
         assert_eq!(rows[0].size, 2000);
         assert_eq!(rows[0].packed, 800);
-        assert_eq!(rows[0].codec, "1 items");
+        assert_eq!(rows[0].codec, "1 item");
         assert_eq!(rows[1].display_name, "readme.txt");
         assert_eq!(rows[1].codec, "Stored");
 

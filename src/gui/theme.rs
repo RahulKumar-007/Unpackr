@@ -25,11 +25,169 @@ pub const FS_22: f32 = 22.0;
 pub const FS_56: f32 = 56.0;
 
 // Layout dimensions
-pub const TOOLBAR_HEIGHT: f32 = 60.0;
+pub const TOOLBAR_HEIGHT: f32 = 56.0;
 pub const PATHBAR_HEIGHT: f32 = 30.0;
 pub const SIDEBAR_WIDTH: f32 = 200.0;
+pub const SIDEBAR_WIDTH_COMPACT: f32 = 184.0;
 pub const PLAN_PANEL_WIDTH: f32 = 300.0;
+pub const PLAN_DRAWER_BREAKPOINT: f32 = 1060.0;
 pub const LIST_ROW_HEIGHT: f32 = 36.0;
+
+/// Compact human-readable byte size for GUI cards, tables, charts, and meters (e.g. "212.0 MB").
+/// Leaves `cli::inspect::format_bytes` untouched for verbose CLI output.
+pub fn format_bytes_compact(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+
+    let b = bytes as f64;
+    if b >= TB {
+        if b / TB >= 100.0 {
+            format!("{:.1} TB", b / TB)
+        } else {
+            format!("{:.2} TB", b / TB)
+        }
+    } else if b >= GB {
+        if b / GB >= 10.0 {
+            format!("{:.1} GB", b / GB)
+        } else {
+            format!("{:.2} GB", b / GB)
+        }
+    } else if b >= MB {
+        if b / MB >= 10.0 {
+            format!("{:.1} MB", b / MB)
+        } else {
+            format!("{:.2} MB", b / MB)
+        }
+    } else if b >= KB {
+        if b / KB >= 10.0 {
+            format!("{:.1} KB", b / KB)
+        } else {
+            format!("{:.2} KB", b / KB)
+        }
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+/// Formats an integer with ASCII thousands separators (e.g. `222,312,062`).
+pub fn format_u64_commas(n: u64) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Strips Windows extended-length verbatim prefixes (`\\?\` and `\\?\UNC\`) for UI display.
+/// Underlying filesystem paths keep their original prefix so long-path I/O stays safe.
+pub fn strip_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Formats a path cleanly for UI display (stripping Windows `\\?\` verbatim prefixes).
+pub fn format_display_path(path: &std::path::Path) -> String {
+    let raw = path.display().to_string();
+    #[cfg(windows)]
+    {
+        strip_verbatim_prefix(&raw)
+    }
+    #[cfg(not(windows))]
+    {
+        raw
+    }
+}
+
+/// Verbose exact-byte string for hover tooltips (e.g. "212.01 MB (222,312,062 B)").
+pub fn format_bytes_tooltip(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB ({} B)", b / TB, format_u64_commas(bytes))
+    } else if b >= GB {
+        format!("{:.2} GB ({} B)", b / GB, format_u64_commas(bytes))
+    } else if b >= MB {
+        format!("{:.2} MB ({} B)", b / MB, format_u64_commas(bytes))
+    } else if b >= KB {
+        format!("{:.2} KB ({} B)", b / KB, format_u64_commas(bytes))
+    } else {
+        format!("{} B", format_u64_commas(bytes))
+    }
+}
+
+/// Blends two colors linearly (`t = 0.0` returns `a`, `t = 1.0` returns `b`).
+pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| -> u8 { ((x as f32) + ((y as f32) - (x as f32)) * t).round() as u8 };
+    Color32::from_rgba_unmultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_bytes_compact_and_tooltip() {
+        assert_eq!(format_bytes_compact(0), "0 B");
+        assert_eq!(format_bytes_compact(219), "219 B");
+        assert_eq!(format_bytes_compact(2539), "2.48 KB");
+        assert_eq!(format_bytes_compact(1024 * 45), "45.0 KB");
+        assert_eq!(format_bytes_compact(222_312_062), "212.0 MB");
+        assert_eq!(format_bytes_compact(235_491_950_592), "219.3 GB");
+        assert_eq!(format_bytes_compact(5 * 1024 * 1024 * 1024), "5.00 GB");
+        assert_eq!(format_u64_commas(0), "0");
+        assert_eq!(format_u64_commas(999), "999");
+        assert_eq!(format_u64_commas(1_000), "1,000");
+        assert_eq!(format_u64_commas(222_312_062), "222,312,062");
+        assert_eq!(format_bytes_tooltip(219), "219 B");
+        assert_eq!(
+            format_bytes_tooltip(222_312_062),
+            "212.01 MB (222,312,062 B)"
+        );
+    }
+
+    #[test]
+    fn test_strip_verbatim_prefix() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\Users\rahul\AppData\Local\Temp\out"),
+            r"C:\Users\rahul\AppData\Local\Temp\out"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\folder\file.zip"),
+            r"\\server\share\folder\file.zip"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"C:\Users\rahul\Downloads\a.zip"),
+            r"C:\Users\rahul\Downloads\a.zip"
+        );
+        assert_eq!(
+            strip_verbatim_prefix("/home/user/a.zip"),
+            "/home/user/a.zip"
+        );
+        assert_eq!(strip_verbatim_prefix(""), "");
+    }
+}
 
 // Custom font family keys
 pub const FONT_UI_MEDIUM: &str = "Inter-Medium";

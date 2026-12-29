@@ -1,12 +1,13 @@
 use eframe::egui::{
-    self, Align, Color32, Frame, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2,
+    self, Align, Color32, CursorIcon, Frame, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke,
+    Vec2,
 };
 use std::collections::VecDeque;
 
-use crate::cli::inspect::format_bytes;
 use crate::gui::icons;
 use crate::gui::theme::{
-    Theme, FS_11, FS_12, FS_14, FS_22, RADIUS_BTN, RADIUS_CARD, SP_12, SP_16, SP_4, SP_8,
+    format_bytes_compact, format_bytes_tooltip, mix_color, Theme, FS_11, FS_12, FS_14, FS_22,
+    RADIUS_BTN, RADIUS_CARD, SP_12, SP_16, SP_4, SP_8,
 };
 use crate::reclamation::VolumeInfo;
 
@@ -23,21 +24,76 @@ pub fn card_frame(t: &Theme) -> Frame {
         .inner_margin(Margin::symmetric(SP_16, SP_12))
 }
 
-/// Stat card with uppercase 11px label and 22px JetBrains Mono metric, with click-to-copy feedback.
+/// Stat card with uppercase 11px label and single-line 22px JetBrains Mono metric,
+/// uniform width, subtle hover border, and click-to-copy feedback.
 pub fn stat_card(ui: &mut egui::Ui, t: &Theme, label: &str, value: &str, value_color: Color32) {
+    stat_card_with_tooltip(ui, t, label, value, None, value_color);
+}
+
+/// Like `stat_card`, with an optional extra detail line (e.g. exact byte count) in the tooltip.
+pub fn stat_card_with_tooltip(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    label: &str,
+    value: &str,
+    detail_tooltip: Option<&str>,
+    value_color: Color32,
+) {
     let id = ui.make_persistent_id(("stat_copied", label));
+    let hovered_id = ui.make_persistent_id(("stat_hovered", label));
     let copied_at: Option<f64> = ui.ctx().data(|d| d.get_temp(id));
+    let was_hovered: bool = ui.ctx().data(|d| d.get_temp(hovered_id)).unwrap_or(false);
     let now = ui.input(|i| i.time);
     let just_copied = copied_at.map(|ts| now - ts < 1.2).unwrap_or(false);
 
-    let resp = card_frame(t)
+    let border_color = if just_copied {
+        t.green
+    } else if was_hovered {
+        t.muted
+    } else {
+        t.line
+    };
+
+    let avail_w = ui.available_width().max(80.0);
+    let inner_w = (avail_w - SP_16 * 2.0).max(40.0);
+    // Measure exact galley width so single-line metrics fit crisply inside narrow columns.
+    let est_w_22 = ui
+        .painter()
+        .layout_no_wrap(value.to_string(), Theme::mono_medium(FS_22), value_color)
+        .size()
+        .x;
+    let est_w_18 = if est_w_22 > inner_w {
+        ui.painter()
+            .layout_no_wrap(value.to_string(), Theme::mono_medium(18.0), value_color)
+            .size()
+            .x
+    } else {
+        0.0
+    };
+    let value_fs = if est_w_22 <= inner_w {
+        FS_22
+    } else if est_w_18 <= inner_w {
+        18.0
+    } else {
+        FS_14
+    };
+
+    let resp = Frame::none()
+        .fill(t.surface)
+        .stroke(Stroke::new(1.0_f32, border_color))
+        .rounding(Rounding::same(RADIUS_CARD))
+        .inner_margin(Margin::symmetric(SP_16, SP_12))
         .show(ui, |ui| {
-            ui.set_min_width(110.0);
+            ui.set_width(inner_w);
+            ui.set_min_height(46.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(label.to_uppercase())
-                        .font(Theme::ui_semibold(FS_11))
-                        .color(t.muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label.to_uppercase())
+                            .font(Theme::ui_semibold(FS_11))
+                            .color(t.muted),
+                    )
+                    .truncate(true),
                 );
                 if just_copied {
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -50,16 +106,30 @@ pub fn stat_card(ui: &mut egui::Ui, t: &Theme, label: &str, value: &str, value_c
                 }
             });
             ui.add_space(SP_4);
-            ui.label(
-                RichText::new(value)
-                    .font(Theme::mono_medium(FS_22))
-                    .color(value_color),
+            ui.add_sized(
+                Vec2::new(inner_w, 26.0),
+                egui::Label::new(
+                    RichText::new(value)
+                        .font(Theme::mono_medium(value_fs))
+                        .color(value_color),
+                )
+                .truncate(true),
             );
         })
         .response;
+
+    let tooltip = match detail_tooltip {
+        Some(detail) => format!("{}\nClick to copy \"{}\"", detail, value),
+        None => format!("Click to copy \"{}\"", value),
+    };
     let resp = resp
         .interact(Sense::click())
-        .on_hover_text(format!("Click to copy \"{}\"", value));
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(hovered_id, resp.hovered()));
+
     if resp.clicked() {
         ui.output_mut(|o| o.copied_text = value.to_string());
         ui.ctx().data_mut(|d| d.insert_temp(id, now));
@@ -71,29 +141,107 @@ pub fn stat_card(ui: &mut egui::Ui, t: &Theme, label: &str, value: &str, value_c
     }
 }
 
+/// Unified flat button with explicit hover, pressed, disabled, focus-ring, and cursor feedback.
+/// Because egui skips widget-visual fill/stroke overrides when `Button::fill` is set, this helper
+/// paints proper interactive states for every custom-colored button.
+#[allow(clippy::too_many_arguments)]
+pub fn accent_button(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    label: &str,
+    font_size: f32,
+    fill: Color32,
+    fg: Color32,
+    stroke_color: Option<Color32>,
+    min_size: Vec2,
+    enabled: bool,
+) -> egui::Response {
+    let text_galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        Theme::ui_semibold(font_size),
+        if enabled { fg } else { t.muted },
+    );
+    let desired = Vec2::new(
+        min_size.x.max(text_galley.size().x + SP_12 * 2.0),
+        min_size.y.max(text_galley.size().y + SP_8),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let is_hovered = enabled && resp.hovered();
+    let is_pressed = enabled && resp.is_pointer_button_down_on();
+
+    let (bg, border, text_color) = if !enabled {
+        (t.raised, Stroke::new(1.0_f32, t.line), t.muted)
+    } else {
+        let tint_target = if t.is_dark {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        };
+        let bg = if is_pressed {
+            mix_color(fill, Color32::BLACK, if t.is_dark { 0.16 } else { 0.14 })
+        } else if is_hovered {
+            mix_color(
+                fill,
+                tint_target,
+                if fill == t.raised { 0.08 } else { 0.10 },
+            )
+        } else {
+            fill
+        };
+        let border = match stroke_color {
+            Some(sc) => {
+                let bc = if is_pressed {
+                    t.blue
+                } else if is_hovered {
+                    mix_color(sc, t.text, 0.35)
+                } else {
+                    sc
+                };
+                Stroke::new(1.0_f32, bc)
+            }
+            None => Stroke::NONE,
+        };
+        (bg, border, fg)
+    };
+
+    let painter = ui.painter();
+    painter.rect(rect, Rounding::same(RADIUS_BTN), bg, border);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        Theme::ui_semibold(font_size),
+        text_color,
+    );
+
+    if resp.has_focus() {
+        icons::paint_focus_ring(painter, rect, RADIUS_BTN, t.blue);
+    }
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 /// Flat primary green button matching the spec (exact on_green text contrast).
 pub fn primary_button(ui: &mut egui::Ui, t: &Theme, label: &str, enabled: bool) -> egui::Response {
-    let fill = if enabled { t.green } else { t.raised };
-    let fg = if enabled { t.on_green } else { t.muted };
-    let stroke = if enabled {
-        Stroke::NONE
-    } else {
-        Stroke::new(1.0_f32, t.line)
-    };
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(Theme::ui_semibold(FS_14))
-            .color(fg),
+    accent_button(
+        ui,
+        t,
+        label,
+        FS_14,
+        t.green,
+        t.on_green,
+        None,
+        Vec2::new(ui.available_width(), 38.0),
+        enabled,
     )
-    .fill(fill)
-    .stroke(stroke)
-    .rounding(Rounding::same(RADIUS_BTN))
-    .min_size(Vec2::new(ui.available_width(), 38.0));
-    let resp = ui.add_enabled(enabled, btn);
-    if resp.has_focus() {
-        icons::paint_focus_ring(ui.painter(), resp.rect, RADIUS_BTN, t.blue);
-    }
-    resp
 }
 
 /// Flat secondary button with 1px border.
@@ -103,23 +251,41 @@ pub fn secondary_button(
     label: &str,
     min_size: Vec2,
 ) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(Theme::ui_medium(FS_14))
-            .color(t.text),
+    accent_button(
+        ui,
+        t,
+        label,
+        FS_14,
+        t.raised,
+        t.text,
+        Some(t.line),
+        min_size,
+        true,
     )
-    .fill(t.raised)
-    .stroke(Stroke::new(1.0_f32, t.line))
-    .rounding(Rounding::same(RADIUS_BTN))
-    .min_size(min_size);
-    let resp = ui.add(btn);
-    if resp.has_focus() {
-        icons::paint_focus_ring(ui.painter(), resp.rect, RADIUS_BTN, t.blue);
-    }
-    resp
 }
 
-/// Compact pill toggle switch with theme-matched knob contrast.
+/// Compact secondary button (12px font) for toolbars, table rows, and cards.
+pub fn compact_button(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    label: &str,
+    min_size: Vec2,
+    enabled: bool,
+) -> egui::Response {
+    accent_button(
+        ui,
+        t,
+        label,
+        FS_12,
+        t.raised,
+        t.text,
+        Some(t.line),
+        min_size,
+        enabled,
+    )
+}
+
+/// Compact pill toggle switch with smooth animated knob and theme-matched contrast.
 pub fn toggle_switch(
     ui: &mut egui::Ui,
     t: &Theme,
@@ -127,86 +293,176 @@ pub fn toggle_switch(
     active_color: Color32,
     knob_on_color: Color32,
 ) -> egui::Response {
+    let enabled = ui.is_enabled();
     let desired = Vec2::new(38.0, 22.0);
-    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
-    if resp.clicked() {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
+    if enabled && resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
+    let anim = ui.ctx().animate_bool(resp.id, *on);
     let painter = ui.painter();
-    let track_fill = if *on { active_color } else { t.track_bg };
-    let border = if *on {
+    let base_track = if *on { active_color } else { t.track_bg };
+    let track_fill = if !enabled {
+        mix_color(t.raised, t.bg, 0.35)
+    } else if resp.hovered() {
+        mix_color(
+            base_track,
+            if t.is_dark {
+                Color32::WHITE
+            } else {
+                Color32::BLACK
+            },
+            0.08,
+        )
+    } else {
+        base_track
+    };
+    let border = if *on && enabled {
         Stroke::NONE
+    } else if resp.hovered() && enabled {
+        Stroke::new(1.0_f32, t.muted)
     } else {
         Stroke::new(1.0_f32, t.line)
     };
     painter.rect(rect, Rounding::same(11.0), track_fill, border);
 
-    let knob_x = if *on {
-        rect.right() - 11.0
+    let left_x = rect.left() + 11.0;
+    let right_x = rect.right() - 11.0;
+    let knob_x = left_x + (right_x - left_x) * anim;
+    let knob_color = if !enabled {
+        t.muted.gamma_multiply(0.5)
+    } else if *on {
+        knob_on_color
     } else {
-        rect.left() + 11.0
+        t.muted
     };
-    let knob_color = if *on { knob_on_color } else { t.muted };
     painter.circle_filled(Pos2::new(knob_x, rect.center().y), 7.5, knob_color);
     if resp.has_focus() {
         icons::paint_focus_ring(painter, rect, 11.0, t.blue);
     }
-    resp
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// Pinned drive meter at the bottom of the left sidebar.
+/// Wraps itself in `Layout::top_down` so label → bar → summary never invert
+/// when hosted inside a `Layout::bottom_up` sidebar footer.
 pub fn drive_meter(
     ui: &mut egui::Ui,
     t: &Theme,
     vol: &VolumeInfo,
     safety_floor_bytes: Option<u64>,
 ) {
-    let used_frac = vol.used_fraction();
-    let low_space = safety_floor_bytes
-        .map(|f| vol.free_bytes <= f.saturating_mul(2))
-        .unwrap_or(used_frac > 0.90);
-    let bar_color = if low_space { t.amber } else { t.green };
+    let avail_w = ui.available_width().max(80.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(avail_w, 48.0),
+        egui::Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_width(avail_w);
+            ui.spacing_mut().item_spacing.y = 0.0;
 
-    let title = if vol.fs_name.is_empty() {
-        vol.display_name.to_uppercase()
-    } else {
-        format!(
-            "{} · {}",
-            vol.display_name.to_uppercase(),
-            vol.fs_name.to_uppercase()
-        )
-    };
+            let used_frac = vol.used_fraction();
+            let low_space = safety_floor_bytes
+                .map(|f| vol.free_bytes <= f.saturating_mul(2))
+                .unwrap_or(used_frac > 0.90);
+            let bar_color = if low_space { t.amber } else { t.green };
 
-    ui.label(
-        RichText::new(title)
-            .font(Theme::ui_semibold(FS_11))
-            .color(t.muted),
-    );
-    ui.add_space(SP_4);
+            let title = if vol.fs_name.is_empty() {
+                vol.display_name.to_uppercase()
+            } else {
+                format!(
+                    "{} · {}",
+                    vol.display_name.to_uppercase(),
+                    vol.fs_name.to_uppercase()
+                )
+            };
 
-    let (bar_rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
-    ui.painter()
-        .rect_filled(bar_rect, Rounding::same(3.0), t.track_bg);
-    if used_frac > 0.0 {
-        let fill_w = (bar_rect.width() * used_frac)
-            .max(4.0)
-            .min(bar_rect.width());
-        let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
-        ui.painter()
-            .rect_filled(fill_rect, Rounding::same(3.0), bar_color);
-    }
+            ui.allocate_ui_with_layout(
+                Vec2::new(avail_w, 14.0),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .font(Theme::ui_semibold(FS_11))
+                                .color(t.muted),
+                        )
+                        .truncate(true),
+                    );
+                },
+            );
+            ui.add_space(6.0);
 
-    ui.add_space(SP_4);
-    ui.label(
-        RichText::new(format!(
-            "{} free of {}",
-            format_bytes(vol.free_bytes),
-            format_bytes(vol.total_bytes)
-        ))
-        .font(Theme::mono(FS_11))
-        .color(t.muted),
+            let (bar_rect, bar_resp) =
+                ui.allocate_exact_size(Vec2::new(avail_w, 6.0), Sense::hover());
+            ui.painter()
+                .rect_filled(bar_rect, Rounding::same(3.0), t.track_bg);
+            if used_frac > 0.0 {
+                let fill_w = (bar_rect.width() * used_frac)
+                    .max(4.0)
+                    .min(bar_rect.width());
+                let fill_rect =
+                    Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+                ui.painter()
+                    .rect_filled(fill_rect, Rounding::same(3.0), bar_color);
+            }
+
+            ui.add_space(6.0);
+            let compact_long = format!(
+                "{} free of {}",
+                format_bytes_compact(vol.free_bytes),
+                format_bytes_compact(vol.total_bytes)
+            );
+            let compact_w = ui
+                .painter()
+                .layout_no_wrap(compact_long.clone(), Theme::mono(FS_11), t.muted)
+                .size()
+                .x;
+            let compact_summary = if compact_w <= avail_w {
+                compact_long
+            } else {
+                format!(
+                    "{} / {}",
+                    format_bytes_compact(vol.free_bytes),
+                    format_bytes_compact(vol.total_bytes)
+                )
+            };
+            let exact_tooltip = format!(
+                "{} free\nof {} total",
+                format_bytes_tooltip(vol.free_bytes),
+                format_bytes_tooltip(vol.total_bytes)
+            );
+            let mut lbl_resp_opt = None;
+            ui.allocate_ui_with_layout(
+                Vec2::new(avail_w, 14.0),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    lbl_resp_opt = Some(
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(compact_summary)
+                                    .font(Theme::mono(FS_11))
+                                    .color(t.muted),
+                            )
+                            .truncate(true),
+                        ),
+                    );
+                },
+            );
+            bar_resp.on_hover_text(exact_tooltip.clone());
+            if let Some(lbl_resp) = lbl_resp_opt {
+                lbl_resp.on_hover_text(exact_tooltip);
+            }
+        },
     );
 }
 
@@ -237,6 +493,7 @@ pub fn archive_map(
     is_completed: bool,
 ) {
     card_frame(t).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         let wide = ui.available_width() >= 540.0;
         if wide {
             ui.horizontal(|ui| {
@@ -262,12 +519,18 @@ pub fn archive_map(
         }
         ui.add_space(SP_12);
 
-        let gap = 3.0_f32;
-        let avail_w = ui.available_width().max(240.0);
+        let avail_w = ui.available_width().max(160.0);
+        let gap = if avail_w >= 460.0 {
+            3.0_f32
+        } else if avail_w >= 300.0 {
+            2.0_f32
+        } else {
+            1.0_f32
+        };
         let cell_w = ((avail_w - gap * (MAP_COLS as f32 - 1.0)) / MAP_COLS as f32)
             .floor()
-            .max(4.0);
-        let cell_h = (cell_w * 0.92).clamp(12.0, 22.0);
+            .max(2.0);
+        let cell_h = (cell_w * 0.92).clamp(10.0, 22.0);
         let grid_w = cell_w * MAP_COLS as f32 + gap * (MAP_COLS as f32 - 1.0);
         let grid_h = cell_h * MAP_ROWS as f32 + gap * (MAP_ROWS as f32 - 1.0);
 
@@ -357,8 +620,8 @@ pub fn archive_map(
                 ui.label(
                     RichText::new(format!(
                         "{} – {} (0x{:X} – 0x{:X})",
-                        format_bytes(s),
-                        format_bytes(e),
+                        format_bytes_compact(s),
+                        format_bytes_compact(e),
                         s,
                         e,
                     ))
@@ -376,37 +639,67 @@ pub fn archive_map(
 }
 
 fn render_map_legend(ui: &mut egui::Ui, t: &Theme, reclaim_enabled: bool, is_paused: bool) {
-    legend_item(ui, t, "Archive metadata (kept)", t.amber, true);
-    ui.add_space(SP_12);
-    legend_item(ui, t, "Unread", t.unread, true);
-    ui.add_space(SP_12);
-    if is_paused {
-        legend_item(ui, t, "Paused at", t.amber, true);
+    ui.spacing_mut().item_spacing = Vec2::new(SP_12, SP_4);
+    let active_label = if is_paused {
+        "Paused at"
     } else {
-        legend_item(ui, t, "Decompressing", t.blue, true);
-    }
-    ui.add_space(SP_12);
-    if reclaim_enabled {
-        legend_item(ui, t, "Reclaimed", t.reclaimed_outline, false);
+        "Decompressing"
+    };
+    let active_color = if is_paused { t.amber } else { t.blue };
+    let done_label = if reclaim_enabled {
+        "Reclaimed"
     } else {
-        legend_item(ui, t, "Read (kept)", t.reclaimed_outline, false);
+        "Read (kept)"
+    };
+    // Always keep consistent left-to-right swatch → label order.
+    let items = [
+        (done_label, t.reclaimed_outline, false),
+        (active_label, active_color, true),
+        ("Unread", t.unread, true),
+        ("Archive metadata (kept)", t.amber, true),
+    ];
+    if ui.layout().main_dir() == egui::Direction::RightToLeft {
+        for (lbl, col, filled) in items.iter().rev() {
+            legend_item(ui, t, lbl, *col, *filled);
+        }
+    } else {
+        for (lbl, col, filled) in items {
+            legend_item(ui, t, lbl, col, filled);
+        }
     }
 }
 
 fn legend_item(ui: &mut egui::Ui, t: &Theme, label: &str, color: Color32, filled: bool) {
+    let is_rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = SP_4;
-        ui.label(
-            RichText::new(label)
-                .font(Theme::ui_font(FS_11))
-                .color(t.muted),
-        );
-        let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-        if filled {
-            ui.painter().rect_filled(r, Rounding::same(2.0), color);
+        if is_rtl {
+            // In RTL horizontal layout, emit label first so swatch renders on its LEFT.
+            ui.label(
+                RichText::new(label)
+                    .font(Theme::ui_font(FS_11))
+                    .color(t.muted),
+            );
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            if filled {
+                ui.painter().rect_filled(r, Rounding::same(2.0), color);
+            } else {
+                ui.painter()
+                    .rect_stroke(r, Rounding::same(2.0), Stroke::new(1.3_f32, color));
+            }
         } else {
-            ui.painter()
-                .rect_stroke(r, Rounding::same(2.0), Stroke::new(1.3_f32, color));
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            if filled {
+                ui.painter().rect_filled(r, Rounding::same(2.0), color);
+            } else {
+                ui.painter()
+                    .rect_stroke(r, Rounding::same(2.0), Stroke::new(1.3_f32, color));
+            }
+            ui.label(
+                RichText::new(label)
+                    .font(Theme::ui_font(FS_11))
+                    .color(t.muted),
+            );
         }
     });
 }
@@ -472,6 +765,7 @@ pub fn free_space_chart(
     safety_floor_bytes: Option<u64>,
 ) {
     card_frame(t).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.label(
             RichText::new(format!(
                 "FREE SPACE ON {} · LAST 10 MIN",
@@ -522,25 +816,51 @@ pub fn free_space_chart(
         let y_max = max_v as f64 + span * 0.15;
         let y_span = (y_max - y_min).max(1.0);
 
-        let y_label_w = 72.0_f32;
+        // Y-axis max / min labels (increase precision if compact labels collide on tiny deltas)
+        let mut y_max_lbl = format_bytes_compact(y_max as u64);
+        let mut y_min_lbl = format_bytes_compact(y_min as u64);
+        let mut needs_wide_axis = false;
+        if y_max_lbl == y_min_lbl {
+            let gb = 1024.0 * 1024.0 * 1024.0;
+            let mb = 1024.0 * 1024.0;
+            if y_max >= gb {
+                for prec in [3usize, 4, 5] {
+                    y_max_lbl = format!("{:.*} GB", prec, y_max / gb);
+                    y_min_lbl = format!("{:.*} GB", prec, y_min / gb);
+                    if y_max_lbl != y_min_lbl {
+                        needs_wide_axis = prec >= 4;
+                        break;
+                    }
+                }
+            } else if y_max >= mb {
+                for prec in [2usize, 3, 4] {
+                    y_max_lbl = format!("{:.*} MB", prec, y_max / mb);
+                    y_min_lbl = format!("{:.*} MB", prec, y_min / mb);
+                    if y_max_lbl != y_min_lbl {
+                        needs_wide_axis = prec >= 3;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let y_label_w = if needs_wide_axis { 88.0_f32 } else { 72.0_f32 };
         let chart_h = 84.0_f32;
-        let total_w = ui.available_width().max(240.0);
+        let total_w = ui.available_width().max(200.0);
         let (outer, resp) = ui.allocate_exact_size(Vec2::new(total_w, chart_h), Sense::hover());
         let rect = Rect::from_min_max(Pos2::new(outer.left() + y_label_w, outer.top()), outer.max);
         let painter = ui.painter();
-
-        // Y-axis max / min labels
         painter.text(
             Pos2::new(outer.left(), rect.top() + 2.0),
             egui::Align2::LEFT_TOP,
-            format_bytes(y_max as u64),
+            y_max_lbl,
             Theme::mono(FS_11),
             t.muted,
         );
         painter.text(
             Pos2::new(outer.left(), rect.bottom() - 2.0),
             egui::Align2::LEFT_BOTTOM,
-            format_bytes(y_min as u64),
+            y_min_lbl,
             Theme::mono(FS_11),
             t.muted,
         );
@@ -619,7 +939,7 @@ pub fn free_space_chart(
                         egui::Id::new("free_chart_tip"),
                         |ui| {
                             ui.label(
-                                RichText::new(format!("{} free", format_bytes(val)))
+                                RichText::new(format!("{} free", format_bytes_tooltip(val)))
                                     .font(Theme::mono_medium(FS_12))
                                     .color(t.text),
                             );
@@ -634,9 +954,12 @@ pub fn free_space_chart(
                             );
                             if floor > 0 {
                                 ui.label(
-                                    RichText::new(format!("Safety floor: {}", format_bytes(floor)))
-                                        .font(Theme::mono(FS_11))
-                                        .color(t.amber),
+                                    RichText::new(format!(
+                                        "Safety floor: {}",
+                                        format_bytes_compact(floor)
+                                    ))
+                                    .font(Theme::mono(FS_11))
+                                    .color(t.amber),
                                 );
                             }
                         },
@@ -646,36 +969,69 @@ pub fn free_space_chart(
         }
 
         ui.add_space(SP_4);
-        ui.horizontal(|ui| {
-            let floor_note = match safety_floor_bytes {
-                Some(f) if include_floor => {
-                    format!("Dashed line: {} safety floor", format_bytes(f))
-                }
-                Some(f) => format!("Safety floor: {} (below chart range)", format_bytes(f)),
-                None => "No safety floor configured".to_string(),
-            };
-            ui.label(
-                RichText::new(floor_note)
-                    .font(Theme::ui_font(FS_11))
-                    .color(t.amber),
-            );
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let start_lbl = if t_end - t_start >= 60.0 {
-                    format!("-{:.0}m  ·  now", (t_end - t_start) / 60.0)
-                } else {
-                    format!("-{:.0}s  ·  now", (t_end - t_start).max(0.0))
-                };
-                ui.label(
-                    RichText::new(start_lbl)
-                        .font(Theme::mono(FS_11))
-                        .color(t.muted),
-                );
+        let floor_note = match safety_floor_bytes {
+            Some(f) if include_floor => {
+                format!("Dashed line: {} safety floor", format_bytes_compact(f))
+            }
+            Some(f) => format!(
+                "Safety floor: {} (below chart range)",
+                format_bytes_compact(f)
+            ),
+            None => "No safety floor configured".to_string(),
+        };
+        let start_lbl = if t_end - t_start >= 60.0 {
+            format!("-{:.0}m  ·  now", (t_end - t_start) / 60.0)
+        } else {
+            format!("-{:.0}s  ·  now", (t_end - t_start).max(0.0))
+        };
+        if ui.available_width() >= 380.0 {
+            let right_w = ui
+                .painter()
+                .layout_no_wrap(start_lbl.clone(), Theme::mono(FS_11), t.muted)
+                .size()
+                .x
+                + SP_12;
+            let left_w = (ui.available_width() - right_w).max(80.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui(Vec2::new(left_w, 16.0), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&floor_note)
+                                .font(Theme::ui_font(FS_11))
+                                .color(t.amber),
+                        )
+                        .truncate(true),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(&start_lbl)
+                            .font(Theme::mono(FS_11))
+                            .color(t.muted),
+                    );
+                });
             });
-        });
+        } else {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&floor_note)
+                        .font(Theme::ui_font(FS_11))
+                        .color(t.amber),
+                )
+                .wrap(true),
+            );
+            ui.label(
+                RichText::new(&start_lbl)
+                    .font(Theme::mono(FS_11))
+                    .color(t.muted),
+            );
+        }
     });
 }
 
 /// Clickable breadcrumb path bar pinned at the bottom (30px height).
+/// Reserves space for `meta_right` first and elides leading breadcrumb segments
+/// into `…` when narrow so text never collides or clips awkwardly.
 pub fn path_bar<T: Clone>(
     ui: &mut egui::Ui,
     t: &Theme,
@@ -683,46 +1039,158 @@ pub fn path_bar<T: Clone>(
     meta_right: &str,
 ) -> Option<T> {
     let mut clicked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = SP_4;
-        for (i, (label, target)) in crumbs.iter().enumerate() {
-            if i > 0 {
-                ui.label(
-                    RichText::new("›")
-                        .font(Theme::ui_font(FS_12))
-                        .color(t.muted),
-                );
-            }
-            let is_last = i + 1 == crumbs.len();
-            let text_color = if is_last { t.text } else { t.muted };
-            let btn = ui.add(
-                egui::Button::new(
-                    RichText::new(label)
-                        .font(Theme::mono(FS_11))
-                        .color(text_color),
-                )
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE)
-                .rounding(Rounding::same(RADIUS_BTN)),
-            );
-            if btn.hovered() {
-                ui.painter()
-                    .rect_filled(btn.rect, Rounding::same(RADIUS_BTN), t.hover_bg);
-            }
-            if btn.has_focus() {
-                icons::paint_focus_ring(ui.painter(), btn.rect, RADIUS_BTN, t.blue);
-            }
-            if btn.clicked() {
-                clicked = Some(target.clone());
+    let bar_rect = ui.max_rect();
+    ui.set_clip_rect(bar_rect.intersect(ui.clip_rect()));
+
+    let meta_galley =
+        ui.painter()
+            .layout_no_wrap(meta_right.to_string(), Theme::mono(FS_11), t.muted);
+    let meta_w = if meta_right.is_empty() {
+        0.0
+    } else {
+        meta_galley.size().x + SP_16
+    };
+    let crumbs_max_w = (ui.available_width() - meta_w).max(60.0);
+
+    // Compute how many leading crumbs must be elided to fit cleanly inside crumbs_max_w.
+    let font = Theme::mono(FS_11);
+    let sep_w = ui
+        .painter()
+        .layout_no_wrap("›".to_string(), Theme::ui_font(FS_12), t.muted)
+        .size()
+        .x;
+    let ellipsis_w = ui
+        .painter()
+        .layout_no_wrap("…".to_string(), font.clone(), t.muted)
+        .size()
+        .x;
+    let crumb_widths: Vec<f32> = crumbs
+        .iter()
+        .map(|(lbl, _)| {
+            ui.painter()
+                .layout_no_wrap(lbl.clone(), font.clone(), t.text)
+                .size()
+                .x
+                + SP_8
+        })
+        .collect();
+
+    let mut start_idx = 0usize;
+    let total_all: f32 = crumb_widths.iter().sum::<f32>()
+        + if crumbs.len() > 1 {
+            (crumbs.len() - 1) as f32 * (sep_w + SP_4 * 2.0)
+        } else {
+            0.0
+        };
+    if total_all > crumbs_max_w && crumbs.len() > 1 {
+        let mut used = ellipsis_w + SP_8 + sep_w + SP_4;
+        let mut keep_from = crumbs.len();
+        for i in (0..crumbs.len()).rev() {
+            let need = crumb_widths[i]
+                + if keep_from < crumbs.len() {
+                    sep_w + SP_4 * 2.0
+                } else {
+                    0.0
+                };
+            if used + need <= crumbs_max_w || keep_from == crumbs.len() {
+                used += need;
+                keep_from = i;
+            } else {
+                break;
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(meta_right)
-                    .font(Theme::mono(FS_11))
-                    .color(t.muted),
-            );
-        });
+        start_idx = keep_from;
+    }
+
+    ui.horizontal(|ui| {
+        ui.set_height(bar_rect.height());
+        ui.spacing_mut().item_spacing.x = SP_4;
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(crumbs_max_w, bar_rect.height()),
+            egui::Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                ui.spacing_mut().item_spacing.x = SP_4;
+
+                if start_idx > 0 {
+                    let full_prefix: String = crumbs[..start_idx]
+                        .iter()
+                        .map(|(l, _)| l.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" › ");
+                    ui.label(RichText::new("…").font(Theme::mono(FS_11)).color(t.muted))
+                        .on_hover_text(full_prefix);
+                    ui.label(
+                        RichText::new("›")
+                            .font(Theme::ui_font(FS_12))
+                            .color(t.muted),
+                    );
+                }
+
+                for (i, (label, target)) in crumbs.iter().enumerate().skip(start_idx) {
+                    if i > start_idx {
+                        ui.label(
+                            RichText::new("›")
+                                .font(Theme::ui_font(FS_12))
+                                .color(t.muted),
+                        );
+                    }
+                    let is_last = i + 1 == crumbs.len();
+                    let text_color = if is_last { t.text } else { t.muted };
+                    let rem_w = ui.available_width().max(24.0);
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(label.clone(), font.clone(), text_color);
+                    let desired_w = (galley.size().x + SP_8).min(rem_w);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(desired_w, 22.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, Rounding::same(6.0), t.hover_bg);
+                    }
+                    if resp.has_focus() {
+                        icons::paint_focus_ring(ui.painter(), rect, 6.0, t.blue);
+                    }
+                    let text_rect = rect.shrink2(Vec2::new(SP_4, 0.0));
+                    let truncated = if galley.size().x + SP_8 > rem_w {
+                        let max_chars = ((text_rect.width() / 6.7).floor() as usize).max(6);
+                        crate::gui::views_browser::truncate_middle(label, max_chars)
+                    } else {
+                        label.clone()
+                    };
+                    ui.painter().with_clip_rect(text_rect).text(
+                        egui::pos2(text_rect.left(), text_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &truncated,
+                        font.clone(),
+                        text_color,
+                    );
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let resp = if galley.size().x + SP_8 > rem_w {
+                        resp.on_hover_text(label)
+                    } else {
+                        resp
+                    };
+                    if resp.clicked() {
+                        clicked = Some(target.clone());
+                    }
+                }
+            },
+        );
+
+        if !meta_right.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(meta_right)
+                            .font(Theme::mono(FS_11))
+                            .color(t.muted),
+                    )
+                    .truncate(true),
+                );
+            });
+        }
     });
     clicked
 }

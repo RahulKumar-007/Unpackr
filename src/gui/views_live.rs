@@ -1,11 +1,10 @@
-use eframe::egui::{
-    self, Align, Layout, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, Vec2,
-};
+use eframe::egui::{self, Align, Layout, Rect, RichText, Rounding, ScrollArea, Sense, Vec2};
 use std::collections::VecDeque;
 
-use crate::cli::inspect::format_bytes;
 use crate::extraction::{ExtractionProgress, ExtractionSummary};
-use crate::gui::theme::{Theme, FS_12, FS_56, RADIUS_BTN, SP_12, SP_16, SP_4, SP_8};
+use crate::gui::theme::{
+    format_bytes_compact, format_bytes_tooltip, Theme, FS_12, FS_56, SP_12, SP_16, SP_4, SP_8,
+};
 use crate::gui::widgets;
 
 pub struct LiveAction {
@@ -76,7 +75,7 @@ pub fn render_live_view(
         let line = if is_completed {
             if let Some(s) = summary {
                 format!(
-                    "Completed {} files in {:.1}s  ·  {:.0} MiB/s average",
+                    "Completed {} files in {:.1}s  ·  {:.0} MiB/s avg",
                     s.extracted_files, s.elapsed_secs, s.throughput_mb_per_sec
                 )
             } else {
@@ -123,7 +122,7 @@ pub fn render_live_view(
         )
     } else if let Some(s) = summary {
         let status = format!(
-            "Completed {} files in {:.1}s  ·  {:.0} MiB/s average",
+            "Completed {} files in {:.1}s  ·  {:.0} MiB/s avg",
             s.extracted_files, s.elapsed_secs, s.throughput_mb_per_sec
         );
         (
@@ -163,82 +162,76 @@ pub fn render_live_view(
         .id_source("live_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Row 1: status line + Pause / Stop safely directly ABOVE the live progress
-            ui.horizontal(|ui| {
+            // Row 1: status line + Pause / Stop safely directly ABOVE the live progress.
+            // Reserve button width FIRST so status_line truncates cleanly and NEVER overlaps buttons.
+            let btn_reserve = if is_running {
+                220.0
+            } else if summary.is_some() {
+                252.0
+            } else {
+                128.0
+            };
+            let row_w = ui.available_width();
+            if row_w >= btn_reserve + 160.0 {
+                let status_w = (row_w - btn_reserve).max(120.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(status_w, 34.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&status_line)
+                                        .font(Theme::mono(FS_12))
+                                        .color(if is_stopping || is_paused {
+                                            t.amber
+                                        } else {
+                                            t.muted
+                                        }),
+                                )
+                                .truncate(true),
+                            )
+                            .on_hover_text(&status_line);
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        render_live_action_buttons(
+                            ui,
+                            t,
+                            is_running,
+                            is_paused,
+                            is_stopping,
+                            summary.is_some(),
+                            &mut act,
+                        );
+                    });
+                });
+            } else {
                 ui.add(
                     egui::Label::new(
                         RichText::new(&status_line)
                             .font(Theme::mono(FS_12))
-                            .color(if is_stopping || is_paused { t.amber } else { t.muted }),
+                            .color(if is_stopping || is_paused {
+                                t.amber
+                            } else {
+                                t.muted
+                            }),
                     )
-                    .truncate(true),
+                    .wrap(true),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if is_running {
-                        let stop_label = if is_stopping { "Stopping…" } else { "Stop safely" };
-                        let stop_btn = egui::Button::new(
-                            RichText::new(stop_label)
-                                .font(Theme::ui_semibold(FS_12))
-                                .color(if is_stopping { t.amber } else { t.text }),
-                        )
-                        .fill(t.raised)
-                        .stroke(Stroke::new(1.0_f32, if is_stopping { t.amber } else { t.line }))
-                        .rounding(Rounding::same(RADIUS_BTN))
-                        .min_size(Vec2::new(104.0, 34.0));
-                        if ui.add_enabled(!is_stopping, stop_btn).clicked() {
-                            act.stop_safely = true;
-                        }
-
-                        ui.add_space(SP_8);
-
-                        let pause_label = if is_paused { "Resume" } else { "Pause" };
-                        let pause_btn = egui::Button::new(
-                            RichText::new(pause_label)
-                                .font(Theme::ui_semibold(FS_12))
-                                .color(t.text),
-                        )
-                        .fill(t.raised)
-                        .stroke(Stroke::new(1.0_f32, if is_paused { t.blue } else { t.line }))
-                        .rounding(Rounding::same(RADIUS_BTN))
-                        .min_size(Vec2::new(82.0, 34.0));
-                        if ui.add_enabled(!is_stopping, pause_btn).clicked() {
-                            act.toggle_pause = true;
-                        }
-                    } else {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Back to plan").font(Theme::ui_semibold(FS_12)).color(t.text))
-                                    .fill(t.raised)
-                                    .stroke(Stroke::new(1.0_f32, t.line))
-                                    .rounding(Rounding::same(RADIUS_BTN))
-                                    .min_size(Vec2::new(104.0, 34.0)),
-                            )
-                            .clicked()
-                        {
-                            act.back_to_plan = true;
-                        }
-                        if summary.is_some() {
-                            ui.add_space(SP_8);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Open output")
-                                            .font(Theme::ui_semibold(FS_12))
-                                            .color(t.on_green),
-                                    )
-                                    .fill(t.green)
-                                    .stroke(Stroke::NONE)
-                                    .rounding(Rounding::same(RADIUS_BTN))
-                                    .min_size(Vec2::new(112.0, 34.0)),
-                                )
-                                .clicked()
-                            {
-                                act.open_output_folder = true;
-                            }
-                        }
-                    }
+                ui.add_space(SP_8);
+                ui.horizontal(|ui| {
+                    render_live_action_buttons(
+                        ui,
+                        t,
+                        is_running,
+                        is_paused,
+                        is_stopping,
+                        summary.is_some(),
+                        &mut act,
+                    );
                 });
-            });
+            }
 
             ui.add_space(SP_12);
 
@@ -275,32 +268,111 @@ pub fn render_live_view(
                     ui.label(
                         RichText::new(format!(
                             "{} of {} written",
-                            format_bytes(written),
-                            format_bytes(total)
+                            format_bytes_compact(written),
+                            format_bytes_compact(total)
                         ))
                         .font(Theme::mono(FS_12))
                         .color(t.muted),
-                    );
+                    )
+                    .on_hover_text(format!(
+                        "{} of {}",
+                        format_bytes_tooltip(written),
+                        format_bytes_tooltip(total)
+                    ));
                 });
             });
 
             ui.add_space(SP_16);
 
-            // Row 3: 4 stat cards (Reclaimed, Free now, RAM, Integrity failures)
-            let ram_str = rss_bytes.map(format_bytes).unwrap_or_else(|| "—".to_string());
-            let free_str = free_now.map(format_bytes).unwrap_or_else(|| "—".to_string());
+            // Row 3: 4 stat cards (Reclaimed, Free now, RAM, Integrity failures), 2x2 when narrow
+            let ram_str = rss_bytes
+                .map(format_bytes_compact)
+                .unwrap_or_else(|| "—".to_string());
+            let ram_tip = rss_bytes.map(format_bytes_tooltip);
+            let free_str = free_now
+                .map(format_bytes_compact)
+                .unwrap_or_else(|| "—".to_string());
+            let free_tip = free_now.map(format_bytes_tooltip);
+            let rec_str = format_bytes_compact(reclaimed);
+            let rec_tip = format_bytes_tooltip(reclaimed);
             let crc_color = if crc_fails == 0 { t.text } else { t.red };
             let free_color = match (free_now, safety_floor_bytes) {
                 (Some(f), Some(floor)) if f <= floor.saturating_mul(2) => t.amber,
                 _ => t.text,
             };
 
-            ui.columns(4, |cols| {
-                widgets::stat_card(&mut cols[0], t, "Reclaimed", &format_bytes(reclaimed), t.green);
-                widgets::stat_card(&mut cols[1], t, "Free now", &free_str, free_color);
-                widgets::stat_card(&mut cols[2], t, "RAM", &ram_str, t.text);
-                widgets::stat_card(&mut cols[3], t, "Integrity failures", &crc_fails.to_string(), crc_color);
-            });
+            if ui.available_width() >= 600.0 {
+                ui.columns(4, |cols| {
+                    widgets::stat_card_with_tooltip(
+                        &mut cols[0],
+                        t,
+                        "Reclaimed",
+                        &rec_str,
+                        Some(&rec_tip),
+                        t.green,
+                    );
+                    widgets::stat_card_with_tooltip(
+                        &mut cols[1],
+                        t,
+                        "Free now",
+                        &free_str,
+                        free_tip.as_deref(),
+                        free_color,
+                    );
+                    widgets::stat_card_with_tooltip(
+                        &mut cols[2],
+                        t,
+                        "RAM",
+                        &ram_str,
+                        ram_tip.as_deref(),
+                        t.text,
+                    );
+                    widgets::stat_card(
+                        &mut cols[3],
+                        t,
+                        "Integrity failures",
+                        &crc_fails.to_string(),
+                        crc_color,
+                    );
+                });
+            } else {
+                ui.columns(2, |cols| {
+                    widgets::stat_card_with_tooltip(
+                        &mut cols[0],
+                        t,
+                        "Reclaimed",
+                        &rec_str,
+                        Some(&rec_tip),
+                        t.green,
+                    );
+                    widgets::stat_card_with_tooltip(
+                        &mut cols[1],
+                        t,
+                        "Free now",
+                        &free_str,
+                        free_tip.as_deref(),
+                        free_color,
+                    );
+                });
+                ui.add_space(SP_8);
+                ui.columns(2, |cols| {
+                    widgets::stat_card_with_tooltip(
+                        &mut cols[0],
+                        t,
+                        "RAM",
+                        &ram_str,
+                        ram_tip.as_deref(),
+                        t.text,
+                    );
+                    widgets::stat_card(
+                        &mut cols[1],
+                        t,
+                        "Integrity failures",
+                        &crc_fails.to_string(),
+                        crc_color,
+                    );
+                });
+            }
 
             ui.add_space(SP_16);
 
@@ -354,27 +426,69 @@ pub fn render_live_view(
                         };
                         ui.add_space(SP_12);
                         widgets::card_frame(t).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(msg).font(Theme::ui_font(FS_12)).color(t.muted));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(btn_text)
-                                                    .font(Theme::ui_semibold(FS_12))
-                                                    .color(t.amber),
-                                            )
-                                            .fill(t.amber_bg)
-                                            .stroke(Stroke::new(1.0_f32, t.amber))
-                                            .rounding(Rounding::same(RADIUS_BTN))
-                                            .min_size(Vec2::new(164.0, 32.0)),
+                            let avail = ui.available_width();
+                            ui.set_min_width(avail);
+                            if avail >= 540.0 {
+                                let msg_w = (avail - 188.0).max(160.0);
+                                ui.horizontal(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(msg_w, 34.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&msg)
+                                                        .font(Theme::ui_font(FS_12))
+                                                        .color(t.muted),
+                                                )
+                                                .wrap(true),
+                                            );
+                                        },
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if widgets::accent_button(
+                                            ui,
+                                            t,
+                                            &btn_text,
+                                            FS_12,
+                                            t.amber_bg,
+                                            t.amber,
+                                            Some(t.amber),
+                                            Vec2::new(164.0, 32.0),
+                                            true,
                                         )
                                         .clicked()
-                                    {
-                                        act.request_delete_skeleton = true;
-                                    }
+                                        {
+                                            act.request_delete_skeleton = true;
+                                        }
+                                    });
                                 });
-                            });
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&msg)
+                                            .font(Theme::ui_font(FS_12))
+                                            .color(t.muted),
+                                    )
+                                    .wrap(true),
+                                );
+                                ui.add_space(SP_8);
+                                if widgets::accent_button(
+                                    ui,
+                                    t,
+                                    &btn_text,
+                                    FS_12,
+                                    t.amber_bg,
+                                    t.amber,
+                                    Some(t.amber),
+                                    Vec2::new(164.0, 32.0),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    act.request_delete_skeleton = true;
+                                }
+                            }
                         });
                     }
                     if let Some(ref hint) = s.diagnostic_hint {
@@ -387,6 +501,83 @@ pub fn render_live_view(
         });
 
     act
+}
+
+fn render_live_action_buttons(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    is_running: bool,
+    is_paused: bool,
+    is_stopping: bool,
+    has_summary: bool,
+    act: &mut LiveAction,
+) {
+    if is_running {
+        let stop_label = if is_stopping {
+            "Stopping…"
+        } else {
+            "Stop safely"
+        };
+        let stop_stroke = if is_stopping { t.amber } else { t.line };
+        let stop_fg = if is_stopping { t.amber } else { t.text };
+        if widgets::accent_button(
+            ui,
+            t,
+            stop_label,
+            FS_12,
+            t.raised,
+            stop_fg,
+            Some(stop_stroke),
+            Vec2::new(104.0, 34.0),
+            !is_stopping,
+        )
+        .clicked()
+        {
+            act.stop_safely = true;
+        }
+
+        ui.add_space(SP_8);
+
+        let pause_label = if is_paused { "Resume" } else { "Pause" };
+        let pause_stroke = if is_paused { t.blue } else { t.line };
+        if widgets::accent_button(
+            ui,
+            t,
+            pause_label,
+            FS_12,
+            t.raised,
+            t.text,
+            Some(pause_stroke),
+            Vec2::new(82.0, 34.0),
+            !is_stopping,
+        )
+        .clicked()
+        {
+            act.toggle_pause = true;
+        }
+    } else {
+        if widgets::compact_button(ui, t, "Back to plan", Vec2::new(104.0, 34.0), true).clicked() {
+            act.back_to_plan = true;
+        }
+        if has_summary {
+            ui.add_space(SP_8);
+            if widgets::accent_button(
+                ui,
+                t,
+                "Open output",
+                FS_12,
+                t.green,
+                t.on_green,
+                None,
+                Vec2::new(112.0, 34.0),
+                true,
+            )
+            .clicked()
+            {
+                act.open_output_folder = true;
+            }
+        }
+    }
 }
 
 fn format_eta(secs: f64) -> String {

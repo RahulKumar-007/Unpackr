@@ -1,12 +1,13 @@
-use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, Rounding, Stroke, Vec2};
+use eframe::egui::{
+    self, Align, CursorIcon, Frame, Layout, Margin, RichText, Rounding, Sense, Stroke, Vec2,
+};
 use std::path::PathBuf;
 
 use crate::cli::bench::BenchmarkReport;
-use crate::cli::inspect::format_bytes;
 use crate::extraction::EntryOrder;
 use crate::gui::theme::{
-    Theme, ThemeMode, FS_11, FS_12, FS_14, FS_22, RADIUS_BTN, RADIUS_CARD, RADIUS_CARD_LG, SP_12,
-    SP_16, SP_4, SP_8,
+    format_bytes_compact, format_display_path, Theme, ThemeMode, FS_11, FS_12, FS_14, FS_22,
+    RADIUS_BTN, RADIUS_CARD, RADIUS_CARD_LG, SP_12, SP_16, SP_4, SP_8,
 };
 use crate::gui::widgets;
 use crate::state::manifest::ExtractionManifest;
@@ -44,18 +45,29 @@ pub fn render_queue_view(
     };
     let is_busy = active_task_label.is_some();
 
+    let header_w = ui.available_width();
+    let title_max_w = (header_w - 104.0).max(120.0);
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Queue & Resumable Jobs")
-                .font(Theme::ui_semibold(FS_22))
-                .color(t.text),
+        ui.allocate_ui_with_layout(
+            Vec2::new(title_max_w, 32.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Queue & Resumable Jobs")
+                            .font(Theme::ui_semibold(FS_22))
+                            .color(t.text),
+                    )
+                    .truncate(true),
+                );
+                if let Some(lbl) = active_task_label {
+                    ui.add_space(SP_8);
+                    ui.label(RichText::new(lbl).font(Theme::mono(FS_11)).color(t.blue));
+                }
+            },
         );
-        if let Some(lbl) = active_task_label {
-            ui.add_space(SP_8);
-            ui.label(RichText::new(lbl).font(Theme::mono(FS_11)).color(t.blue));
-        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::secondary_button(ui, t, "Refresh", Vec2::new(88.0, 32.0)).clicked() {
+            if widgets::compact_button(ui, t, "Refresh", Vec2::new(88.0, 32.0), true).clicked() {
                 act.refresh_jobs = true;
             }
         });
@@ -73,16 +85,20 @@ pub fn render_queue_view(
 
     if active_jobs.is_empty() {
         widgets::card_frame(t).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(
                 RichText::new("No incomplete or queued extraction jobs found.")
                     .font(Theme::ui_font(FS_14))
                     .color(t.text),
             );
             ui.add_space(SP_4);
-            ui.label(
-                RichText::new("Any paused, stopped, or interrupted extraction with a .unpackr/manifest.json appears here for atomic resume.")
-                    .font(Theme::ui_font(FS_12))
-                    .color(t.muted),
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Any paused, stopped, or interrupted extraction with a .unpackr/manifest.json appears here for atomic resume.")
+                        .font(Theme::ui_font(FS_12))
+                        .color(t.muted),
+                )
+                .wrap(true),
             );
         });
         return act;
@@ -109,137 +125,99 @@ pub fn render_queue_view(
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| m.archive.path.display().to_string());
             widgets::card_frame(t).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
+                let draw_job_actions = |ui: &mut egui::Ui, act: &mut LibraryAction| {
+                    if widgets::accent_button(
+                        ui,
+                        t,
+                        "Resume",
+                        FS_12,
+                        t.green,
+                        t.on_green,
+                        None,
+                        Vec2::new(84.0, 30.0),
+                        !is_busy,
+                    )
+                    .clicked()
+                    {
+                        act.resume_job = Some((
+                            job.manifest_path.display().to_string(),
+                            was_reclaimed || was_stream,
+                            was_stream,
+                        ));
+                    }
+                    ui.add_space(SP_8);
+                    if widgets::compact_button(ui, t, "Verify", Vec2::new(72.0, 30.0), !is_busy)
+                        .clicked()
+                    {
+                        act.verify_job = Some((job.manifest_path.clone(), m.job_id.clone()));
+                    }
+                    ui.add_space(SP_8);
+                    if widgets::compact_button(ui, t, "Folder", Vec2::new(68.0, 30.0), true)
+                        .clicked()
+                    {
+                        act.open_folder = Some(m.destination.clone());
+                    }
+                };
+
+                let dest_display = format_display_path(&m.destination);
+                let wide = ui.available_width() >= 600.0;
+                if wide {
+                    let info_w = (ui.available_width() - 252.0).max(160.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(info_w);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&arch_name)
+                                            .font(Theme::ui_semibold(FS_14))
+                                            .color(t.text),
+                                    )
+                                    .truncate(true),
+                                );
+                                ui.add_space(SP_4);
+                                render_job_badges(ui, t, m, mode_badge);
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{}  ·  {}", dest_display, m.job_id))
+                                        .font(Theme::mono(FS_11))
+                                        .color(t.muted),
+                                )
+                                .truncate(true),
+                            )
+                            .on_hover_text(&dest_display);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            draw_job_actions(ui, &mut act);
+                        });
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::Label::new(
                                 RichText::new(&arch_name)
                                     .font(Theme::ui_semibold(FS_14))
                                     .color(t.text),
-                            );
-                            ui.add_space(SP_8);
-                            Frame::none()
-                                .fill(t.blue.gamma_multiply(0.14))
-                                .stroke(Stroke::new(1.0_f32, t.blue))
-                                .rounding(Rounding::same(RADIUS_BTN))
-                                .inner_margin(Margin::symmetric(SP_8, 2.0))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(m.archive.format.display_name())
-                                            .font(Theme::mono(FS_11))
-                                            .color(t.blue),
-                                    );
-                                });
-                            if m.archive.is_solid {
-                                ui.add_space(SP_4);
-                                Frame::none()
-                                    .fill(t.amber.gamma_multiply(0.14))
-                                    .stroke(Stroke::new(1.0_f32, t.amber))
-                                    .rounding(Rounding::same(RADIUS_BTN))
-                                    .inner_margin(Margin::symmetric(SP_8, 2.0))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("SOLID")
-                                                .font(Theme::mono(FS_11))
-                                                .color(t.amber),
-                                        );
-                                    });
-                            }
-                            if m.archive.is_multi_volume {
-                                ui.add_space(SP_4);
-                                Frame::none()
-                                    .fill(t.amber.gamma_multiply(0.14))
-                                    .stroke(Stroke::new(1.0_f32, t.amber))
-                                    .rounding(Rounding::same(RADIUS_BTN))
-                                    .inner_margin(Margin::symmetric(SP_8, 2.0))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} VOLS",
-                                                m.archive.volumes.len().max(2)
-                                            ))
-                                            .font(Theme::mono(FS_11))
-                                            .color(t.amber),
-                                        );
-                                    });
-                            }
-                            ui.add_space(SP_4);
-                            Frame::none()
-                                .fill(mode_badge.1.gamma_multiply(0.14))
-                                .stroke(Stroke::new(1.0_f32, mode_badge.1))
-                                .rounding(Rounding::same(RADIUS_BTN))
-                                .inner_margin(Margin::symmetric(SP_8, 2.0))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(mode_badge.0)
-                                            .font(Theme::mono(FS_11))
-                                            .color(mode_badge.1),
-                                    );
-                                });
-                        });
-                        ui.label(
-                            RichText::new(format!("{}  ·  {}", m.destination.display(), m.job_id))
+                            )
+                            .truncate(true),
+                        );
+                        render_job_badges(ui, t, m, mode_badge);
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}  ·  {}", dest_display, m.job_id))
                                 .font(Theme::mono(FS_11))
                                 .color(t.muted),
-                        );
+                        )
+                        .truncate(true),
+                    )
+                    .on_hover_text(&dest_display);
+                    ui.add_space(SP_8);
+                    ui.horizontal(|ui| {
+                        draw_job_actions(ui, &mut act);
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !is_busy,
-                                egui::Button::new(
-                                    RichText::new("Resume")
-                                        .font(Theme::ui_semibold(FS_12))
-                                        .color(t.on_green),
-                                )
-                                .fill(t.green)
-                                .stroke(Stroke::NONE)
-                                .rounding(Rounding::same(RADIUS_BTN))
-                                .min_size(Vec2::new(84.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            act.resume_job = Some((
-                                job.manifest_path.display().to_string(),
-                                was_reclaimed || was_stream,
-                                was_stream,
-                            ));
-                        }
-                        if ui
-                            .add_enabled(
-                                !is_busy,
-                                egui::Button::new(
-                                    RichText::new("Verify")
-                                        .font(Theme::ui_medium(FS_12))
-                                        .color(t.text),
-                                )
-                                .fill(t.raised)
-                                .stroke(Stroke::new(1.0_f32, t.line))
-                                .rounding(Rounding::same(RADIUS_BTN))
-                                .min_size(Vec2::new(72.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            act.verify_job = Some((job.manifest_path.clone(), m.job_id.clone()));
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Folder")
-                                        .font(Theme::ui_medium(FS_12))
-                                        .color(t.muted),
-                                )
-                                .fill(t.raised)
-                                .stroke(Stroke::new(1.0_f32, t.line))
-                                .rounding(Rounding::same(RADIUS_BTN))
-                                .min_size(Vec2::new(68.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            act.open_folder = Some(m.destination.clone());
-                        }
-                    });
-                });
+                }
                 ui.add_space(SP_8);
                 let (bar_r, _) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), 6.0),
@@ -297,6 +275,33 @@ pub fn render_queue_view(
     act
 }
 
+fn render_job_badges(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    m: &ExtractionManifest,
+    mode_badge: (&str, egui::Color32),
+) {
+    let pill = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
+        Frame::none()
+            .fill(color.gamma_multiply(0.14))
+            .stroke(Stroke::new(1.0_f32, color))
+            .rounding(Rounding::same(RADIUS_BTN))
+            .inner_margin(Margin::symmetric(SP_8, 2.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new(text).font(Theme::mono(FS_11)).color(color));
+            });
+    };
+    pill(ui, m.archive.format.display_name(), t.blue);
+    if m.archive.is_solid {
+        pill(ui, "SOLID", t.amber);
+    }
+    if m.archive.is_multi_volume {
+        let vol_label = format!("{} VOLS", m.archive.volumes.len().max(2));
+        pill(ui, &vol_label, t.amber);
+    }
+    pill(ui, mode_badge.0, mode_badge.1);
+}
+
 pub fn render_history_view(
     ui: &mut egui::Ui,
     t: &Theme,
@@ -331,19 +336,7 @@ pub fn render_history_view(
             } else {
                 "Run benchmark"
             };
-            if ui
-                .add_enabled(
-                    !is_busy,
-                    egui::Button::new(
-                        RichText::new(bench_label)
-                            .font(Theme::ui_medium(FS_12))
-                            .color(t.text),
-                    )
-                    .fill(t.raised)
-                    .stroke(Stroke::new(1.0_f32, t.line))
-                    .rounding(Rounding::same(RADIUS_BTN))
-                    .min_size(Vec2::new(124.0, 32.0)),
-                )
+            if widgets::compact_button(ui, t, bench_label, Vec2::new(124.0, 32.0), !is_busy)
                 .clicked()
             {
                 act.run_benchmark = true;
@@ -361,16 +354,19 @@ pub fn render_history_view(
                         .color(t.muted),
                 );
                 ui.add_space(SP_4);
-                ui.label(
-                    RichText::new(format!(
-                        "Peak space saved: {:.1}% ({})  ·  Standard peak {} vs Unpackr peak {}",
-                        b.peak_space_saved_percent,
-                        format_bytes(b.peak_space_saved_bytes),
-                        format_bytes(b.standard_peak_bytes),
-                        format_bytes(b.reclaim_peak_bytes),
-                    ))
-                    .font(Theme::mono(FS_12))
-                    .color(t.green),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Peak space saved: {:.1}% ({})  ·  Standard peak {} vs Unpackr peak {}",
+                            b.peak_space_saved_percent,
+                            format_bytes_compact(b.peak_space_saved_bytes),
+                            format_bytes_compact(b.standard_peak_bytes),
+                            format_bytes_compact(b.reclaim_peak_bytes),
+                        ))
+                        .font(Theme::mono(FS_12))
+                        .color(t.green),
+                    )
+                    .wrap(true),
                 );
             });
             ui.add_space(SP_12);
@@ -393,6 +389,7 @@ pub fn render_history_view(
         ui.add_space(SP_4);
         if completed.is_empty() {
             widgets::card_frame(t).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("No completed jobs recorded yet.")
                         .font(Theme::ui_font(FS_12))
@@ -408,50 +405,60 @@ pub fn render_history_view(
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| m.archive.path.display().to_string());
+                let dest_display = format_display_path(&m.destination);
                 widgets::card_frame(t).show(ui, |ui| {
+                    let info_w = (ui.available_width() - 190.0).max(120.0);
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(&name)
-                                    .font(Theme::ui_semibold(FS_12))
-                                    .color(t.text),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} entries  ·  {}  ·  {}",
-                                    m.entries.len(),
-                                    format_bytes(m.total_uncompressed_bytes()),
-                                    m.destination.display()
-                                ))
-                                .font(Theme::mono(FS_11))
-                                .color(t.muted),
-                            );
+                        ui.allocate_ui(Vec2::new(info_w, 34.0), |ui| {
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&name)
+                                            .font(Theme::ui_semibold(FS_12))
+                                            .color(t.text),
+                                    )
+                                    .truncate(true),
+                                );
+                                let entry_count = m.entries.len();
+                                let entry_word = if entry_count == 1 { "entry" } else { "entries" };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} {}  ·  {}  ·  {}",
+                                            entry_count,
+                                            entry_word,
+                                            format_bytes_compact(m.total_uncompressed_bytes()),
+                                            dest_display
+                                        ))
+                                        .font(Theme::mono(FS_11))
+                                        .color(t.muted),
+                                    )
+                                    .truncate(true),
+                                )
+                                .on_hover_text(&dest_display);
+                            });
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if widgets::secondary_button(
+                            if widgets::compact_button(
                                 ui,
                                 t,
                                 "Open folder",
                                 Vec2::new(96.0, 28.0),
+                                true,
                             )
                             .clicked()
                             {
                                 act.open_folder = Some(m.destination.clone());
                             }
-                            if ui
-                                .add_enabled(
-                                    !is_busy,
-                                    egui::Button::new(
-                                        RichText::new("Verify")
-                                            .font(Theme::ui_medium(FS_12))
-                                            .color(t.text),
-                                    )
-                                    .fill(t.raised)
-                                    .stroke(Stroke::new(1.0_f32, t.line))
-                                    .rounding(Rounding::same(RADIUS_BTN))
-                                    .min_size(Vec2::new(70.0, 28.0)),
-                                )
-                                .clicked()
+                            ui.add_space(SP_8);
+                            if widgets::compact_button(
+                                ui,
+                                t,
+                                "Verify",
+                                Vec2::new(70.0, 28.0),
+                                !is_busy,
+                            )
+                            .clicked()
                             {
                                 act.verify_job =
                                     Some((job.manifest_path.clone(), m.job_id.clone()));
@@ -472,6 +479,7 @@ pub fn render_history_view(
         ui.add_space(SP_4);
         if recent_archives.is_empty() {
             widgets::card_frame(t).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("No recently opened archives.")
                         .font(Theme::ui_font(FS_12))
@@ -479,25 +487,49 @@ pub fn render_history_view(
                 );
             });
         } else {
+            let row_w = ui.available_width();
             for p in recent_archives {
                 let name = p
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| p.display().to_string());
-                let resp = ui.add(
-                    egui::Button::new(
-                        RichText::new(format!("{}  ·  {}", name, p.display()))
-                            .font(Theme::mono(FS_12))
-                            .color(t.text),
-                    )
-                    .fill(t.surface)
-                    .stroke(Stroke::new(1.0_f32, t.line))
-                    .rounding(Rounding::same(RADIUS_BTN))
-                    .min_size(Vec2::new(ui.available_width(), 34.0)),
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 34.0), Sense::click());
+                let bg = if resp.hovered() {
+                    t.hover_bg
+                } else {
+                    t.surface
+                };
+                let border = if resp.hovered() { t.muted } else { t.line };
+                ui.painter().rect(
+                    rect,
+                    Rounding::same(RADIUS_BTN),
+                    bg,
+                    Stroke::new(1.0_f32, border),
                 );
-                if resp.clicked() {
+                let text_rect = rect.shrink2(Vec2::new(SP_12, 0.0));
+                let path_display = format_display_path(p);
+                let row_label = format!("{}  ·  {}", name, path_display);
+                ui.allocate_ui_at_rect(text_rect, |ui| {
+                    ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&row_label)
+                                    .font(Theme::mono(FS_12))
+                                    .color(t.text),
+                            )
+                            .truncate(true),
+                        );
+                    });
+                });
+                if resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(&path_display)
+                    .clicked()
+                {
                     act.open_recent = Some(p.clone());
                 }
+                ui.add_space(SP_4);
             }
         }
     });
@@ -527,6 +559,8 @@ pub fn render_settings_modal(
         return false;
     }
 
+    let modal_w = (ctx.screen_rect().width() - 32.0).clamp(280.0, 460.0);
+    let max_h = (ctx.screen_rect().height() - 64.0).max(240.0);
     egui::Window::new(
         RichText::new("Settings")
             .font(Theme::ui_semibold(FS_14))
@@ -536,9 +570,9 @@ pub fn render_settings_modal(
     .collapsible(false)
     .resizable(false)
     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-    .default_width(460.0)
-    .min_width(460.0)
-    .max_width(460.0)
+    .default_width(modal_w)
+    .min_width(modal_w)
+    .max_width(modal_w)
     .frame(
         Frame::none()
             .fill(t.surface)
@@ -547,30 +581,43 @@ pub fn render_settings_modal(
             .inner_margin(Margin::same(SP_16)),
     )
     .show(ctx, |ui| {
-        ui.label(
-            RichText::new("APPEARANCE")
-                .font(Theme::ui_semibold(FS_11))
-                .color(t.muted),
-        );
-        ui.add_space(SP_4);
-        ui.horizontal(|ui| {
-            for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
-                let selected = *theme_mode == mode;
-                let btn = egui::Button::new(
-                    RichText::new(mode.as_str())
-                        .font(Theme::ui_medium(FS_12))
-                        .color(if selected { t.on_blue } else { t.text }),
-                )
-                .fill(if selected { t.blue } else { t.raised })
-                .stroke(Stroke::new(1.0_f32, if selected { t.blue } else { t.line }))
-                .rounding(Rounding::same(RADIUS_BTN))
-                .min_size(Vec2::new(92.0, 32.0));
-                if ui.add(btn).clicked() && *theme_mode != mode {
-                    *theme_mode = mode;
-                    changed = true;
-                }
-            }
-        });
+        egui::ScrollArea::vertical()
+            .max_height(max_h)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("APPEARANCE")
+                        .font(Theme::ui_semibold(FS_11))
+                        .color(t.muted),
+                );
+                ui.add_space(SP_4);
+                ui.horizontal(|ui| {
+                    let btn_w = ((ui.available_width() - SP_8 * 2.0) / 3.0).clamp(72.0, 128.0);
+                    for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+                        let selected = *theme_mode == mode;
+                        let (fill, fg, stroke) = if selected {
+                            (t.blue, t.on_blue, Some(t.blue))
+                        } else {
+                            (t.raised, t.text, Some(t.line))
+                        };
+                        if widgets::accent_button(
+                            ui,
+                            t,
+                            mode.as_str(),
+                            FS_12,
+                            fill,
+                            fg,
+                            stroke,
+                            Vec2::new(btn_w, 32.0),
+                            true,
+                        )
+                        .clicked()
+                            && *theme_mode != mode
+                        {
+                            *theme_mode = mode;
+                            changed = true;
+                        }
+                    }
+                });
 
         ui.add_space(SP_16);
         ui.label(
@@ -654,11 +701,15 @@ pub fn render_settings_modal(
             .rounding(Rounding::same(RADIUS_CARD))
             .inner_margin(Margin::symmetric(SP_12, SP_8))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Shortcuts: Ctrl+O open · Ctrl+F search · Space pause/resume · Ctrl+, settings")
-                        .font(Theme::mono(FS_11))
-                        .color(t.muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Shortcuts: Ctrl+O open · Ctrl+F search · Space pause/resume · Ctrl+, settings")
+                            .font(Theme::mono(FS_11))
+                            .color(t.muted),
+                    )
+                    .wrap(true),
                 );
+            });
             });
     });
 

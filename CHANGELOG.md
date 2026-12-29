@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-29
+
+### Fixed
+- **GUI layout, resizing & button polish** — Fixed toolbar right-side control vertical alignment (uniform 32 px centered rects across `Plan`, List/Icon toggle, `Open`, and `Search`), hid the List/Icon toggle outside archive folder views, fixed `drive_meter` vertical inversion, fixed `archive_map` legend order and narrow-width overflow, and disambiguated `free_space_chart` Y-axis labels for small deltas.
+- **Responsive narrow windows & drawers** — Reserved action button width before status text in the Live view so buttons never overlap on narrow windows, tightened `plan_panel` spacing so `Reclaim space in place` fits at 640 px drawer height, clamped modal button widths down to 280 px, and guarded `Escape` when the narrow Plan drawer is open.
+- **Truncation, contrast & path display** — Added middle/ellipsis truncation to `path_bar` crumbs and `RECENT ARCHIVES` rows, clamped deep folder indentation, made empty-state cards span full width, darkened `accent_button` on press in both themes, fixed `folder`/`archive` pluralization, and stripped Windows `\\?\` verbatim prefixes from UI display paths.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

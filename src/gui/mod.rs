@@ -39,14 +39,13 @@ mod gui_impl {
 
     use anyhow::Result;
     use eframe::egui::{
-        self, Align, Color32, Frame, Key, Layout, Margin, RichText, Rounding, ScrollArea, Sense,
-        Stroke, Vec2,
+        self, Align, Color32, CursorIcon, Frame, Key, Layout, Margin, RichText, Rounding,
+        ScrollArea, Sense, Stroke, Vec2,
     };
     use serde::{Deserialize, Serialize};
 
     use crate::archive::{detect_archive_format, ArchiveInspection, ArchiveInspector};
     use crate::cli::bench::{compute_benchmark_report, BenchmarkReport};
-    use crate::cli::inspect::format_bytes;
     use crate::cli::parse_byte_size;
     use crate::cli::plan::{compute_extraction_plan, ExtractionPlan};
     use crate::extraction::{
@@ -62,9 +61,10 @@ mod gui_impl {
 
     use super::icons;
     use super::theme::{
-        apply_theme, install_fonts, Theme, ThemeMode, FS_11, FS_12, FS_14, PATHBAR_HEIGHT,
-        PLAN_PANEL_WIDTH, RADIUS_BTN, RADIUS_CARD_LG, SIDEBAR_WIDTH, SP_12, SP_16, SP_4, SP_8,
-        TOOLBAR_HEIGHT,
+        apply_theme, format_bytes_compact, format_bytes_tooltip, format_display_path,
+        install_fonts, mix_color, strip_verbatim_prefix, Theme, ThemeMode, FS_11, FS_12, FS_14,
+        PATHBAR_HEIGHT, PLAN_DRAWER_BREAKPOINT, PLAN_PANEL_WIDTH, RADIUS_BTN, RADIUS_CARD_LG,
+        SIDEBAR_WIDTH, SIDEBAR_WIDTH_COMPACT, SP_12, SP_16, SP_4, SP_8, TOOLBAR_HEIGHT,
     };
     use super::views_browser::{
         build_archive_rows, format_badge_label, is_archive_drop_extension, list_directory_items,
@@ -214,6 +214,7 @@ mod gui_impl {
         settings: UiSettings,
         applied_dark: Option<bool>,
         settings_open: bool,
+        plan_drawer_open: bool,
 
         // Navigation
         nav: NavTarget,
@@ -297,6 +298,7 @@ mod gui_impl {
                 settings,
                 applied_dark: Some(initial_theme.is_dark),
                 settings_open: false,
+                plan_drawer_open: false,
                 nav: initial_nav,
                 back_stack: Vec::new(),
                 forward_stack: Vec::new(),
@@ -478,7 +480,9 @@ mod gui_impl {
             self.last_summary = None;
             self.show_live_view = false;
 
-            self.recent_archives.retain(|p| p != &path);
+            let path_key = format_display_path(&path);
+            self.recent_archives
+                .retain(|p| format_display_path(p) != path_key);
             self.recent_archives.insert(0, path.clone());
             self.recent_archives.truncate(10);
             save_recent_archives(&self.recent_archives);
@@ -1072,7 +1076,7 @@ mod gui_impl {
             if space_pressed && self.active_task == Some(ActiveTask::Extract) && !self.is_stopping {
                 self.toggle_pause();
             }
-            if esc_pressed && !self.search_query.is_empty() {
+            if esc_pressed && !self.plan_drawer_open && !self.search_query.is_empty() {
                 self.search_query.clear();
             }
         }
@@ -1136,7 +1140,7 @@ mod gui_impl {
                         let mut acc = PathBuf::new();
                         for comp in ap.components() {
                             acc.push(comp.as_os_str());
-                            let raw = comp.as_os_str().to_string_lossy().to_string();
+                            let raw = strip_verbatim_prefix(&comp.as_os_str().to_string_lossy());
                             let label = raw.trim_end_matches('\\').to_string();
                             if label.is_empty() || label == "\\" {
                                 continue;
@@ -1165,7 +1169,7 @@ mod gui_impl {
                     let mut meta = format!(
                         "{} entries · {} · {}",
                         insp.total_entries,
-                        format_bytes(insp.file_size),
+                        format_bytes_compact(insp.file_size),
                         format_badge_label(insp),
                     );
                     if insp.is_multi_volume {
@@ -1189,7 +1193,7 @@ mod gui_impl {
                 let mut acc = PathBuf::new();
                 for comp in dir.components() {
                     acc.push(comp.as_os_str());
-                    let raw = comp.as_os_str().to_string_lossy().to_string();
+                    let raw = strip_verbatim_prefix(&comp.as_os_str().to_string_lossy());
                     let label = raw.trim_end_matches('\\').to_string();
                     if !label.is_empty() && label != "\\" {
                         crumbs.push((label, BreadcrumbTarget::FsPath(acc.clone())));
@@ -1198,7 +1202,12 @@ mod gui_impl {
                 let items = self.get_cached_fs_items(dir);
                 let archives = items.iter().filter(|i| i.is_archive).count();
                 let dirs = items.iter().filter(|i| i.is_dir).count();
-                return (crumbs, format!("{} folders · {} archives", dirs, archives));
+                let dir_word = if dirs == 1 { "folder" } else { "folders" };
+                let arch_word = if archives == 1 { "archive" } else { "archives" };
+                return (
+                    crumbs,
+                    format!("{} {} · {} {}", dirs, dir_word, archives, arch_word),
+                );
             }
             (
                 vec![(self.toolbar_title(), BreadcrumbTarget::None)],
@@ -1225,151 +1234,245 @@ mod gui_impl {
                 }
             }
 
+            let screen_rect = ctx.screen_rect();
+            let screen_w = screen_rect.width();
             let is_plan_screen = !self.show_live_view
                 && matches!(self.nav, NavTarget::ArchiveFolder(_))
                 && self.inspection.is_some();
+            let compact_layout = screen_w < PLAN_DRAWER_BREAKPOINT;
+            if !is_plan_screen || !compact_layout {
+                self.plan_drawer_open = false;
+            }
+            let sidebar_w = if screen_w < 920.0 {
+                SIDEBAR_WIDTH_COMPACT
+            } else {
+                SIDEBAR_WIDTH
+            };
 
-            // 1. LEFT SIDEBAR (200px) — Scrollable Library/Locations + pinned Settings/Drive meter
+            // 1. LEFT SIDEBAR — Scrollable Library/Locations + pinned Settings/Drive meter
+            // NOTE: In egui 0.27.2, `SidePanel::exact_width` sets the INNER width inside `Frame::inner_margin`.
+            // Keep the panel Frame zero-margin and apply padding inside so the outer rect matches `sidebar_w` exactly.
             let left_resp = egui::SidePanel::left("left_sidebar")
-                .exact_width(SIDEBAR_WIDTH)
+                .exact_width(sidebar_w)
+                .min_width(sidebar_w)
+                .max_width(sidebar_w)
                 .resizable(false)
-                .frame(
-                    Frame::none()
-                        .fill(t.sidebar)
-                        .stroke(Stroke::NONE)
-                        .inner_margin(Margin::symmetric(SP_12, SP_12)),
-                )
+                .frame(Frame::none().fill(t.sidebar).stroke(Stroke::NONE))
                 .show(ctx, |ui| {
-                    // Brand header
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = SP_8;
-                        let (mr, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                        icons::paint_brand_mark(ui.painter(), mr.center(), 15.0, t.green);
-                        ui.label(
-                            RichText::new("Unpackr")
-                                .font(Theme::ui_bold(FS_14))
-                                .color(t.text),
-                        );
-                    });
-
-                    ui.add_space(SP_16);
-
-                    let footer_h = 98.0_f32;
-                    let scroll_h = (ui.available_height() - footer_h - SP_8).max(80.0);
-
-                    ScrollArea::vertical()
-                        .id_source("sidebar_scroll")
-                        .max_height(scroll_h)
-                        .auto_shrink([false, false])
+                    let panel_rect = ui.max_rect();
+                    ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                    Frame::none()
+                        .inner_margin(Margin::symmetric(SP_12, SP_12))
                         .show(ui, |ui| {
-                            sidebar_section_label(ui, &t, "LIBRARY");
-                            ui.add_space(SP_4);
+                            let inner_w = (panel_rect.width() - SP_12 * 2.0).max(100.0);
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
 
-                            let arch_active = self.show_live_view
-                                || matches!(
-                                    self.nav,
-                                    NavTarget::Archives | NavTarget::ArchiveFolder(_)
+                            // Brand header
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = SP_8;
+                                let (mr, _) =
+                                    ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                icons::paint_brand_mark(ui.painter(), mr.center(), 15.0, t.green);
+                                ui.label(
+                                    RichText::new("Unpackr")
+                                        .font(Theme::ui_bold(FS_14))
+                                        .color(t.text),
                                 );
-                            if sidebar_item(ui, &t, "Archives", arch_active, |p, c, s| {
-                                icons::paint_archive_icon(
-                                    p,
-                                    c,
-                                    s,
-                                    if arch_active { t.text } else { t.muted },
-                                );
-                            }) {
-                                if self.inspection.is_some() {
-                                    self.navigate_to(NavTarget::ArchiveFolder(String::new()));
-                                } else {
-                                    self.navigate_to(NavTarget::Archives);
+                            });
+
+                            ui.add_space(SP_12);
+
+                            // Pin Settings + Drive meter to bottom with exact Layout::bottom_up math
+                            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                                ui.set_width(inner_w);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+
+                                if let Some(ref vol) = self.active_drive_info() {
+                                    let floor =
+                                        Self::parse_optional_size(&self.settings.min_free_space)
+                                            .ok()
+                                            .flatten();
+                                    widgets::drive_meter(ui, &t, vol, floor);
+                                    ui.add_space(SP_8);
                                 }
-                            }
 
-                            let q_active =
-                                !self.show_live_view && matches!(self.nav, NavTarget::Queue);
-                            if sidebar_item(ui, &t, "Queue", q_active, |p, c, s| {
-                                icons::paint_queue_icon(
-                                    p,
-                                    c,
-                                    s,
-                                    if q_active { t.text } else { t.muted },
-                                );
-                            }) {
-                                self.refresh_jobs();
-                                self.navigate_to(NavTarget::Queue);
-                            }
-
-                            let h_active =
-                                !self.show_live_view && matches!(self.nav, NavTarget::History);
-                            if sidebar_item(ui, &t, "History", h_active, |p, c, s| {
-                                icons::paint_history_icon(
-                                    p,
-                                    c,
-                                    s,
-                                    if h_active { t.text } else { t.muted },
-                                );
-                            }) {
-                                self.refresh_jobs();
-                                self.navigate_to(NavTarget::History);
-                            }
-
-                            ui.add_space(SP_16);
-                            sidebar_section_label(ui, &t, "LOCATIONS");
-                            ui.add_space(SP_4);
-
-                            if let Some(dl) = user_downloads_dir() {
-                                let active = !self.show_live_view
-                                    && self.nav == NavTarget::Location(dl.clone());
-                                if sidebar_item(ui, &t, "Downloads", active, |p, c, s| {
-                                    icons::paint_downloads_icon(
-                                        p,
-                                        c,
-                                        s,
-                                        if active { t.text } else { t.muted },
-                                    );
-                                }) {
-                                    self.navigate_to(NavTarget::Location(dl));
+                                if sidebar_item(
+                                    ui,
+                                    &t,
+                                    "Settings",
+                                    self.settings_open,
+                                    |p, c, s| {
+                                        icons::paint_settings_icon(p, c, s, t.muted);
+                                    },
+                                ) {
+                                    self.settings_open = true;
                                 }
-                            }
+                                ui.add_space(SP_8);
+                                let div_y = ui.available_rect_before_wrap().bottom();
+                                ui.painter().hline(
+                                    (panel_rect.left() + SP_12)..=(panel_rect.right() - SP_12),
+                                    div_y,
+                                    Stroke::new(1.0_f32, t.line),
+                                );
+                                ui.add_space(SP_8);
 
-                            let vols = self.volumes.clone();
-                            for vol in &vols {
-                                let active = !self.show_live_view
-                                    && self.nav == NavTarget::Location(vol.root.clone());
-                                let label = vol.display_name.clone();
-                                if sidebar_item(ui, &t, &label, active, |p, c, s| {
-                                    icons::paint_drive_icon(
-                                        p,
-                                        c,
-                                        s,
-                                        if active { t.text } else { t.muted },
-                                    );
-                                }) {
-                                    self.navigate_to(NavTarget::Location(vol.root.clone()));
-                                }
-                            }
+                                let scroll_rect = ui.available_rect_before_wrap();
+                                ui.allocate_ui_at_rect(scroll_rect, |ui| {
+                                    ui.set_clip_rect(scroll_rect.intersect(ui.clip_rect()));
+                                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                        ui.spacing_mut().item_spacing.y = SP_4;
+                                        ScrollArea::vertical()
+                                            .id_source("sidebar_scroll")
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                ui.set_width(scroll_rect.width());
+                                                sidebar_section_label(ui, &t, "LIBRARY");
+
+                                                let arch_active = self.show_live_view
+                                                    || matches!(
+                                                        self.nav,
+                                                        NavTarget::Archives
+                                                            | NavTarget::ArchiveFolder(_)
+                                                    );
+                                                if sidebar_item(
+                                                    ui,
+                                                    &t,
+                                                    "Archives",
+                                                    arch_active,
+                                                    |p, c, s| {
+                                                        icons::paint_archive_icon(
+                                                            p,
+                                                            c,
+                                                            s,
+                                                            if arch_active {
+                                                                t.text
+                                                            } else {
+                                                                t.muted
+                                                            },
+                                                        );
+                                                    },
+                                                ) {
+                                                    if self.inspection.is_some() {
+                                                        self.navigate_to(NavTarget::ArchiveFolder(
+                                                            String::new(),
+                                                        ));
+                                                    } else {
+                                                        self.navigate_to(NavTarget::Archives);
+                                                    }
+                                                }
+
+                                                let q_active = !self.show_live_view
+                                                    && matches!(self.nav, NavTarget::Queue);
+                                                if sidebar_item(
+                                                    ui,
+                                                    &t,
+                                                    "Queue",
+                                                    q_active,
+                                                    |p, c, s| {
+                                                        icons::paint_queue_icon(
+                                                            p,
+                                                            c,
+                                                            s,
+                                                            if q_active { t.text } else { t.muted },
+                                                        );
+                                                    },
+                                                ) {
+                                                    self.refresh_jobs();
+                                                    self.navigate_to(NavTarget::Queue);
+                                                }
+
+                                                let h_active = !self.show_live_view
+                                                    && matches!(self.nav, NavTarget::History);
+                                                if sidebar_item(
+                                                    ui,
+                                                    &t,
+                                                    "History",
+                                                    h_active,
+                                                    |p, c, s| {
+                                                        icons::paint_history_icon(
+                                                            p,
+                                                            c,
+                                                            s,
+                                                            if h_active { t.text } else { t.muted },
+                                                        );
+                                                    },
+                                                ) {
+                                                    self.refresh_jobs();
+                                                    self.navigate_to(NavTarget::History);
+                                                }
+
+                                                ui.add_space(SP_12);
+                                                sidebar_section_label(ui, &t, "LOCATIONS");
+
+                                                if let Some(dl) = user_downloads_dir() {
+                                                    let active = !self.show_live_view
+                                                        && self.nav
+                                                            == NavTarget::Location(dl.clone());
+                                                    if sidebar_item(
+                                                        ui,
+                                                        &t,
+                                                        "Downloads",
+                                                        active,
+                                                        |p, c, s| {
+                                                            icons::paint_downloads_icon(
+                                                                p,
+                                                                c,
+                                                                s,
+                                                                if active {
+                                                                    t.text
+                                                                } else {
+                                                                    t.muted
+                                                                },
+                                                            );
+                                                        },
+                                                    ) {
+                                                        self.navigate_to(NavTarget::Location(dl));
+                                                    }
+                                                }
+
+                                                let vols = self.volumes.clone();
+                                                for vol in &vols {
+                                                    let active = !self.show_live_view
+                                                        && self.nav
+                                                            == NavTarget::Location(
+                                                                vol.root.clone(),
+                                                            );
+                                                    let label = vol.display_name.clone();
+                                                    if sidebar_item(
+                                                        ui,
+                                                        &t,
+                                                        &label,
+                                                        active,
+                                                        |p, c, s| {
+                                                            icons::paint_drive_icon(
+                                                                p,
+                                                                c,
+                                                                s,
+                                                                if active {
+                                                                    t.text
+                                                                } else {
+                                                                    t.muted
+                                                                },
+                                                            );
+                                                        },
+                                                    ) {
+                                                        self.navigate_to(NavTarget::Location(
+                                                            vol.root.clone(),
+                                                        ));
+                                                    }
+                                                }
+                                            });
+                                    });
+                                });
+                            });
                         });
-
-                    ui.add_space(SP_8);
-                    if sidebar_item(ui, &t, "Settings", self.settings_open, |p, c, s| {
-                        icons::paint_settings_icon(p, c, s, t.muted);
-                    }) {
-                        self.settings_open = true;
-                    }
-                    ui.add_space(SP_8);
-
-                    if let Some(ref vol) = self.active_drive_info() {
-                        let floor = Self::parse_optional_size(&self.settings.min_free_space)
-                            .ok()
-                            .flatten();
-                        widgets::drive_meter(ui, &t, vol, floor);
-                    }
                 });
 
-            // Draw sidebar right edge 0.5px inward so CentralPanel never paints over it
+            // Paint right edge divider on the panel's own layer so it never floats above modal scrims.
             let sr = left_resp.response.rect;
             ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
+                egui::Order::Background,
                 egui::Id::new("div_left"),
             ))
             .vline(sr.right() - 0.5, sr.y_range(), Stroke::new(1.0_f32, t.line));
@@ -1377,52 +1480,205 @@ mod gui_impl {
             // 2. BOTTOM PATH BAR (30px)
             let bot_resp = egui::TopBottomPanel::bottom("path_bar")
                 .exact_height(PATHBAR_HEIGHT)
-                .frame(
-                    Frame::none()
-                        .fill(t.surface)
-                        .stroke(Stroke::NONE)
-                        .inner_margin(Margin::symmetric(SP_16, 4.0)),
-                )
+                .frame(Frame::none().fill(t.surface).stroke(Stroke::NONE))
                 .show(ctx, |ui| {
-                    let (crumbs, meta) = self.build_breadcrumbs();
-                    if let Some(target) = widgets::path_bar(ui, &t, &crumbs, &meta) {
-                        match target {
-                            BreadcrumbTarget::FsPath(p) => {
-                                if p.is_dir() {
-                                    self.navigate_to(NavTarget::Location(p));
+                    let panel_rect = ui.max_rect();
+                    ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                    Frame::none()
+                        .inner_margin(Margin::symmetric(SP_16, 0.0))
+                        .show(ui, |ui| {
+                            let (crumbs, meta) = self.build_breadcrumbs();
+                            if let Some(target) = widgets::path_bar(ui, &t, &crumbs, &meta) {
+                                match target {
+                                    BreadcrumbTarget::FsPath(p) => {
+                                        if p.is_dir() {
+                                            self.navigate_to(NavTarget::Location(p));
+                                        }
+                                    }
+                                    BreadcrumbTarget::ArchivePrefix(prefix) => {
+                                        self.navigate_to(NavTarget::ArchiveFolder(prefix));
+                                    }
+                                    BreadcrumbTarget::None => {}
                                 }
                             }
-                            BreadcrumbTarget::ArchivePrefix(prefix) => {
-                                self.navigate_to(NavTarget::ArchiveFolder(prefix));
-                            }
-                            BreadcrumbTarget::None => {}
-                        }
-                    }
+                        });
                 });
             let br = bot_resp.response.rect;
             ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
+                egui::Order::Background,
                 egui::Id::new("div_bot"),
             ))
             .hline(br.x_range(), br.top() + 0.5, Stroke::new(1.0_f32, t.line));
 
-            // 3. TOP TOOLBAR (60px): back, forward, truncated title, list/icon switch, Open, search
+            // 2b. Non-overlapping status notification strip directly above the path bar.
+            // Never covers cards, archive map, charts, or action buttons at any window width.
+            let mut content_bot_y = br.top();
+            if let Some((ref msg, is_err, _)) = self.status_toast.clone() {
+                let accent = if is_err { t.red } else { t.green };
+                let bar_fill = mix_color(t.surface, accent, if t.is_dark { 0.14 } else { 0.10 });
+                let mut dismiss = false;
+                let toast_resp = egui::TopBottomPanel::bottom("toast_bar")
+                    .exact_height(32.0)
+                    .frame(Frame::none().fill(bar_fill).stroke(Stroke::NONE))
+                    .show(ctx, |ui| {
+                        let panel_rect = ui.max_rect();
+                        ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                        ui.painter().hline(
+                            panel_rect.x_range(),
+                            panel_rect.top() + 0.5,
+                            Stroke::new(1.0_f32, accent.gamma_multiply(0.55)),
+                        );
+                        let inner_rect = panel_rect.shrink2(Vec2::new(SP_16, 0.0));
+                        let close_size = Vec2::splat(22.0);
+                        let close_rect = egui::Rect::from_center_size(
+                            egui::pos2(
+                                inner_rect.right() - close_size.x * 0.5,
+                                inner_rect.center().y,
+                            ),
+                            close_size,
+                        );
+                        let dot_x = inner_rect.left() + 4.0;
+                        ui.painter().circle_filled(
+                            egui::pos2(dot_x, inner_rect.center().y),
+                            3.5,
+                            accent,
+                        );
+                        let msg_rect = egui::Rect::from_min_max(
+                            egui::pos2(dot_x + 12.0, inner_rect.top()),
+                            egui::pos2(
+                                (close_rect.left() - SP_8).max(dot_x + 12.0),
+                                inner_rect.bottom(),
+                            ),
+                        );
+                        if msg_rect.width() > 8.0 {
+                            ui.allocate_ui_at_rect(msg_rect, |ui| {
+                                ui.set_clip_rect(msg_rect.intersect(inner_rect));
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(msg)
+                                                .font(Theme::ui_medium(FS_12))
+                                                .color(accent),
+                                        )
+                                        .truncate(true),
+                                    )
+                                    .on_hover_text(msg);
+                                });
+                            });
+                        }
+                        let cresp = ui
+                            .interact(close_rect, egui::Id::new("toast_close"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Dismiss");
+                        if cresp.hovered() {
+                            ui.painter().rect_filled(
+                                close_rect,
+                                Rounding::same(6.0),
+                                accent.gamma_multiply(0.18),
+                            );
+                        }
+                        if cresp.has_focus() {
+                            icons::paint_focus_ring(ui.painter(), close_rect, 6.0, accent);
+                        }
+                        ui.painter().text(
+                            close_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "×",
+                            Theme::ui_semibold(FS_14),
+                            accent,
+                        );
+                        if cresp.clicked() {
+                            dismiss = true;
+                        }
+                    });
+                content_bot_y = toast_resp.response.rect.top();
+                if dismiss {
+                    self.status_toast = None;
+                }
+            }
+
+            // 3. TOP TOOLBAR (56px): back, forward, truncated title, [Plan], list/icon, Open, Search
             let top_resp = egui::TopBottomPanel::top("toolbar")
                 .exact_height(TOOLBAR_HEIGHT)
-                .frame(
-                    Frame::none()
-                        .fill(t.bg)
-                        .stroke(Stroke::NONE)
-                        .inner_margin(Margin::symmetric(SP_16, 12.0)),
-                )
+                .frame(Frame::none().fill(t.bg).stroke(Stroke::NONE))
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = SP_8;
+                    let panel_rect = ui.max_rect();
+                    ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                    let inner_rect = panel_rect.shrink2(Vec2::new(SP_16, 12.0));
+                    let avail_tb = inner_rect.width().max(160.0);
+                    let search_w = if avail_tb >= 860.0 {
+                        176.0
+                    } else if avail_tb >= 660.0 {
+                        132.0
+                    } else {
+                        104.0
+                    };
+                    let show_plan_toggle = is_plan_screen && compact_layout;
+                    let show_view_toggle = is_plan_screen;
+                    let ctrl_h = 32.0_f32;
+                    let ctrl_top = inner_rect.center().y - ctrl_h * 0.5;
+                    let ctrl_bot = ctrl_top + ctrl_h;
 
-                        // Back & forward
+                    // Compute exact right-to-left X rects so every control shares the EXACT
+                    // same top/bottom baseline (32px tall, centered on `inner_rect.center().y`).
+                    let mut rx = inner_rect.right();
+                    let search_rect = egui::Rect::from_min_max(
+                        egui::pos2(rx - search_w, ctrl_top),
+                        egui::pos2(rx, ctrl_bot),
+                    );
+                    rx = search_rect.left() - SP_8;
+
+                    let open_w = 66.0_f32;
+                    let open_rect = egui::Rect::from_min_max(
+                        egui::pos2(rx - open_w, ctrl_top),
+                        egui::pos2(rx, ctrl_bot),
+                    );
+                    rx = open_rect.left() - SP_8;
+
+                    let seg_w = 66.0_f32;
+                    let seg_rect = if show_view_toggle {
+                        let r = egui::Rect::from_min_max(
+                            egui::pos2(rx - seg_w, ctrl_top),
+                            egui::pos2(rx, ctrl_bot),
+                        );
+                        rx = r.left() - SP_8;
+                        Some(r)
+                    } else {
+                        None
+                    };
+
+                    let plan_w = 62.0_f32;
+                    let plan_rect = if show_plan_toggle {
+                        let r = egui::Rect::from_min_max(
+                            egui::pos2(rx - plan_w, ctrl_top),
+                            egui::pos2(rx, ctrl_bot),
+                        );
+                        rx = r.left() - SP_8;
+                        Some(r)
+                    } else {
+                        None
+                    };
+
+                    let controls_left = rx + SP_8;
+
+                    ui.allocate_ui_at_rect(inner_rect, |ui| {
+                        ui.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
+
+                        // Back & Forward buttons pinned vertically centered
+                        let bk_r = egui::Rect::from_min_size(
+                            egui::pos2(inner_rect.left(), ctrl_top),
+                            Vec2::splat(ctrl_h),
+                        );
                         let can_back = !self.back_stack.is_empty();
-                        let (bk_r, bk_resp) =
-                            ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                        let bk_resp = ui.interact(
+                            bk_r,
+                            egui::Id::new("tb_back"),
+                            if can_back {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
                         if can_back && bk_resp.hovered() {
                             ui.painter()
                                 .rect_filled(bk_r, Rounding::same(RADIUS_BTN), t.hover_bg);
@@ -1440,13 +1696,31 @@ mod gui_impl {
                                 t.muted.gamma_multiply(0.45)
                             },
                         );
+                        let bk_resp = if can_back {
+                            bk_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Back")
+                        } else {
+                            bk_resp
+                        };
                         if can_back && bk_resp.clicked() {
                             self.go_back();
                         }
 
+                        let fw_r = egui::Rect::from_min_size(
+                            egui::pos2(bk_r.right() + SP_4, ctrl_top),
+                            Vec2::splat(ctrl_h),
+                        );
                         let can_fwd = !self.forward_stack.is_empty();
-                        let (fw_r, fw_resp) =
-                            ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                        let fw_resp = ui.interact(
+                            fw_r,
+                            egui::Id::new("tb_fwd"),
+                            if can_fwd {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
                         if can_fwd && fw_resp.hovered() {
                             ui.painter()
                                 .rect_filled(fw_r, Rounding::same(RADIUS_BTN), t.hover_bg);
@@ -1464,165 +1738,228 @@ mod gui_impl {
                                 t.muted.gamma_multiply(0.45)
                             },
                         );
+                        let fw_resp = if can_fwd {
+                            fw_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Forward")
+                        } else {
+                            fw_resp
+                        };
                         if can_fwd && fw_resp.clicked() {
                             self.go_forward();
                         }
 
-                        // Reserve right controls first so long title truncates cleanly!
+                        // Truncated title strictly inside [title_left, controls_left - SP_12]
+                        let title_left = fw_r.right() + SP_8;
                         let title = self.toolbar_title();
-                        let right_reserve = 356.0_f32;
-                        let title_max_w = (ui.available_width() - right_reserve).max(80.0);
-                        ui.allocate_ui(Vec2::new(title_max_w, 32.0), |ui| {
-                            ui.centered_and_justified(|ui| {
+                        let title_right = (controls_left - SP_12).max(title_left);
+                        if title_right > title_left + 16.0 {
+                            let title_rect = egui::Rect::from_min_max(
+                                egui::pos2(title_left, inner_rect.top()),
+                                egui::pos2(title_right, inner_rect.bottom()),
+                            );
+                            ui.allocate_ui_at_rect(title_rect, |ui| {
+                                ui.set_clip_rect(title_rect.intersect(inner_rect));
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(title)
+                                            RichText::new(&title)
                                                 .font(Theme::ui_semibold(FS_14))
                                                 .color(t.text),
                                         )
                                         .truncate(true),
-                                    );
+                                    )
+                                    .on_hover_text(&title);
                                 });
                             });
-                        });
+                        }
 
-                        // Right-side controls
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            // Search clear × button when non-empty
-                            if !self.search_query.is_empty()
-                                && ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("×")
-                                                .font(Theme::ui_medium(FS_14))
-                                                .color(t.muted),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE)
-                                        .min_size(Vec2::splat(22.0)),
-                                    )
-                                    .on_hover_text("Clear search (Esc)")
-                                    .clicked()
-                            {
-                                self.search_query.clear();
-                            }
-
-                            let search_id = egui::Id::new("toolbar_search");
-                            let search_edit = egui::TextEdit::singleline(&mut self.search_query)
-                                .id(search_id)
-                                .hint_text("Search")
-                                .desired_width(168.0)
-                                .font(Theme::ui_font(FS_12))
-                                .margin(Vec2::new(26.0, 7.0));
-                            let sresp = ui.add(search_edit);
-                            icons::paint_search_icon(
-                                ui.painter(),
-                                egui::pos2(sresp.rect.left() + 14.0, sresp.rect.center().y),
-                                13.0,
-                                t.muted,
-                            );
-                            if self.focus_search {
-                                sresp.request_focus();
-                                self.focus_search = false;
-                            }
-                            if sresp.has_focus() {
-                                icons::paint_focus_ring(
-                                    ui.painter(),
-                                    sresp.rect,
-                                    RADIUS_BTN,
-                                    t.blue,
-                                );
-                            }
-
-                            ui.add_space(SP_8);
-
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Open")
-                                            .font(Theme::ui_semibold(FS_12))
-                                            .color(t.text),
-                                    )
-                                    .fill(t.raised)
-                                    .stroke(Stroke::new(1.0_f32, t.line))
-                                    .rounding(Rounding::same(RADIUS_BTN))
-                                    .min_size(Vec2::new(66.0, 32.0)),
+                        // Plan drawer toggle button (narrow archive view only)
+                        if let Some(pr) = plan_rect {
+                            let (fill, fg, stroke) = if self.plan_drawer_open {
+                                (t.blue, t.on_blue, Some(t.blue))
+                            } else {
+                                (t.green, t.on_green, None)
+                            };
+                            ui.allocate_ui_at_rect(pr, |ui| {
+                                if widgets::accent_button(
+                                    ui,
+                                    &t,
+                                    "Plan",
+                                    FS_12,
+                                    fill,
+                                    fg,
+                                    stroke,
+                                    Vec2::new(plan_w, ctrl_h),
+                                    true,
                                 )
-                                .on_hover_text("Open archive (Ctrl+O)")
+                                .on_hover_text("Show Space Plan & Extract controls")
                                 .clicked()
+                                {
+                                    self.plan_drawer_open = !self.plan_drawer_open;
+                                }
+                            });
+                        }
+
+                        // Segmented List | Icon toggle (painted directly to exact 32px rect)
+                        if let Some(sr) = seg_rect {
+                            ui.painter().rect(
+                                sr,
+                                Rounding::same(RADIUS_BTN),
+                                t.raised,
+                                Stroke::new(1.0_f32, t.line),
+                            );
+                            let half_w = (sr.width() - 6.0) * 0.5;
+                            let list_r = egui::Rect::from_min_size(
+                                egui::pos2(sr.left() + 2.0, sr.top() + 2.0),
+                                Vec2::new(half_w, sr.height() - 4.0),
+                            );
+                            let icon_r = egui::Rect::from_min_size(
+                                egui::pos2(list_r.right() + 2.0, sr.top() + 2.0),
+                                Vec2::new(half_w, sr.height() - 4.0),
+                            );
+
+                            let list_on = self.view_mode == ViewMode::List;
+                            let lresp =
+                                ui.interact(list_r, egui::Id::new("tb_list"), Sense::click());
+                            if list_on {
+                                ui.painter()
+                                    .rect_filled(list_r, Rounding::same(6.0), t.surface);
+                            } else if lresp.hovered() {
+                                ui.painter()
+                                    .rect_filled(list_r, Rounding::same(6.0), t.hover_bg);
+                            }
+                            if lresp.has_focus() {
+                                icons::paint_focus_ring(ui.painter(), list_r, 6.0, t.blue);
+                            }
+                            icons::paint_list_icon(
+                                ui.painter(),
+                                list_r.center(),
+                                14.0,
+                                if list_on { t.text } else { t.muted },
+                            );
+                            if lresp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("List view")
+                                .clicked()
+                            {
+                                self.view_mode = ViewMode::List;
+                            }
+
+                            let icon_on = self.view_mode == ViewMode::Icon;
+                            let iresp =
+                                ui.interact(icon_r, egui::Id::new("tb_icon"), Sense::click());
+                            if icon_on {
+                                ui.painter()
+                                    .rect_filled(icon_r, Rounding::same(6.0), t.surface);
+                            } else if iresp.hovered() {
+                                ui.painter()
+                                    .rect_filled(icon_r, Rounding::same(6.0), t.hover_bg);
+                            }
+                            if iresp.has_focus() {
+                                icons::paint_focus_ring(ui.painter(), icon_r, 6.0, t.blue);
+                            }
+                            icons::paint_grid_icon(
+                                ui.painter(),
+                                icon_r.center(),
+                                14.0,
+                                if icon_on { t.text } else { t.muted },
+                            );
+                            if iresp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Icon view")
+                                .clicked()
+                            {
+                                self.view_mode = ViewMode::Icon;
+                            }
+                        }
+
+                        // Open button
+                        ui.allocate_ui_at_rect(open_rect, |ui| {
+                            if widgets::compact_button(
+                                ui,
+                                &t,
+                                "Open",
+                                Vec2::new(open_w, ctrl_h),
+                                true,
+                            )
+                            .on_hover_text("Open archive (Ctrl+O)")
+                            .clicked()
                             {
                                 self.pick_archive_dialog();
                             }
-
-                            ui.add_space(SP_8);
-
-                            // Segmented List / Icon toggle
-                            Frame::none()
-                                .fill(t.raised)
-                                .stroke(Stroke::new(1.0_f32, t.line))
-                                .rounding(Rounding::same(RADIUS_BTN))
-                                .inner_margin(Margin::same(2.0))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        let list_on = self.view_mode == ViewMode::List;
-                                        let (lr, lresp) = ui.allocate_exact_size(
-                                            Vec2::new(30.0, 26.0),
-                                            Sense::click(),
-                                        );
-                                        if list_on {
-                                            ui.painter().rect_filled(
-                                                lr,
-                                                Rounding::same(6.0),
-                                                t.surface,
-                                            );
-                                        }
-                                        if lresp.has_focus() {
-                                            icons::paint_focus_ring(ui.painter(), lr, 6.0, t.blue);
-                                        }
-                                        icons::paint_list_icon(
-                                            ui.painter(),
-                                            lr.center(),
-                                            14.0,
-                                            if list_on { t.text } else { t.muted },
-                                        );
-                                        if lresp.clicked() {
-                                            self.view_mode = ViewMode::List;
-                                        }
-
-                                        let icon_on = self.view_mode == ViewMode::Icon;
-                                        let (ir, iresp) = ui.allocate_exact_size(
-                                            Vec2::new(30.0, 26.0),
-                                            Sense::click(),
-                                        );
-                                        if icon_on {
-                                            ui.painter().rect_filled(
-                                                ir,
-                                                Rounding::same(6.0),
-                                                t.surface,
-                                            );
-                                        }
-                                        if iresp.has_focus() {
-                                            icons::paint_focus_ring(ui.painter(), ir, 6.0, t.blue);
-                                        }
-                                        icons::paint_grid_icon(
-                                            ui.painter(),
-                                            ir.center(),
-                                            14.0,
-                                            if icon_on { t.text } else { t.muted },
-                                        );
-                                        if iresp.clicked() {
-                                            self.view_mode = ViewMode::Icon;
-                                        }
-                                    });
-                                });
                         });
+
+                        // Search box with exact 32px border & centered placeholder/text
+                        let search_id = egui::Id::new("toolbar_search");
+                        let right_pad = if self.search_query.is_empty() {
+                            10.0
+                        } else {
+                            24.0
+                        };
+                        let search_focused = ctx.memory(|m| m.has_focus(search_id));
+                        ui.painter().rect(
+                            search_rect,
+                            Rounding::same(RADIUS_BTN),
+                            t.raised,
+                            Stroke::new(1.0_f32, if search_focused { t.blue } else { t.line }),
+                        );
+                        icons::paint_search_icon(
+                            ui.painter(),
+                            egui::pos2(search_rect.left() + 13.0, search_rect.center().y),
+                            13.0,
+                            t.muted,
+                        );
+                        let text_inner_rect = egui::Rect::from_min_max(
+                            egui::pos2(search_rect.left() + 26.0, search_rect.top()),
+                            egui::pos2(search_rect.right() - right_pad, search_rect.bottom()),
+                        );
+                        ui.allocate_ui_at_rect(text_inner_rect, |ui| {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let sresp = ui.add_sized(
+                                    text_inner_rect.size(),
+                                    egui::TextEdit::singleline(&mut self.search_query)
+                                        .id(search_id)
+                                        .frame(false)
+                                        .hint_text("Search")
+                                        .font(Theme::ui_font(FS_12))
+                                        .margin(Margin::symmetric(0.0, 7.0)),
+                                );
+                                if self.focus_search {
+                                    sresp.request_focus();
+                                    self.focus_search = false;
+                                }
+                            });
+                        });
+                        if !self.search_query.is_empty() {
+                            let clear_rect = egui::Rect::from_center_size(
+                                egui::pos2(search_rect.right() - 12.0, search_rect.center().y),
+                                Vec2::splat(18.0),
+                            );
+                            let cresp = ui
+                                .interact(
+                                    clear_rect,
+                                    egui::Id::new("toolbar_search_clear"),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Clear search (Esc)");
+                            ui.painter().text(
+                                clear_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "×",
+                                Theme::ui_medium(FS_14),
+                                if cresp.hovered() { t.text } else { t.muted },
+                            );
+                            if cresp.clicked() {
+                                self.search_query.clear();
+                            }
+                        }
                     });
                 });
             let tr = top_resp.response.rect;
             ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
+                egui::Order::Background,
                 egui::Id::new("div_top"),
             ))
             .hline(
@@ -1631,54 +1968,58 @@ mod gui_impl {
                 Stroke::new(1.0_f32, t.line),
             );
 
-            // 4. RIGHT SIDEPANEL (300px) — Plan screen only
-            if is_plan_screen {
+            // 4. RIGHT SIDEPANEL (300px) — Inline on wide windows; collapsible drawer on narrow windows
+            // NOTE: Zero outer Frame margin so `exact_width(PLAN_PANEL_WIDTH)` anchors flush to `screen_rect.right()`.
+            if is_plan_screen && !compact_layout {
                 let right_resp = egui::SidePanel::right("plan_panel")
                     .exact_width(PLAN_PANEL_WIDTH)
+                    .min_width(PLAN_PANEL_WIDTH)
+                    .max_width(PLAN_PANEL_WIDTH)
                     .resizable(false)
-                    .frame(
-                        Frame::none()
-                            .fill(t.surface)
-                            .stroke(Stroke::NONE)
-                            .inner_margin(Margin::symmetric(SP_16, SP_16)),
-                    )
+                    .frame(Frame::none().fill(t.surface).stroke(Stroke::NONE))
                     .show(ctx, |ui| {
-                        let p_act = render_plan_panel(
-                            ui,
-                            &t,
-                            self.inspection.as_ref(),
-                            self.plan.as_ref(),
-                            &self.dest_path,
-                            self.settings.entry_order,
-                            &self.settings.min_free_space,
-                            &self.settings.max_disk_overhead,
-                            &mut self.reclaim_archive,
-                            &mut self.stream_reclaim,
-                            self.existing_manifest.is_some(),
-                        );
+                        let panel_rect = ui.max_rect();
+                        ui.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+                        let inner_rect = panel_rect.shrink2(Vec2::new(SP_16, SP_16));
+                        ui.allocate_ui_at_rect(inner_rect, |ui| {
+                            ui.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
+                            let p_act = render_plan_panel(
+                                ui,
+                                &t,
+                                self.inspection.as_ref(),
+                                self.plan.as_ref(),
+                                &self.dest_path,
+                                self.settings.entry_order,
+                                &self.settings.min_free_space,
+                                &self.settings.max_disk_overhead,
+                                &mut self.reclaim_archive,
+                                &mut self.stream_reclaim,
+                                self.existing_manifest.is_some(),
+                            );
 
-                        if p_act.choose_dest {
-                            self.pick_dest_dialog();
-                        }
-                        if let Some(new_order) = p_act.change_order {
-                            self.settings.entry_order = new_order;
-                            save_settings(&self.settings);
-                        }
-                        if p_act.rerun_plan {
-                            self.recompute_plan();
-                            self.check_existing_manifest();
-                            self.set_toast("Plan refreshed.", false);
-                        }
-                        if p_act.request_reclaim_confirm {
-                            self.confirm_reclaim_modal = true;
-                        }
-                        if p_act.start_extract {
-                            self.start_extraction();
-                        }
+                            if p_act.choose_dest {
+                                self.pick_dest_dialog();
+                            }
+                            if let Some(new_order) = p_act.change_order {
+                                self.settings.entry_order = new_order;
+                                save_settings(&self.settings);
+                            }
+                            if p_act.rerun_plan {
+                                self.recompute_plan();
+                                self.check_existing_manifest();
+                                self.set_toast("Plan refreshed.", false);
+                            }
+                            if p_act.request_reclaim_confirm {
+                                self.confirm_reclaim_modal = true;
+                            }
+                            if p_act.start_extract {
+                                self.start_extraction();
+                            }
+                        });
                     });
                 let rr = right_resp.response.rect;
                 ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Middle,
+                    egui::Order::Background,
                     egui::Id::new("div_right"),
                 ))
                 .vline(
@@ -1871,41 +2212,61 @@ mod gui_impl {
                                     .as_ref()
                                     .map(|i| i.total_uncompressed_size)
                                     .unwrap_or(0);
-                                let free_val = self
+                                let free_bytes_opt =
+                                    self.plan.as_ref().and_then(|p| p.dest_free_bytes);
+                                let free_val = free_bytes_opt
+                                    .map(format_bytes_compact)
+                                    .unwrap_or_else(|| "—".into());
+                                let free_tip = free_bytes_opt.map(format_bytes_tooltip);
+                                let peak_bytes_opt = self.plan.as_ref().map(|p| {
+                                    if self.reclaim_archive && self.stream_reclaim {
+                                        p.peak_stream_reclaim_overhead_bytes
+                                    } else if self.reclaim_archive {
+                                        p.peak_entry_reclaim_overhead_bytes
+                                    } else {
+                                        p.peak_standard_overhead_bytes
+                                    }
+                                });
+                                let peak_val = peak_bytes_opt
+                                    .map(format_bytes_compact)
+                                    .unwrap_or_else(|| "—".into());
+                                let peak_tip = peak_bytes_opt.map(format_bytes_tooltip);
+                                let total_tip = format_bytes_tooltip(total_uncomp);
+                                let floor = self
                                     .plan
                                     .as_ref()
-                                    .and_then(|p| p.dest_free_bytes)
-                                    .map(format_bytes)
-                                    .unwrap_or_else(|| "—".into());
-                                let peak_val = self
-                                    .plan
-                                    .as_ref()
-                                    .map(|p| {
-                                        if self.reclaim_archive && self.stream_reclaim {
-                                            format_bytes(p.peak_stream_reclaim_overhead_bytes)
-                                        } else if self.reclaim_archive {
-                                            format_bytes(p.peak_entry_reclaim_overhead_bytes)
-                                        } else {
-                                            format_bytes(p.peak_standard_overhead_bytes)
-                                        }
-                                    })
-                                    .unwrap_or_else(|| "—".into());
-                                let floor = self.plan.as_ref().map(|p| p.recommended_min_free_bytes).unwrap_or(0);
-                                let free_color = match self.plan.as_ref().and_then(|p| p.dest_free_bytes) {
+                                    .map(|p| p.recommended_min_free_bytes)
+                                    .unwrap_or(0);
+                                let free_color = match free_bytes_opt {
                                     Some(f) if f <= floor.saturating_mul(5) => t.amber,
                                     _ => t.text,
                                 };
 
                                 ui.columns(3, |cols| {
-                                    widgets::stat_card(
+                                    widgets::stat_card_with_tooltip(
                                         &mut cols[0],
                                         &t,
                                         "Extracted size",
-                                        &format_bytes(total_uncomp),
+                                        &format_bytes_compact(total_uncomp),
+                                        Some(&total_tip),
                                         t.text,
                                     );
-                                    widgets::stat_card(&mut cols[1], &t, "Free now", &free_val, free_color);
-                                    widgets::stat_card(&mut cols[2], &t, "Peak extra", &peak_val, t.green);
+                                    widgets::stat_card_with_tooltip(
+                                        &mut cols[1],
+                                        &t,
+                                        "Free now",
+                                        &free_val,
+                                        free_tip.as_deref(),
+                                        free_color,
+                                    );
+                                    widgets::stat_card_with_tooltip(
+                                        &mut cols[2],
+                                        &t,
+                                        "Peak extra",
+                                        &peak_val,
+                                        peak_tip.as_deref(),
+                                        t.green,
+                                    );
                                 });
                                 ui.add_space(SP_12);
 
@@ -2021,49 +2382,6 @@ mod gui_impl {
                     }
                 });
 
-            // Floating status toast (zero layout jump!)
-            if let Some((ref msg, is_err, _)) = self.status_toast.clone() {
-                let accent = if is_err { t.red } else { t.green };
-                egui::Area::new(egui::Id::new("status_toast"))
-                    .order(egui::Order::Foreground)
-                    .anchor(
-                        egui::Align2::RIGHT_BOTTOM,
-                        Vec2::new(-SP_16, -(PATHBAR_HEIGHT + SP_12)),
-                    )
-                    .show(ctx, |ui| {
-                        Frame::none()
-                            .fill(t.surface)
-                            .stroke(Stroke::new(1.0_f32, accent))
-                            .rounding(Rounding::same(RADIUS_BTN))
-                            .inner_margin(Margin::symmetric(SP_12, SP_8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(msg)
-                                            .font(Theme::ui_medium(FS_12))
-                                            .color(accent),
-                                    );
-                                    let close = ui.add(
-                                        egui::Button::new(RichText::new("×").color(accent))
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::NONE),
-                                    );
-                                    if close.has_focus() {
-                                        icons::paint_focus_ring(
-                                            ui.painter(),
-                                            close.rect,
-                                            4.0,
-                                            t.blue,
-                                        );
-                                    }
-                                    if close.clicked() {
-                                        self.status_toast = None;
-                                    }
-                                });
-                            });
-                    });
-            }
-
             // Drag-hover highlight overlay with clear prompt
             if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
                 let rect = ctx.screen_rect();
@@ -2087,7 +2405,7 @@ mod gui_impl {
             }
 
             // Translucent modal backdrop scrim blocking background clicks
-            if self.has_modal_open() {
+            if self.has_modal_open() || self.plan_drawer_open {
                 let rect = ctx.screen_rect();
                 egui::Area::new(egui::Id::new("modal_scrim"))
                     .order(egui::Order::Middle)
@@ -2104,9 +2422,76 @@ mod gui_impl {
                                 if t.is_dark { 140 } else { 85 },
                             ),
                         );
-                        if resp.clicked() && self.settings_open {
-                            self.settings_open = false;
+                        if resp.clicked() {
+                            if self.settings_open {
+                                self.settings_open = false;
+                            } else if self.plan_drawer_open {
+                                self.plan_drawer_open = false;
+                            }
                         }
+                    });
+            }
+
+            // Collapsible Space Plan drawer on narrow windows
+            if self.plan_drawer_open && is_plan_screen && compact_layout {
+                if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                    self.plan_drawer_open = false;
+                }
+                let drawer_w = (screen_w - 48.0).clamp(260.0, PLAN_PANEL_WIDTH);
+                let drawer_top = tr.bottom();
+                let drawer_bot = content_bot_y;
+                let drawer_h = (drawer_bot - drawer_top).max(240.0);
+                let drawer_pos = egui::pos2(screen_rect.right() - drawer_w, drawer_top);
+                egui::Area::new(egui::Id::new("plan_drawer_overlay"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(drawer_pos)
+                    .show(ctx, |ui| {
+                        let outer_rect =
+                            egui::Rect::from_min_size(drawer_pos, Vec2::new(drawer_w, drawer_h));
+                        ui.painter()
+                            .rect_filled(outer_rect, Rounding::ZERO, t.surface);
+                        ui.painter().vline(
+                            outer_rect.left() + 0.5,
+                            outer_rect.y_range(),
+                            Stroke::new(1.0_f32, t.line),
+                        );
+                        let inner_rect = outer_rect.shrink2(Vec2::new(SP_16, SP_16));
+                        ui.allocate_ui_at_rect(inner_rect, |ui| {
+                            ui.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
+                            let p_act = render_plan_panel(
+                                ui,
+                                &t,
+                                self.inspection.as_ref(),
+                                self.plan.as_ref(),
+                                &self.dest_path,
+                                self.settings.entry_order,
+                                &self.settings.min_free_space,
+                                &self.settings.max_disk_overhead,
+                                &mut self.reclaim_archive,
+                                &mut self.stream_reclaim,
+                                self.existing_manifest.is_some(),
+                            );
+                            if p_act.choose_dest {
+                                self.pick_dest_dialog();
+                            }
+                            if let Some(new_order) = p_act.change_order {
+                                self.settings.entry_order = new_order;
+                                save_settings(&self.settings);
+                            }
+                            if p_act.rerun_plan {
+                                self.recompute_plan();
+                                self.check_existing_manifest();
+                                self.set_toast("Plan refreshed.", false);
+                            }
+                            if p_act.request_reclaim_confirm {
+                                self.plan_drawer_open = false;
+                                self.confirm_reclaim_modal = true;
+                            }
+                            if p_act.start_extract {
+                                self.plan_drawer_open = false;
+                                self.start_extraction();
+                            }
+                        });
                     });
             }
 
@@ -2216,6 +2601,7 @@ mod gui_impl {
                     } else {
                         "Delete file".to_string()
                     };
+                    let modal_w = (ctx.screen_rect().width() - 32.0).clamp(280.0, 420.0);
                     egui::Window::new(
                         RichText::new(title)
                             .font(Theme::ui_semibold(FS_14))
@@ -2224,9 +2610,9 @@ mod gui_impl {
                     .collapsible(false)
                     .resizable(false)
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .default_width(420.0)
-                    .min_width(420.0)
-                    .max_width(420.0)
+                    .default_width(modal_w)
+                    .min_width(modal_w)
+                    .max_width(modal_w)
                     .frame(
                         Frame::none()
                             .fill(t.surface)
@@ -2242,26 +2628,30 @@ mod gui_impl {
                         );
                         ui.add_space(SP_16);
                         ui.horizontal(|ui| {
-                            if widgets::secondary_button(ui, &t, "Cancel", Vec2::new(96.0, 32.0))
-                                .clicked()
+                            if widgets::compact_button(
+                                ui,
+                                &t,
+                                "Cancel",
+                                Vec2::new(96.0, 32.0),
+                                true,
+                            )
+                            .clicked()
                             {
                                 self.confirm_delete_skeleton = false;
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(
-                                        !incomplete_vol_list,
-                                        egui::Button::new(
-                                            RichText::new(del_btn_label)
-                                                .font(Theme::ui_semibold(FS_12))
-                                                .color(t.on_red),
-                                        )
-                                        .fill(t.red)
-                                        .stroke(Stroke::NONE)
-                                        .rounding(Rounding::same(RADIUS_BTN))
-                                        .min_size(Vec2::new(132.0, 32.0)),
-                                    )
-                                    .clicked()
+                                if widgets::accent_button(
+                                    ui,
+                                    &t,
+                                    &del_btn_label,
+                                    FS_12,
+                                    t.red,
+                                    t.on_red,
+                                    None,
+                                    Vec2::new(132.0, 32.0),
+                                    !incomplete_vol_list,
+                                )
+                                .clicked()
                                 {
                                     if is_multi_volume && volumes.len() > 1 {
                                         let mut deleted = 0usize;
@@ -2279,7 +2669,9 @@ mod gui_impl {
                                             }
                                         }
                                         if errors.is_empty() {
-                                            self.recent_archives.retain(|p| p != ap);
+                                            let ap_key = format_display_path(ap);
+                                            self.recent_archives
+                                                .retain(|p| format_display_path(p) != ap_key);
                                             save_recent_archives(&self.recent_archives);
                                             self.plan = None;
                                             self.volumes = list_volumes();
@@ -2301,7 +2693,9 @@ mod gui_impl {
                                     } else {
                                         match fs::remove_file(ap) {
                                             Ok(()) => {
-                                                self.recent_archives.retain(|p| p != ap);
+                                                let ap_key = format_display_path(ap);
+                                                self.recent_archives
+                                                    .retain(|p| format_display_path(p) != ap_key);
                                                 save_recent_archives(&self.recent_archives);
                                                 self.plan = None;
                                                 self.volumes = list_volumes();
@@ -2369,8 +2763,12 @@ mod gui_impl {
         }
         let icon_center = egui::pos2(rect.left() + 14.0, rect.center().y);
         paint_icon(ui.painter(), icon_center, 15.0);
-        ui.painter().text(
-            egui::pos2(rect.left() + 30.0, rect.center().y),
+        let text_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 30.0, rect.top()),
+            egui::pos2(rect.right() - SP_8, rect.bottom()),
+        );
+        ui.painter().with_clip_rect(text_rect).text(
+            egui::pos2(text_rect.left(), rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             if active {
@@ -2383,7 +2781,7 @@ mod gui_impl {
         if resp.has_focus() {
             icons::paint_focus_ring(ui.painter(), rect, RADIUS_BTN, t.blue);
         }
-        resp.clicked()
+        resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
     }
 
     fn open_in_file_manager(path: &Path) {
@@ -2435,7 +2833,7 @@ mod gui_impl {
                 .with_title("Unpackr")
                 .with_icon(icon)
                 .with_inner_size([1280.0, 800.0])
-                .with_min_inner_size([1100.0, 700.0])
+                .with_min_inner_size([760.0, 520.0])
                 .with_decorations(true)
                 .with_drag_and_drop(true),
             ..Default::default()
