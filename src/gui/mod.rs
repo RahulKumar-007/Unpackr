@@ -3158,7 +3158,11 @@ mod gui_impl {
         }
         #[cfg(target_os = "macos")]
         {
-            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let esc = |s: &str| {
+                s.replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace(['\r', '\n'], " ")
+            };
             let script = format!(
                 "display notification \"{}\" with title \"{}\"",
                 esc(body),

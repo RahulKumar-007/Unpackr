@@ -61,7 +61,7 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.features }}" = "headless" ]; then
-            CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target ${{ matrix.target }} --no-default-features --features "bench,rar,zstd,bzip2,deflate64"
+            CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target ${{ matrix.target }} --no-default-features --features "bench,rar,zstd,bzip2,deflate64,tar,sevenz,zip-aes"
           else
             cargo build --release --target ${{ matrix.target }}
           fi

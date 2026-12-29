@@ -376,6 +376,7 @@ fn test_encrypted_zip_zipcrypto_and_winzip_aes_cli_password_stdin() {
         .expect("run 7z ZipCrypto");
     assert!(zc_status.success(), "7z failed to create ZipCrypto archive");
 
+    #[cfg_attr(not(feature = "zip-aes"), allow(unused_mut))]
     let mut cases: Vec<(&str, std::path::PathBuf)> = vec![("ZipCrypto", zipcrypto_path)];
 
     #[cfg(feature = "zip-aes")]
