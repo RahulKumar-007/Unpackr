@@ -302,7 +302,7 @@ fn test_format_detection_and_dispatch() {
     assert_eq!(misnamed.format, ArchiveFormat::Rar5);
     assert!(!misnamed.is_solid);
     assert!(misnamed.reclaim_supported);
-    assert!(!misnamed.stream_reclaim_supported);
+    assert!(misnamed.stream_reclaim_supported);
 
     let dest = tempdir().unwrap();
     ExtractionEngine::extract(
@@ -716,29 +716,8 @@ fn test_nonsolid_rar_reclaim_and_qo_rr_preservation() {
             fixture
         );
         assert!(
-            !insp.stream_reclaim_supported,
-            "{} must never allow stream reclaim",
-            fixture
-        );
-
-        // --stream-reclaim must be cleanly rejected BEFORE modifying dest or copy.
-        let reject_dest = work.path().join("reject_stream");
-        let mut bad_opts = default_extract_opts(reject_dest.clone());
-        bad_opts.reclaim_archive = true;
-        bad_opts.stream_reclaim = true;
-        let err = ExtractionEngine::extract(&copy_arc, &bad_opts)
-            .expect_err("RAR stream reclaim must be rejected");
-        assert!(
-            matches!(err, ExtractionError::UnsupportedStreamReclaim { .. }),
-            "expected UnsupportedStreamReclaim on {}, got {:?}",
-            fixture,
-            err
-        );
-        assert!(!reject_dest.exists());
-        assert_eq!(
-            fs::read(&copy_arc).unwrap(),
-            orig_bytes,
-            "{} was mutated!",
+            insp.stream_reclaim_supported,
+            "{} (non-solid RAR5) should support per-block stream reclaim",
             fixture
         );
 
@@ -798,6 +777,36 @@ fn test_nonsolid_rar_reclaim_and_qo_rr_preservation() {
                 initial_phys
             );
         }
+    }
+
+    // Separate copy with stream_reclaim=true verifies real RAR5 per-block streaming reclamation.
+    let stream_work = tempdir().unwrap();
+    let stream_arc = stream_work.path().join("valid_compressed.rar");
+    fs::copy(fixture_path(suite, "valid_compressed.rar"), &stream_arc).unwrap();
+    let stream_orig = fs::read(&stream_arc).unwrap();
+    let stream_insp = ArchiveInspector::inspect(&stream_arc).unwrap();
+    assert!(stream_insp.stream_reclaim_supported);
+    let stream_dest = stream_work.path().join("out_stream");
+    let mut stream_opts = default_extract_opts(stream_dest.clone());
+    stream_opts.reclaim_archive = true;
+    stream_opts.stream_reclaim = true;
+    stream_opts.stream_reclaim_interval_bytes = 64 * 1024;
+    let stream_summary = ExtractionEngine::extract(&stream_arc, &stream_opts)
+        .expect("RAR5 mid-entry stream_reclaim should succeed");
+    assert_extracted_matches_manifest(suite, "valid_compressed.rar", &stream_dest);
+    let stream_tracker = StateTracker::load_from_file(&stream_summary.manifest_path).unwrap();
+    assert!(stream_tracker.verify_extracted_output().is_empty());
+    let stream_post_insp = ArchiveInspector::inspect(&stream_arc)
+        .expect("post-stream-reclaim inspect valid_compressed.rar");
+    assert_eq!(stream_post_insp.entries.len(), stream_insp.entries.len());
+    if let Some(ceiling) = stream_insp.reclaim_ceiling_offset {
+        let post_bytes = fs::read(&stream_arc).unwrap();
+        assert_eq!(
+            &post_bytes[ceiling as usize..],
+            &stream_orig[ceiling as usize..],
+            "tail metadata past ceiling {} was altered during RAR5 stream reclaim",
+            ceiling
+        );
     }
 
     // Separate copy with delete_archive_after_verify=true deletes archive cleanly after verify.
@@ -1525,7 +1534,7 @@ fn test_cli_end_to_end_rar_commands() {
         if path == &comp {
             assert_eq!(json["is_solid"], false);
             assert_eq!(json["reclaim_supported"], true);
-            assert_eq!(json["stream_reclaim_supported"], false);
+            assert_eq!(json["stream_reclaim_supported"], true);
         }
     }
 
@@ -1566,7 +1575,7 @@ fn test_cli_end_to_end_rar_commands() {
     assert_eq!(pn["format"], "rar5");
     assert_eq!(pn["is_solid"], false);
     assert_eq!(pn["reclaim_supported"], true);
-    assert_eq!(pn["stream_reclaim_supported"], false);
+    assert_eq!(pn["stream_reclaim_supported"], true);
     if let Some(cmd) = pn["recommended_command"].as_str() {
         assert!(!cmd.contains("--stream-reclaim"));
     }

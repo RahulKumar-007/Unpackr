@@ -6,6 +6,6 @@ Icon=io.github.rahulkumar_007.Unpackr
 Terminal=false
 Type=Application
 Categories=Utility;Archiving;Compression;
-MimeType=application/zip;application/x-zip;application/x-zip-compressed;application/vnd.rar;application/x-rar-compressed;
+MimeType=application/zip;application/x-zip;application/x-zip-compressed;application/vnd.rar;application/x-rar-compressed;application/x-tar;application/gzip;application/x-bzip2;application/x-xz;application/zstd;application/x-7z-compressed;
 StartupNotify=true
 StartupWMClass=unpackr

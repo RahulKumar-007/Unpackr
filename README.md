@@ -4,7 +4,7 @@
 
 # Unpackr
 
-**Extract huge ZIP & RAR archives even when your drive is almost full.**
+**Extract huge ZIP, RAR, TAR, and 7Z archives even when your drive is almost full.**
 
 [![Crates.io](https://img.shields.io/crates/v/unpackr.svg)](https://crates.io/crates/unpackr)
 [![Documentation](https://docs.rs/unpackr/badge.svg)](https://docs.rs/unpackr)
@@ -38,7 +38,7 @@ Unpackr (in-place):   [··freed··][███ Remaining ███][███ E
                       └────────── Peak ≈ max(Archive, Extracted) + slack ─────────┘
 ```
 
-By verifying each extracted chunk and punching sparse holes (`FALLOC_FL_PUNCH_HOLE` / `FSCTL_SET_ZERO_DATA`) into already-extracted regions of the archive, Unpackr breaks the 2× disk space barrier while keeping headers intact and memory usage low.
+By verifying each extracted chunk and reclaiming already-extracted regions of the archive — via sparse hole punching (`FALLOC_FL_PUNCH_HOLE` on Linux, `F_PUNCHHOLE` on macOS, `FSCTL_SET_ZERO_DATA` on Windows) or progressive tail truncation (`--reclaim-mode tail-truncate`) on non-sparse filesystems — Unpackr breaks the 2× disk space barrier while keeping headers intact and memory usage low.
 
 ---
 
@@ -61,19 +61,23 @@ Measured on actual archives without keeping a full second copy on disk *(archive
 
 Built with **pure Rust** (`MIT OR Apache-2.0`, zero C/C++ toolchain, no proprietary UnRAR license restriction):
 
-| Format | Read & Extract | Entry-Level `--reclaim-archive` | Mid-Entry `--stream-reclaim` | Integrity Verification |
-| :--- | :---: | :---: | :---: | :--- |
-| **ZIP / Zip64** *(Stored, Deflate, Deflate64, BZip2, Zstd)* | Yes | Yes | Yes | CRC-32 |
-| **RAR4 / RAR5** *(non-solid, single-volume)* | Yes | Yes | Planned *(disabled in v1)* | CRC-32 / BLAKE2sp + BLAKE3 |
-| **RAR4 / RAR5** *(solid or multi-volume)* | Yes | Blocked *(fail-closed)* | Blocked *(fail-closed)* | CRC-32 / BLAKE2sp + BLAKE3 |
-| **Encrypted RAR4 / RAR5** *(`-p` / `-hp`)* | Yes *(with `--password`)* | Blocked *(fail-closed)* | Blocked *(fail-closed)* | CRC-32 / BLAKE2sp + BLAKE3 |
-| **Encrypted ZIP** | Detected & rejected | Blocked *(fail-closed)* | Blocked *(fail-closed)* | — |
+| Format | Read & Extract | Entry-Level `--reclaim-archive` | Mid-Entry `--stream-reclaim` | Tail Truncation (`--reclaim-mode tail-truncate`) | Integrity Verification |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **ZIP / Zip64** *(Stored, Deflate, Deflate64, BZip2, Zstd)* | Yes | Yes | Yes | Yes *(unencrypted, single-volume)* | CRC-32 |
+| **Encrypted ZIP** *(ZipCrypto, WinZip AES AE-1 / AE-2)* | Yes *(with password)* | Blocked *(fail-closed)* | Blocked *(fail-closed)* | Blocked *(fail-closed)* | CRC-32 / HMAC-SHA1-80 |
+| **RAR5** *(non-solid, single-volume)* | Yes | Yes | Yes *(per-block)* | Blocked *(fail-closed)* | CRC-32 / BLAKE2sp + BLAKE3 |
+| **RAR4** *(non-solid, single-volume)* | Yes | Yes | Blocked *(fail-closed)* | Blocked *(fail-closed)* | CRC-32 + BLAKE3 |
+| **RAR4 / RAR5** *(solid or multi-volume)* | Yes | Blocked *(fail-closed)* | Blocked *(fail-closed)* | Blocked *(fail-closed)* | CRC-32 / BLAKE2sp + BLAKE3 |
+| **Encrypted RAR4 / RAR5** *(`-p` / `-hp`)* | Yes *(with password)* | Blocked *(fail-closed)* | Blocked *(fail-closed)* | Blocked *(fail-closed)* | CRC-32 / BLAKE2sp + BLAKE3 |
+| **TAR** *(`.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`)* | Yes | Blocked *(streamed)* | Blocked *(streamed)* | Blocked *(streamed)* | BLAKE3 |
+| **7-Zip** *(`.7z`, solid / non-solid, `-p` / `-mhe=on`)* | Yes *(with password if encrypted)* | Blocked *(fail-closed)* | Blocked *(fail-closed)* | Blocked *(fail-closed)* | CRC-32 / BLAKE3 |
 
 > [!NOTE]
 > Unpackr is **safe by default**. Your source archive is opened read-only and never modified unless you explicitly opt into `--reclaim-archive`, and destructive modes prompt for confirmation first.
 >
 > - **Entry-level reclaim (`--reclaim-archive`):** Extracts and verifies one whole file, then frees that file's bytes from the archive before moving on. Use when your drive fits at least the largest single file.
-> - **Mid-entry streaming (`--stream-reclaim`):** Frees chunks of the archive *while* a single huge file is still extracting (every 32 MiB by default). ZIP only; requires `--reclaim-archive`.
+> - **Reclaim mode (`--reclaim-mode`):** `auto` (default) uses hole punching when supported and falls back to tail truncation on eligible ZIPs; `hole-punch` forces sparse hole punching (`FALLOC_FL_PUNCH_HOLE` / `F_PUNCHHOLE` / `FSCTL_SET_ZERO_DATA`); `tail-truncate` progressively shrinks eligible unencrypted ZIPs down to `0` bytes from the end backward (ideal for FAT32/exFAT/non-sparse drives).
+> - **Mid-entry streaming (`--stream-reclaim`):** Frees chunks of the archive *while* a single huge file is still extracting (every 32 MiB by default). Supported for **ZIP** and **non-solid RAR5** (per-block); requires `--reclaim-archive`.
 
 ---
 
@@ -82,10 +86,13 @@ Built with **pure Rust** (`MIT OR Apache-2.0`, zero C/C++ toolchain, no propriet
 | Feature | What it gives you |
 | :--- | :--- |
 | **Quick Check & Space Plan** | Instant `YES / NO` feasibility verdict (`unpackr check` / GUI **Quick Check…**) plus detailed peak-overhead breakdown (`unpackr plan`) before touching disk. |
-| **Progressive Space Reclamation** | Safely punches holes from already-verified parts of ZIP and non-solid RAR archives in place — plus mid-entry `--stream-reclaim` for oversized files inside ZIPs. |
-| **Desktop App** | Clean Finder-style GUI with **System / Light / Dark** themes, drag-and-drop ZIP/RAR loading, a **40×6 live archive map**, **Pause / Stop safely**, and one-click **Resume**. |
-| **Crash-Safe Resume** | Recovery manifest tracks every entry's state so you can pause, stop, or resume right where you left off after a power loss or interruption. |
-| **Security Hardening** | Blocks Zip/RAR Slip traversal, escaping symlinks, Unix device nodes, decompression bombs, and strips SUID/SGID/world-writable bits; atomic rename writes. |
+| **Progressive Space Reclamation** | Safely punches holes in place on Linux, macOS (`F_PUNCHHOLE`), and Windows — plus crash-safe **Tail Truncation** for eligible ZIPs and **per-block `--stream-reclaim`** for ZIP and non-solid RAR5. |
+| **Safer Password Input** | Encrypted ZIP (ZipCrypto & WinZip AES AE-1/AE-2), RAR4/5 (`-p`/`-hp`), and 7Z (`-p`/`-mhe=on`) via `--password-stdin` or interactive `-P`/`--prompt-password` (kept strictly in memory, never saved or echoed). |
+| **Selective Extraction & Dry Run** | Repeatable `--include` / `--exclude` glob filters (automatically disables reclaim and archive deletion for safety) plus `--dry-run` simulation with zero disk writes. |
+| **Exportable Reports** | `--report <PATH>` on `check`, `plan`, and `verify` writes structured JSON (`.json` or `--json`) or plain-text reports, creating parent directories automatically with zero password leakage. |
+| **Desktop App** | Clean Finder-style GUI with **System / Light / Dark** themes, drag-and-drop ZIP/RAR/TAR/7Z loading, masked **in-memory password modal**, **tail-truncate selector**, **selective file checkboxes**, keyboard shortcuts (`Ctrl+O`, `Ctrl+F`, `Space`, `Ctrl+,`), a **40×6 live archive map**, **Pause / Stop safely**, and one-click **Resume**. |
+| **Crash-Safe Resume & Sleep Guard** | Recovery manifest tracks every entry's state (including `reclaim_mode` and tail-truncation offset) so you can pause, stop, or resume cleanly; OS sleep is inhibited during active extractions (`--allow-sleep` opts out). |
+| **Security Hardening** | Blocks Zip/RAR/TAR/7Z Slip traversal, escaping symlinks, Unix device nodes, decompression bombs, and strips SUID/SGID/world-writable bits; atomic rename writes. |
 | **Fast Streaming CLI** | Low memory footprint, live progress bar, `--progress-json` streaming events, and shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`). |
 
 ---
@@ -95,8 +102,8 @@ Built with **pure Rust** (`MIT OR Apache-2.0`, zero C/C++ toolchain, no propriet
 ### Desktop App
 
 1. **Launch Unpackr** (double-click the app or run `unpackr` with no arguments).
-2. Click **Quick Check…** for an instant yes/no answer on any `.zip` or `.rar`, or **Open Archive…** (or drag & drop) to load it.
-3. Review the **Space Plan** to compare standard vs. reclaim disk requirements and choose a safe mode.
+2. Click **Quick Check…** for an instant yes/no answer on any `.zip`, `.rar`, `.tar*`, or `.7z`, or **Open Archive…** (or drag & drop) to load it. Encrypted archives prompt via a masked in-memory password modal.
+3. Browse entries (optionally check specific files for selective extraction) and review the **Space Plan** to choose `auto`, `hole-punch`, or `tail-truncate`.
 4. Click **Extract** and watch live progress on the 40×6 archive map. You can **Pause**, **Stop**, and **Resume** at any time.
 
 ### CLI
@@ -104,26 +111,31 @@ Built with **pure Rust** (`MIT OR Apache-2.0`, zero C/C++ toolchain, no propriet
 ```bash
 # 1. Instant yes/no check — will it physically fit on disk? (read-only)
 unpackr check archive.zip
-unpackr check archive.rar ./output
+unpackr check archive.tar.zst ./output --report reports/check.json
 
 # 2. Full inspection & pre-flight space plan (read-only)
 unpackr inspect archive.rar
-unpackr plan archive.rar ./output
+unpackr plan archive.7z ./output --report reports/plan.txt
 
-# 3. Extract safely (add --reclaim-archive to free space as you go)
-unpackr extract archive.rar ./output
+# 3. Extract safely (dry-run first, or add --reclaim-archive to free space as you go)
+unpackr extract archive.zip ./output --dry-run
+unpackr extract archive.zip ./output --reclaim-archive --reclaim-mode tail-truncate
 
-# 4. Resume a paused or interrupted extraction
+# 4. Encrypted or selective extraction (password kept in memory only)
+printf '%s\n' "$PASS" | unpackr extract secret.zip ./output --password-stdin
+unpackr extract bundle.tar.gz ./output --include 'docs/**' --exclude '*.tmp'
+
+# 5. Resume a paused or interrupted extraction
 unpackr resume ./output
 
-# 5. Verify every extracted file against archive checksums
-unpackr verify ./output
+# 6. Verify every extracted file (and optionally export a JSON report)
+unpackr verify ./output --report reports/verify.json
 ```
 
 > [!IMPORTANT]
-> For extreme low-space **ZIP** extractions with a single oversized file, add `--reclaim-archive --stream-reclaim --min-free-space 5GiB`.
-> For non-solid **RAR4/RAR5** archives, use `--reclaim-archive` (without `--stream-reclaim`).
-> Run `unpackr --help` or `unpackr <command> --help` for every flag and `--json` option.
+> For extreme low-space **ZIP** or non-solid **RAR5** extractions with a single oversized file, add `--reclaim-archive --stream-reclaim --min-free-space 5GiB`.
+> For non-sparse filesystems (such as exFAT/FAT32), use `--reclaim-archive --reclaim-mode tail-truncate` on eligible unencrypted ZIPs.
+> Run `unpackr --help` or `unpackr <command> --help` for every flag, `-P`/`--prompt-password`, `--allow-sleep`, and `--json` option.
 
 ---
 
@@ -145,7 +157,7 @@ cd Unpackr
 cargo build --release
 ```
 
-> To build without RAR support, use `--no-default-features` (with whichever optional features you want: `gui`, `bench`, `zstd`, `bzip2`, `deflate64`). Building with default `rar` enabled requires Rust **1.89+**.
+> To build a minimal binary, use `--no-default-features` and opt into whichever optional features you want: `gui`, `bench`, `rar`, `tar`, `sevenz`, `zip-aes`, `zstd`, `bzip2`, `deflate64`. Building with default `rar` enabled requires Rust **1.89+**.
 
 ---
 
