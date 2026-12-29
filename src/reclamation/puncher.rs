@@ -1,8 +1,41 @@
 use crate::archive::{ArchiveEntryMetadata, ZipEntryMetadata};
 use crate::reclamation::error::ReclamationError;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 
 pub const DEFAULT_BLOCK_SIZE: u64 = 4096;
+
+/// Strategy used for in-place archive storage reclamation during extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReclaimMode {
+    /// Prefer hole punching when the filesystem supports sparse files; fall back
+    /// to tail truncation (when supported for the archive format) otherwise.
+    #[default]
+    Auto,
+    /// Reclaim extracted entry ranges in place via OS hole punching
+    /// (`fallocate`, `F_PUNCHHOLE`, or `FSCTL_SET_ZERO_DATA`).
+    HolePunch,
+    /// Reclaim extracted entries from the end of the archive backward via
+    /// crash-safe file truncation (`set_len` + `sync_all`).
+    TailTruncate,
+}
+
+impl ReclaimMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::HolePunch => "hole-punch",
+            Self::TailTruncate => "tail-truncate",
+        }
+    }
+}
+
+impl std::fmt::Display for ReclaimMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Inserts `[start, end)` into a sorted, disjoint, coalesced list of byte intervals.
 pub fn merge_byte_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
@@ -171,7 +204,43 @@ impl ArchiveHolePuncher {
             }
         }
 
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd;
+            if length == 0 {
+                return Ok(());
+            }
+            let end =
+                offset
+                    .checked_add(length)
+                    .ok_or(ReclamationError::SafetyBoundaryViolation {
+                        start: offset,
+                        end: u64::MAX,
+                    })?;
+            let fp_offset = libc::off_t::try_from(offset)
+                .map_err(|_| ReclamationError::SafetyBoundaryViolation { start: offset, end })?;
+            let fp_length = libc::off_t::try_from(length)
+                .map_err(|_| ReclamationError::SafetyBoundaryViolation { start: offset, end })?;
+            let punch = libc::fpunchhole_t {
+                fp_flags: 0,
+                reserved: 0,
+                fp_offset,
+                fp_length,
+            };
+            let fd = self.file.as_raw_fd();
+            let ret = unsafe { libc::fcntl(fd, libc::F_PUNCHHOLE, &punch as *const _) };
+            if ret != 0 {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP) | Some(libc::EINVAL) => {
+                        return Err(ReclamationError::UnsupportedFilesystem);
+                    }
+                    _ => return Err(ReclamationError::Io(err)),
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (offset, length);
             return Err(ReclamationError::UnsupportedPlatform);
@@ -344,6 +413,100 @@ impl ArchiveHolePuncher {
 
     pub fn archive_size(&self) -> u64 {
         self.archive_size
+    }
+}
+
+/// Crash-safe tail truncator for reclaiming archive space from the end backward
+/// on filesystems that do not support sparse hole punching (e.g., HFS+, FAT32, exFAT).
+///
+/// Enforces:
+/// - Never grows the file (`new_len > current_len` is rejected).
+/// - Never truncates below `min_keep_offset`.
+/// - Idempotent when `new_len == current_len` (returns `Ok(0)` without syncing).
+/// - Syncs file data and metadata (`sync_all`) after every truncation.
+pub struct ArchiveTailTruncator {
+    file: File,
+    initial_len: u64,
+    current_len: u64,
+    min_keep_offset: u64,
+    total_reclaimed_bytes: u64,
+}
+
+impl ArchiveTailTruncator {
+    pub fn new(file: File, min_keep_offset: u64) -> Result<Self, ReclamationError> {
+        let current_len = file.metadata()?.len();
+        if min_keep_offset > current_len {
+            return Err(ReclamationError::InvalidTruncation {
+                target: min_keep_offset,
+                current_len,
+                min_keep_offset,
+            });
+        }
+        Ok(Self {
+            file,
+            initial_len: current_len,
+            current_len,
+            min_keep_offset,
+            total_reclaimed_bytes: 0,
+        })
+    }
+
+    /// Truncates the archive file down to `new_len`, syncing metadata durably.
+    ///
+    /// Returns the number of logical bytes removed (`0` if `new_len == current_len`).
+    /// Refuses to grow the file or truncate past `min_keep_offset`.
+    pub fn truncate_to(&mut self, new_len: u64) -> Result<u64, ReclamationError> {
+        if new_len > self.current_len || new_len < self.min_keep_offset {
+            return Err(ReclamationError::InvalidTruncation {
+                target: new_len,
+                current_len: self.current_len,
+                min_keep_offset: self.min_keep_offset,
+            });
+        }
+
+        if new_len == self.current_len {
+            return Ok(0);
+        }
+
+        self.file.set_len(new_len)?;
+        self.file.sync_all()?;
+
+        let reclaimed = self.current_len - new_len;
+        self.current_len = new_len;
+        self.total_reclaimed_bytes = self.total_reclaimed_bytes.saturating_add(reclaimed);
+        Ok(reclaimed)
+    }
+
+    pub fn set_min_keep_offset(&mut self, min_keep_offset: u64) -> Result<(), ReclamationError> {
+        if min_keep_offset > self.current_len {
+            return Err(ReclamationError::InvalidTruncation {
+                target: min_keep_offset,
+                current_len: self.current_len,
+                min_keep_offset: self.min_keep_offset,
+            });
+        }
+        self.min_keep_offset = min_keep_offset;
+        Ok(())
+    }
+
+    pub fn initial_len(&self) -> u64 {
+        self.initial_len
+    }
+
+    pub fn current_len(&self) -> u64 {
+        self.current_len
+    }
+
+    pub fn min_keep_offset(&self) -> u64 {
+        self.min_keep_offset
+    }
+
+    pub fn total_reclaimed_bytes(&self) -> u64 {
+        self.total_reclaimed_bytes
+    }
+
+    pub fn into_file(self) -> File {
+        self.file
     }
 }
 
@@ -686,5 +849,124 @@ mod tests {
         assert_eq!(&buf[16_384..20_480], &pattern[16_384..20_480]);
         assert!(buf[20_480..32_768].iter().all(|&b| b == 0));
         assert_eq!(&buf[32_768..], &pattern[32_768..]);
+    }
+
+    #[test]
+    fn test_archive_tail_truncator_shrink_barrier_idempotent_and_no_grow() {
+        use std::io::Write;
+        use tempfile::NamedTempFile;
+
+        let total_size: u64 = 262_144; // 64 × 4 KiB
+        let min_keep: u64 = 65_536; // 16 × 4 KiB protected prefix
+
+        let mut tmp = NamedTempFile::new().unwrap();
+        let pattern: Vec<u8> = (0..total_size as usize)
+            .map(|i| ((i.wrapping_mul(17) % 251) as u8) | 1)
+            .collect();
+        tmp.write_all(&pattern).unwrap();
+        tmp.flush().unwrap();
+
+        let path = tmp.path().to_path_buf();
+        let initial_physical = crate::reclamation::get_physical_allocated_bytes(&path).unwrap();
+        assert!(initial_physical >= total_size);
+
+        // Barrier beyond EOF fails on construction.
+        assert!(matches!(
+            ArchiveTailTruncator::new(tmp.reopen().unwrap(), total_size + 1),
+            Err(ReclamationError::InvalidTruncation { .. })
+        ));
+
+        let mut truncator = ArchiveTailTruncator::new(tmp.reopen().unwrap(), min_keep).unwrap();
+        assert_eq!(truncator.initial_len(), total_size);
+        assert_eq!(truncator.current_len(), total_size);
+        assert_eq!(truncator.min_keep_offset(), min_keep);
+        assert_eq!(truncator.total_reclaimed_bytes(), 0);
+
+        // Refuses to grow file.
+        assert!(matches!(
+            truncator.truncate_to(total_size + 1),
+            Err(ReclamationError::InvalidTruncation { .. })
+        ));
+        assert_eq!(truncator.current_len(), total_size);
+
+        // Refuses to truncate below min_keep_offset barrier.
+        assert!(matches!(
+            truncator.truncate_to(min_keep - 1),
+            Err(ReclamationError::InvalidTruncation { .. })
+        ));
+        assert_eq!(truncator.current_len(), total_size);
+
+        // Refuses setting barrier past current_len.
+        assert!(matches!(
+            truncator.set_min_keep_offset(total_size + 1),
+            Err(ReclamationError::InvalidTruncation { .. })
+        ));
+
+        // First shrink: 262_144 -> 131_072 (reclaims 131_072 B).
+        assert_eq!(truncator.truncate_to(131_072).unwrap(), 131_072);
+        assert_eq!(truncator.current_len(), 131_072);
+        assert_eq!(truncator.total_reclaimed_bytes(), 131_072);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 131_072);
+
+        // Idempotent double-truncate returns 0 bytes reclaimed.
+        assert_eq!(truncator.truncate_to(131_072).unwrap(), 0);
+        assert_eq!(truncator.total_reclaimed_bytes(), 131_072);
+
+        // Refuses growing back to original size after shrink.
+        assert!(matches!(
+            truncator.truncate_to(total_size),
+            Err(ReclamationError::InvalidTruncation { .. })
+        ));
+
+        // Truncate right down to the barrier (min_keep = 65_536).
+        assert_eq!(truncator.truncate_to(min_keep).unwrap(), 65_536);
+        assert_eq!(truncator.current_len(), min_keep);
+        assert_eq!(truncator.total_reclaimed_bytes(), total_size - min_keep);
+
+        // Idempotent at barrier.
+        assert_eq!(truncator.truncate_to(min_keep).unwrap(), 0);
+
+        // Lowering barrier enables further reclamation down to 0.
+        truncator.set_min_keep_offset(0).unwrap();
+        assert_eq!(truncator.min_keep_offset(), 0);
+        // Before final truncate, verify prefix bytes are completely intact.
+        assert_eq!(std::fs::read(&path).unwrap(), pattern[..min_keep as usize]);
+        let physical_at_barrier = crate::reclamation::get_physical_allocated_bytes(&path).unwrap();
+        assert!(
+            physical_at_barrier < initial_physical,
+            "physical bytes should shrink (before={initial_physical}, after={physical_at_barrier})"
+        );
+
+        assert_eq!(truncator.truncate_to(0).unwrap(), min_keep);
+        assert_eq!(truncator.current_len(), 0);
+        assert_eq!(truncator.total_reclaimed_bytes(), total_size);
+        let _file = truncator.into_file();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(
+            crate::reclamation::get_physical_allocated_bytes(&path).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn test_reclaim_mode_default_and_serde() {
+        assert_eq!(ReclaimMode::default(), ReclaimMode::Auto);
+        assert_eq!(ReclaimMode::Auto.to_string(), "auto");
+        assert_eq!(ReclaimMode::HolePunch.to_string(), "hole-punch");
+        assert_eq!(ReclaimMode::TailTruncate.to_string(), "tail-truncate");
+
+        for mode in [
+            ReclaimMode::Auto,
+            ReclaimMode::HolePunch,
+            ReclaimMode::TailTruncate,
+        ] {
+            let json = serde_json::to_string(&mode).unwrap();
+            let decoded: ReclaimMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, mode);
+        }
+        assert_eq!(
+            serde_json::from_str::<ReclaimMode>("\"tail-truncate\"").unwrap(),
+            ReclaimMode::TailTruncate
+        );
     }
 }

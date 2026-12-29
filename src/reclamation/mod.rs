@@ -11,5 +11,6 @@ pub use fs_metrics::{
     open_sequential_read, supports_sparse_files, user_downloads_dir, SleepGuard, VolumeInfo,
 };
 pub use puncher::{
-    compute_inward_reclaim_range, merge_byte_range, ArchiveHolePuncher, DEFAULT_BLOCK_SIZE,
+    compute_inward_reclaim_range, merge_byte_range, ArchiveHolePuncher, ArchiveTailTruncator,
+    ReclaimMode, DEFAULT_BLOCK_SIZE,
 };

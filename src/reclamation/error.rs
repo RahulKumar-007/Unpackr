@@ -16,6 +16,15 @@ pub enum ReclamationError {
     #[error("Safety violation: attempted to punch into protected archive metadata at offset 0x{offset:X}")]
     CentralDirectoryViolation { offset: u64 },
 
+    #[error(
+        "Safety violation: invalid truncation target {target} (current_len={current_len}, min_keep_offset={min_keep_offset})"
+    )]
+    InvalidTruncation {
+        target: u64,
+        current_len: u64,
+        min_keep_offset: u64,
+    },
+
     #[error("I/O error during reclamation: {0}")]
     Io(#[from] std::io::Error),
 }

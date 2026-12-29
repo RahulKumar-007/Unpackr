@@ -280,13 +280,43 @@ pub fn get_free_disk_bytes(_path: &Path) -> Result<u64> {
 ///
 /// On Windows NTFS, this returns at least 65,536 bytes (64 KiB) because
 /// `FSCTL_SET_ZERO_DATA` only deallocates complete 64 KiB-aligned sparse chunks.
-/// On Unix, returns `DEFAULT_BLOCK_SIZE` (4,096 bytes).
+/// On Unix, queries `statvfs` (`f_frsize`, falling back to `f_bsize`) and clamps
+/// to at least `DEFAULT_BLOCK_SIZE` (4,096 bytes).
 #[cfg(windows)]
 pub fn get_sparse_granularity(path: &Path) -> u64 {
     crate::reclamation::win_fs::get_sparse_granularity(path)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn get_sparse_granularity(path: &Path) -> u64 {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let default_bs = crate::reclamation::puncher::DEFAULT_BLOCK_SIZE;
+    let query_path = path
+        .ancestors()
+        .find(|a| !a.as_os_str().is_empty() && a.exists())
+        .unwrap_or(Path::new("/"));
+    let Ok(c_path) = CString::new(query_path.as_os_str().as_bytes()) else {
+        return default_bs;
+    };
+
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } != 0 {
+        return default_bs;
+    }
+
+    // Prefer f_frsize (fundamental allocation block size); on macOS APFS,
+    // f_bsize is often the 1 MiB preferred I/O size while f_frsize is 4096 B.
+    let block_size = if vfs.f_frsize > 0 {
+        vfs.f_frsize as u64
+    } else {
+        vfs.f_bsize as u64
+    };
+    block_size.max(default_bs)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn get_sparse_granularity(_path: &Path) -> u64 {
     crate::reclamation::puncher::DEFAULT_BLOCK_SIZE
 }
@@ -298,22 +328,240 @@ pub fn supports_sparse_files(path: &Path) -> Option<bool> {
     crate::reclamation::win_fs::supports_sparse_files(path)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn macos_supports_sparse_via_statfs(path: &Path) -> Option<bool> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } != 0 {
+        return None;
+    }
+    let fstype = unsafe { CStr::from_ptr(sfs.f_fstypename.as_ptr()) }
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    match fstype.as_str() {
+        "apfs" => Some(true),
+        "hfs" | "msdos" | "exfat" | "ntfs" | "cd9660" | "udf" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn supports_sparse_files(path: &Path) -> Option<bool> {
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+
+    let query_dir = path
+        .ancestors()
+        .find(|a| !a.as_os_str().is_empty() && a.is_dir())
+        .unwrap_or(Path::new("/"));
+
+    let gran = get_sparse_granularity(query_dir);
+    // Avoid allocating a huge probe buffer on exotic filesystems; fall back to statfs.
+    if gran > 1024 * 1024 {
+        return macos_supports_sparse_via_statfs(query_dir);
+    }
+
+    let Ok(mut probe) = tempfile::tempfile_in(query_dir) else {
+        return macos_supports_sparse_via_statfs(query_dir);
+    };
+
+    let buf = vec![0xA5u8; gran as usize];
+    if probe.write_all(&buf).is_err() {
+        return macos_supports_sparse_via_statfs(query_dir);
+    }
+
+    let Ok(fp_length) = libc::off_t::try_from(gran) else {
+        return macos_supports_sparse_via_statfs(query_dir);
+    };
+    let punch = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: 0,
+        fp_length,
+    };
+    let ret = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_PUNCHHOLE, &punch as *const _) };
+    if ret == 0 {
+        return Some(true);
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP) | Some(libc::EINVAL) => Some(false),
+        _ => macos_supports_sparse_via_statfs(query_dir),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn supports_sparse_files(_path: &Path) -> Option<bool> {
     None
 }
 
 /// RAII guard preventing idle system sleep during long extractions on Windows.
-/// No-op on non-Windows platforms.
 #[cfg(windows)]
 pub use crate::reclamation::win_fs::SleepGuard;
 
-#[cfg(not(windows))]
+/// RAII guard preventing idle system sleep during long extractions on macOS
+/// via `caffeinate -i -w <pid>`. Best-effort: gracefully no-ops if unavailable.
+#[cfg(target_os = "macos")]
+pub struct SleepGuard {
+    active: bool,
+    child: Option<std::process::Child>,
+}
+
+#[cfg(target_os = "macos")]
+impl SleepGuard {
+    pub fn acquire(prevent_sleep: bool) -> Self {
+        if !prevent_sleep {
+            return Self {
+                active: false,
+                child: None,
+            };
+        }
+        let pid = std::process::id().to_string();
+        match std::process::Command::new("caffeinate")
+            .args(["-i", "-w", &pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    Self {
+                        active: false,
+                        child: None,
+                    }
+                } else {
+                    Self {
+                        active: true,
+                        child: Some(child),
+                    }
+                }
+            }
+            Err(_) => Self {
+                active: false,
+                child: None,
+            },
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[cfg(test)]
+    fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SleepGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.active = false;
+    }
+}
+
+/// RAII guard preventing idle system sleep during long extractions on Linux
+/// via `systemd-inhibit` wrapping `cat` on a piped stdin.
+///
+/// Closing stdin on drop (or automatically by the kernel even on `SIGKILL`)
+/// gives `cat` EOF so both `cat` and `systemd-inhibit` exit cleanly without
+/// leaking orphan processes. Best-effort: gracefully no-ops if unavailable or
+/// when running without systemd/logind (e.g., containers or headless CI).
+#[cfg(target_os = "linux")]
+pub struct SleepGuard {
+    active: bool,
+    child: Option<std::process::Child>,
+}
+
+#[cfg(target_os = "linux")]
+impl SleepGuard {
+    pub fn acquire(prevent_sleep: bool) -> Self {
+        if !prevent_sleep {
+            return Self {
+                active: false,
+                child: None,
+            };
+        }
+        match std::process::Command::new("systemd-inhibit")
+            .args([
+                "--what=idle:sleep",
+                "--mode=block",
+                "--who=Unpackr",
+                "--why=Archive extraction in progress",
+                "cat",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    Self {
+                        active: false,
+                        child: None,
+                    }
+                } else {
+                    Self {
+                        active: true,
+                        child: Some(child),
+                    }
+                }
+            }
+            Err(_) => Self {
+                active: false,
+                child: None,
+            },
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[cfg(test)]
+    fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SleepGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // Close stdin first so `cat` receives EOF and systemd-inhibit releases cleanly.
+            drop(child.stdin.take());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if std::time::Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+        }
+        self.active = false;
+    }
+}
+
+/// No-op RAII guard on other platforms without sleep-inhibition support.
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub struct SleepGuard {
     active: bool,
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl SleepGuard {
     pub fn acquire(prevent_sleep: bool) -> Self {
         let _ = prevent_sleep;
@@ -388,9 +636,14 @@ mod tests {
             let missing_child = dir.path().join("nonexistent_subdir").join("file.zip");
             assert_eq!(supports_sparse_files(&missing_child), Some(true));
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             assert_eq!(supports_sparse_files(dir.path()), None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Result depends on mount filesystem (Some(true) on APFS, Some(false) on HFS+/FAT32/exFAT).
+            let _ = supports_sparse_files(dir.path());
         }
 
         // Directory is rejected
@@ -443,6 +696,52 @@ mod tests {
                 .open(&path)
                 .unwrap();
             assert!(check_reclaim_writable(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn test_get_sparse_granularity_minimum() {
+        let dir = tempdir().unwrap();
+        let gran = get_sparse_granularity(dir.path());
+        assert!(
+            gran >= crate::reclamation::puncher::DEFAULT_BLOCK_SIZE,
+            "granularity {} must be >= 4096",
+            gran
+        );
+    }
+
+    #[test]
+    fn test_sleep_guard_acquire_drop_no_leak() {
+        let inactive = SleepGuard::acquire(false);
+        assert!(!inactive.is_active());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(inactive.child_pid(), None);
+        drop(inactive);
+
+        let active = SleepGuard::acquire(true);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let spawned_pid = active.child_pid();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !active.is_active() {
+            assert_eq!(spawned_pid, None);
+        }
+        drop(active);
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(pid) = spawned_pid {
+            // Confirm child exited cleanly and was reaped (no live process or zombie left).
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            assert_eq!(
+                rc, -1,
+                "SleepGuard child pid {} is still alive after drop",
+                pid
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH),
+                "expected ESRCH for reaped SleepGuard child pid {}",
+                pid
+            );
         }
     }
 }
