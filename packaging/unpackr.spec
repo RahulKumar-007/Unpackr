@@ -64,5 +64,11 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/unpackr.desktop
 %{_datadir}/fish/vendor_completions.d/unpackr.fish
 
 %changelog
+* Tue Dec 29 2026 Rahul Kumar <chhonkarrahul1362@gmail.com> - 0.2.1-1
+- GUI layout, resizing, truncation, and button polish
+
+* Tue Dec 29 2026 Rahul Kumar <chhonkarrahul1362@gmail.com> - 0.2.0-1
+- Added pure-Rust RAR4/RAR5 support, encrypted RAR --password, Quick Check, and BLAKE3 verification
+
 * Fri Sep 25 2026 Rahul Kumar <chhonkarrahul1362@gmail.com> - 0.1.0-1
 - Initial release v0.1.0

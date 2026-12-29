@@ -1,7 +1,7 @@
 # Maintainer: Rahul Kumar <chhonkarrahul1362@gmail.com>
 pkgname=unpackr-bin
 _pkgname=unpackr
-pkgver=0.1.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="Low-disk-space archive extraction engine and native GUI"
 arch=('x86_64')
@@ -23,9 +23,9 @@ source=(
     "unpackr-${pkgver}.svg::https://raw.githubusercontent.com/RahulKumar-007/Unpackr/v${pkgver}/extra/unpackr.svg"
 )
 sha256sums=(
-    '5bc3cec2b165cff279af0566e1bf5b0a05a9019fae939439072e11677ab27695'
-    'de3379f04f3326427f6776fd87eaca70c393bd3fb17554f7e8c6f51d81ae8009'
-    '7123dc0c2902622dbf02134c5c6382f9ed16bcb193c9483f631f321d368bd10d'
+    '6075df268edcadc74fbe1db1331051c928c8a14fe6dfd3dac2fbf32efa60186f'
+    '74b9cea9b8a66174a1801564e78696005b4fb2b620bcdbd574a1f71a0392f8f0'
+    '87aa66655eb4efc51865947bf147c6a0ad10d37ba39fd45a8dfef860ae9f77e7'
 )
 
 package() {

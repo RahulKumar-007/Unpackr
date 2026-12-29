@@ -45,6 +45,16 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.1" date="2026-12-29">
+      <description>
+        <p>GUI layout, resizing, and button polish:</p>
+        <ul>
+          <li>Fixed toolbar right-side control alignment, drive meter orientation, archive map legend, and chart Y-axis labels</li>
+          <li>Improved narrow window responsiveness, Plan drawer spacing, modal button clamping, and Escape key handling</li>
+          <li>Added ellipsis truncation for path crumbs and recent archives, improved button contrast, and cleaned Windows verbatim paths</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-29">
       <description>
         <p>RAR4/RAR5 support, Quick Check, and release polish:</p>
