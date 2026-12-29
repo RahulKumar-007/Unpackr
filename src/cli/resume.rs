@@ -132,6 +132,10 @@ pub fn run_resume_with_password(
         delete_archive_after_verify,
         entry_order,
         password,
+        reclaim_mode: crate::reclamation::ReclaimMode::Auto,
+        include_patterns: Vec::new(),
+        exclude_patterns: Vec::new(),
+        dry_run: false,
     };
 
     let mut renderer =

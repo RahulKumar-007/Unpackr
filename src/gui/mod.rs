@@ -722,6 +722,10 @@ mod gui_impl {
                 delete_archive_after_verify: false,
                 entry_order: effective_order,
                 password: None,
+                reclaim_mode: crate::reclamation::ReclaimMode::Auto,
+                include_patterns: Vec::new(),
+                exclude_patterns: Vec::new(),
+                dry_run: false,
             };
 
             let (tx, rx) = mpsc::channel::<WorkerMsg>();
@@ -798,6 +802,10 @@ mod gui_impl {
                 delete_archive_after_verify: false,
                 entry_order: self.settings.entry_order,
                 password: None,
+                reclaim_mode: crate::reclamation::ReclaimMode::Auto,
+                include_patterns: Vec::new(),
+                exclude_patterns: Vec::new(),
+                dry_run: false,
             };
 
             let (tx, rx) = mpsc::channel::<WorkerMsg>();

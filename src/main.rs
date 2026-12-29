@@ -117,6 +117,10 @@ fn run(cli: Cli) -> Result<()> {
                 delete_archive_after_verify,
                 entry_order,
                 password,
+                reclaim_mode: unpackr::reclamation::ReclaimMode::Auto,
+                include_patterns: Vec::new(),
+                exclude_patterns: Vec::new(),
+                dry_run: false,
             };
 
             let mut renderer = unpackr::cli::progress::ProgressRenderer::new(

@@ -72,6 +72,18 @@ pub enum ExtractionError {
     #[error("RAR archive support is not enabled in this build; rebuild with --features rar")]
     RarFeatureDisabled,
 
+    #[error("TAR archive support is not enabled in this build; rebuild with --features tar")]
+    TarFeatureDisabled,
+
+    #[error("7-Zip archive support is not enabled in this build; rebuild with --features sevenz")]
+    SevenZFeatureDisabled,
+
+    #[error("WinZip AES support is not enabled in this build; rebuild with --features zip-aes")]
+    WinZipAesFeatureDisabled,
+
+    #[error("Invalid selection glob pattern: {0}")]
+    InvalidPattern(String),
+
     #[error("Archive error: {0}")]
     Archive(String),
 }

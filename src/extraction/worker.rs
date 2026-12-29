@@ -7,7 +7,10 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crate::archive::{ArchiveEntryMetadata, ZipEntryMetadata};
+use crate::archive::{
+    ArchiveEntryMetadata, CompressionMethod, ZipDecryptor, ZipEncryptionInfo, ZipEntryMetadata,
+    ZipInspector,
+};
 use crate::extraction::collision::CollisionPolicy;
 use crate::extraction::decoder::create_decoder;
 use crate::extraction::error::ExtractionError;
@@ -1001,6 +1004,40 @@ pub enum WorkerResult {
 
 pub struct EntryWorker;
 
+/// Durably syncs a file and (on Unix) its parent directory so crash-safe tail
+/// truncation can never remove source data before the extracted file is durable.
+pub fn fsync_path_and_parent(path: &Path, entry_name: &str) -> Result<(), ExtractionError> {
+    File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| ExtractionError::Io {
+            entry: entry_name.to_string(),
+            source: e,
+        })?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn map_zip_crypto_error(err: anyhow::Error, entry_name: &str) -> ExtractionError {
+    let msg = err.to_string();
+    if msg.to_ascii_lowercase().contains("zip-aes")
+        && msg.to_ascii_lowercase().contains("not enabled")
+    {
+        ExtractionError::WinZipAesFeatureDisabled
+    } else {
+        ExtractionError::Archive(format!(
+            "Failed to decrypt ZIP entry '{}': {}",
+            entry_name, msg
+        ))
+    }
+}
+
 impl EntryWorker {
     /// Streams, decompresses, verifies, and atomically writes a single archive entry.
     pub fn extract_entry(
@@ -1020,6 +1057,246 @@ impl EntryWorker {
             max_compression_ratio,
             None,
         )
+    }
+
+    /// Streams, decompresses, verifies, and atomically writes a single archive entry,
+    /// optionally decrypting encrypted ZIP entries (ZipCrypto / WinZip AES AE-1/AE-2)
+    /// when `password` is supplied. Returns `(WorkerResult, Option<blake3_hex>)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_entry_with_password(
+        archive_file: &mut File,
+        entry: &ZipEntryMetadata,
+        dest_root: &Path,
+        collision_policy: CollisionPolicy,
+        enable_sparse: bool,
+        max_compression_ratio: f64,
+        password: Option<&[u8]>,
+        stream_ctx: Option<&mut StreamReclaimContext<'_>>,
+        fsync_before_rename: bool,
+    ) -> Result<(WorkerResult, Option<String>), ExtractionError> {
+        if !entry.is_encrypted() {
+            let res = Self::extract_entry_with_options(
+                archive_file,
+                entry,
+                dest_root,
+                collision_policy,
+                enable_sparse,
+                max_compression_ratio,
+                stream_ctx,
+            )?;
+            if fsync_before_rename {
+                if let WorkerResult::Extracted { ref path, .. } = res {
+                    fsync_path_and_parent(path, &entry.name)?;
+                }
+            }
+            return Ok((res, None));
+        }
+
+        let Some(pw) = password else {
+            return Err(ExtractionError::EncryptedEntry {
+                entry: entry.name.clone(),
+            });
+        };
+
+        // 0b. Forbidden special device files (block, character, FIFO, socket)
+        if let Err(reason) = check_forbidden_device_type(entry.external_attributes) {
+            return Err(ExtractionError::ForbiddenDeviceType {
+                entry: entry.name.clone(),
+                reason,
+            });
+        }
+
+        // 1. Path sanitization
+        let sanitized =
+            sanitize_entry_path(&entry.name).map_err(|e| ExtractionError::Security {
+                entry: entry.name.clone(),
+                source: e,
+            })?;
+        let target_path =
+            resolve_safe_dest(dest_root, &sanitized).map_err(|e| ExtractionError::Security {
+                entry: entry.name.clone(),
+                source: e,
+            })?;
+
+        // 2. Symlink traversal & poisoning defense
+        check_symlink_traversal(dest_root, &sanitized).map_err(|e| ExtractionError::Security {
+            entry: entry.name.clone(),
+            source: e,
+        })?;
+
+        // 3. Directories (rarely flagged encrypted, handle cleanly)
+        if entry.is_dir {
+            fs::create_dir_all(&target_path).map_err(|e| ExtractionError::Io {
+                entry: entry.name.clone(),
+                source: e,
+            })?;
+            let _ = apply_safe_permissions(&target_path, entry.external_attributes, true);
+            return Ok((WorkerResult::Directory { path: target_path }, None));
+        }
+
+        // 4. Compression bomb defense pre-check
+        if entry.compressed_size > 0 && max_compression_ratio > 0.0 {
+            let ratio = entry.uncompressed_size as f64 / entry.compressed_size as f64;
+            let effective_max_ratio =
+                effective_max_compression_ratio(entry.uncompressed_size, max_compression_ratio);
+            if ratio > effective_max_ratio {
+                return Err(ExtractionError::SuspiciousCompressionRatio {
+                    entry: entry.name.clone(),
+                    ratio,
+                    limit: effective_max_ratio,
+                });
+            }
+        }
+
+        // 5. Inspect Local File Header encryption metadata before touching disk
+        let enc_info = ZipInspector::inspect_entry_encryption(archive_file, entry)
+            .map_err(|e| map_zip_crypto_error(e, &entry.name))?;
+        let actual_method = match enc_info {
+            ZipEncryptionInfo::WinZipAes(info) => CompressionMethod::from_u16(info.actual_method),
+            ZipEncryptionInfo::ZipCrypto { .. } | ZipEncryptionInfo::None => {
+                entry.compression_method
+            }
+        };
+
+        // 6. Symlinks
+        if entry.is_symlink {
+            if let Some(parent) = target_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| ExtractionError::Io {
+                    entry: entry.name.clone(),
+                    source: e,
+                })?;
+            }
+            let resolved_target = match collision_policy.resolve_collision(&target_path) {
+                Ok(Some(path)) => path,
+                Ok(None) => return Ok((WorkerResult::Skipped { path: target_path }, None)),
+                Err(_) => {
+                    return Err(ExtractionError::DestinationCollision {
+                        entry: entry.name.clone(),
+                        path: target_path,
+                    });
+                }
+            };
+            if entry.uncompressed_size > 4096 {
+                return Err(ExtractionError::Archive(format!(
+                    "Symlink target path too long ({} bytes) for entry '{}'",
+                    entry.uncompressed_size, entry.name
+                )));
+            }
+            let target_bytes =
+                Self::read_encrypted_entry_bytes(archive_file, entry, enc_info, actual_method, pw)?;
+            let created = create_safe_symlink(dest_root, entry, resolved_target, &target_bytes)?;
+            let b3 = blake3::hash(&target_bytes).to_hex().to_string();
+            return Ok((
+                WorkerResult::Extracted {
+                    path: created,
+                    uncompressed_bytes: entry.uncompressed_size,
+                    sparse_bytes_saved: 0,
+                },
+                Some(b3),
+            ));
+        }
+
+        // 7. Ensure parent directory exists
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| ExtractionError::Io {
+                entry: entry.name.clone(),
+                source: e,
+            })?;
+        }
+
+        // 8. Collision policy
+        let resolved_target = match collision_policy.resolve_collision(&target_path) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok((WorkerResult::Skipped { path: target_path }, None)),
+            Err(_) => {
+                return Err(ExtractionError::DestinationCollision {
+                    entry: entry.name.clone(),
+                    path: target_path,
+                });
+            }
+        };
+
+        // 9. Validate password / open decryptor BEFORE creating any temp file when possible
+        let io_buf_size = stream_ctx
+            .as_deref()
+            .map(|c| clamp_io_buffer_bytes(c.io_buffer_bytes))
+            .unwrap_or(DEFAULT_IO_BUFFER_BYTES);
+        archive_file
+            .seek(SeekFrom::Start(entry.data_offset))
+            .map_err(|e| ExtractionError::Io {
+                entry: entry.name.clone(),
+                source: e,
+            })?;
+        let decryptor = ZipDecryptor::open(
+            std::io::Read::by_ref(archive_file).take(entry.compressed_size),
+            entry.compressed_size,
+            enc_info,
+            pw,
+        )
+        .map_err(|e| map_zip_crypto_error(e, &entry.name))?;
+
+        // 10. Create temp file for atomic swap (cleaned up on ANY error)
+        let temp_path = temp_file_path_for(&resolved_target, entry.index, false);
+        let temp_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp_path)
+            .map_err(|e| ExtractionError::Io {
+                entry: entry.name.clone(),
+                source: e,
+            })?;
+
+        let extraction_res = Self::stream_decompress_encrypted(
+            decryptor,
+            actual_method,
+            entry,
+            temp_file,
+            enable_sparse,
+            io_buf_size,
+        );
+
+        match extraction_res {
+            Ok((bytes_written, sparse_saved, blake3_hex)) => {
+                let _ = apply_safe_permissions(&temp_path, entry.external_attributes, false);
+                if fsync_before_rename {
+                    if let Err(e) = File::open(&temp_path).and_then(|f| f.sync_all()) {
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(ExtractionError::Io {
+                            entry: entry.name.clone(),
+                            source: e,
+                        });
+                    }
+                }
+                fs::rename(&temp_path, &resolved_target).map_err(|e| {
+                    let _ = fs::remove_file(&temp_path);
+                    ExtractionError::Io {
+                        entry: entry.name.clone(),
+                        source: e,
+                    }
+                })?;
+                if fsync_before_rename {
+                    #[cfg(unix)]
+                    if let Some(parent) = resolved_target.parent() {
+                        if let Ok(dir) = File::open(parent) {
+                            let _ = dir.sync_all();
+                        }
+                    }
+                }
+                Ok((
+                    WorkerResult::Extracted {
+                        path: resolved_target,
+                        uncompressed_bytes: bytes_written,
+                        sparse_bytes_saved: sparse_saved,
+                    },
+                    Some(blake3_hex),
+                ))
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                Err(err)
+            }
+        }
     }
 
     /// Streams, decompresses, verifies, and atomically writes a single archive entry,
@@ -1636,6 +1913,260 @@ impl EntryWorker {
                 })?;
 
         Ok((total_uncompressed_bytes, sparse_saved))
+    }
+
+    fn stream_decompress_encrypted<R: Read>(
+        mut decryptor: ZipDecryptor<R>,
+        actual_method: CompressionMethod,
+        entry: &ZipEntryMetadata,
+        temp_file: File,
+        enable_sparse: bool,
+        io_buf_size: usize,
+    ) -> Result<(u64, u64, String), ExtractionError> {
+        let mut sparse_writer = SparseWriter::new(temp_file, enable_sparse);
+        let mut crc_hasher = entry.has_crc32.then(Hasher::new);
+        let mut b3_hasher = blake3::Hasher::new();
+        let mut total_uncompressed_bytes = 0u64;
+
+        let mut decoder = create_decoder(actual_method, &entry.name)?;
+        let mut in_buf = vec![0u8; io_buf_size];
+        let mut out_buf = vec![0u8; io_buf_size];
+        let mut in_pos = 0usize;
+        let mut in_len = 0usize;
+        let mut eof = false;
+
+        loop {
+            if in_pos == in_len && !eof {
+                let n = decryptor.read(&mut in_buf).map_err(|e| {
+                    ExtractionError::Archive(format!(
+                        "Decryption failed for entry '{}': {}",
+                        entry.name, e
+                    ))
+                })?;
+                if n == 0 {
+                    eof = true;
+                } else {
+                    in_pos = 0;
+                    in_len = n;
+                }
+            }
+
+            if in_pos == in_len && eof && !decoder.has_unfinished_frame() {
+                break;
+            }
+
+            let step = decoder.decode(&in_buf[in_pos..in_len], out_buf.as_mut_slice(), eof)?;
+            in_pos += step.consumed;
+
+            if step.produced > 0 {
+                let next_total = total_uncompressed_bytes
+                    .checked_add(step.produced as u64)
+                    .ok_or_else(|| ExtractionError::SizeMismatch {
+                        entry: entry.name.clone(),
+                        expected: entry.uncompressed_size,
+                        actual: u64::MAX,
+                    })?;
+                if next_total > entry.uncompressed_size {
+                    return Err(ExtractionError::SizeMismatch {
+                        entry: entry.name.clone(),
+                        expected: entry.uncompressed_size,
+                        actual: next_total,
+                    });
+                }
+
+                if let Some(ref mut h) = crc_hasher {
+                    h.update(&out_buf[..step.produced]);
+                }
+                b3_hasher.update(&out_buf[..step.produced]);
+                sparse_writer
+                    .write_chunk(&out_buf[..step.produced])
+                    .map_err(|e| ExtractionError::Io {
+                        entry: entry.name.clone(),
+                        source: e,
+                    })?;
+                total_uncompressed_bytes = next_total;
+            }
+
+            if step.finished {
+                if in_pos < in_len || !eof {
+                    if decoder.supports_multi_stream() {
+                        decoder.reset()?;
+                        continue;
+                    }
+                    break;
+                }
+                break;
+            }
+
+            if step.consumed == 0 && step.produced == 0 {
+                if eof {
+                    return Err(ExtractionError::Archive(format!(
+                        "{} decoder made no progress at EOF on encrypted entry '{}'",
+                        actual_method.as_str(),
+                        entry.name
+                    )));
+                }
+                in_buf.copy_within(in_pos..in_len, 0);
+                let unread = in_len - in_pos;
+                in_pos = 0;
+                in_len = unread;
+                let space = in_buf.len() - in_len;
+                if space == 0 {
+                    return Err(ExtractionError::Archive(format!(
+                        "{} decoder made no progress with full input buffer on encrypted entry '{}'",
+                        actual_method.as_str(),
+                        entry.name
+                    )));
+                }
+                let n = decryptor.read(&mut in_buf[in_len..]).map_err(|e| {
+                    ExtractionError::Archive(format!(
+                        "Decryption failed for entry '{}': {}",
+                        entry.name, e
+                    ))
+                })?;
+                if n == 0 {
+                    eof = true;
+                } else {
+                    in_len += n;
+                }
+            }
+        }
+
+        // Drain any remaining ciphertext so WinZip AES HMAC-SHA1-80 footer verification always runs.
+        if !eof {
+            let mut drain = [0u8; 4096];
+            loop {
+                let n = decryptor.read(&mut drain).map_err(|e| {
+                    ExtractionError::Archive(format!(
+                        "Authentication failed for entry '{}': {}",
+                        entry.name, e
+                    ))
+                })?;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        if !decryptor.is_authenticated() {
+            return Err(ExtractionError::Archive(format!(
+                "Encrypted entry '{}' failed authentication check",
+                entry.name
+            )));
+        }
+
+        if total_uncompressed_bytes != entry.uncompressed_size {
+            return Err(ExtractionError::SizeMismatch {
+                entry: entry.name.clone(),
+                expected: entry.uncompressed_size,
+                actual: total_uncompressed_bytes,
+            });
+        }
+
+        if let Some(h) = crc_hasher {
+            let computed_crc = h.finalize();
+            if computed_crc != entry.crc32 {
+                return Err(ExtractionError::CrcMismatch {
+                    entry: entry.name.clone(),
+                    expected: entry.crc32,
+                    actual: computed_crc,
+                });
+            }
+        }
+
+        let sparse_saved =
+            sparse_writer
+                .finish(entry.uncompressed_size)
+                .map_err(|e| ExtractionError::Io {
+                    entry: entry.name.clone(),
+                    source: e,
+                })?;
+
+        Ok((
+            total_uncompressed_bytes,
+            sparse_saved,
+            b3_hasher.finalize().to_hex().to_string(),
+        ))
+    }
+
+    fn read_encrypted_entry_bytes(
+        archive_file: &mut File,
+        entry: &ZipEntryMetadata,
+        enc_info: ZipEncryptionInfo,
+        actual_method: CompressionMethod,
+        password: &[u8],
+    ) -> Result<Vec<u8>, ExtractionError> {
+        archive_file
+            .seek(SeekFrom::Start(entry.data_offset))
+            .map_err(|e| ExtractionError::Io {
+                entry: entry.name.clone(),
+                source: e,
+            })?;
+        let mut decryptor = ZipDecryptor::open(
+            std::io::Read::by_ref(archive_file).take(entry.compressed_size),
+            entry.compressed_size,
+            enc_info,
+            password,
+        )
+        .map_err(|e| map_zip_crypto_error(e, &entry.name))?;
+
+        let mut compressed = Vec::new();
+        decryptor.read_to_end(&mut compressed).map_err(|e| {
+            ExtractionError::Archive(format!(
+                "Decryption failed for entry '{}': {}",
+                entry.name, e
+            ))
+        })?;
+        if !decryptor.is_authenticated() {
+            return Err(ExtractionError::Archive(format!(
+                "Encrypted entry '{}' failed authentication check",
+                entry.name
+            )));
+        }
+
+        let mut decoder = create_decoder(actual_method, &entry.name)?;
+        let mut data = Vec::with_capacity(entry.uncompressed_size as usize);
+        let mut out_buf = [0u8; 4096];
+        let mut pos = 0usize;
+        loop {
+            let step = decoder.decode(&compressed[pos..], &mut out_buf, true)?;
+            pos += step.consumed;
+            if data.len().saturating_add(step.produced) as u64 > entry.uncompressed_size {
+                return Err(ExtractionError::SizeMismatch {
+                    entry: entry.name.clone(),
+                    expected: entry.uncompressed_size,
+                    actual: (data.len() + step.produced) as u64,
+                });
+            }
+            data.extend_from_slice(&out_buf[..step.produced]);
+            if step.finished {
+                if pos < compressed.len() && decoder.supports_multi_stream() {
+                    decoder.reset()?;
+                    continue;
+                }
+                break;
+            }
+            if step.consumed == 0 && step.produced == 0 {
+                break;
+            }
+        }
+        if data.len() as u64 != entry.uncompressed_size {
+            return Err(ExtractionError::SizeMismatch {
+                entry: entry.name.clone(),
+                expected: entry.uncompressed_size,
+                actual: data.len() as u64,
+            });
+        }
+        if entry.has_crc32 {
+            let computed_crc = crc32fast::hash(&data);
+            if computed_crc != entry.crc32 {
+                return Err(ExtractionError::CrcMismatch {
+                    entry: entry.name.clone(),
+                    expected: entry.crc32,
+                    actual: computed_crc,
+                });
+            }
+        }
+        Ok(data)
     }
 
     fn read_entry_bytes(
