@@ -65,6 +65,28 @@ fn open_tar_decoder(path: &Path, format: ArchiveFormat) -> Result<Box<dyn Read>>
     }
 }
 
+/// Returns `true` only for relative directory entries whose path resolves solely to the
+/// archive root (e.g. `.`, `./`, `.//`, `././`), which `tar -cf out.tar .` emits before
+/// real entries. Never matches `..`, `../`, absolute paths, non-directories, or real names.
+fn is_benign_root_dir_entry(raw_name: &str, is_dir: bool) -> bool {
+    if !is_dir {
+        return false;
+    }
+    let normalized = raw_name.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return false;
+    }
+    let mut saw_dot = false;
+    for comp in normalized.split('/') {
+        match comp {
+            "." => saw_dot = true,
+            "" => {}
+            _ => return false,
+        }
+    }
+    saw_dot
+}
+
 /// Converts a `tar::EntryType` + header mode into normalized POSIX `st_mode` bits (`mode & 0xFFFF`).
 fn normalize_tar_mode(entry_type: EntryType, raw_mode: u32) -> (u32, u32) {
     let perm = raw_mode & 0o7777;
@@ -110,28 +132,39 @@ impl TarInspector {
 
         let mut entries = Vec::new();
         let mut total_uncompressed_size = 0u64;
+        let mut entry_idx = 0usize;
 
         let iter = archive
             .entries()
             .with_context(|| format!("Failed to read TAR entries from {:?}", path))?;
 
-        for (idx, item) in iter.enumerate() {
+        for (raw_idx, item) in iter.enumerate() {
             let entry = item.with_context(|| {
-                format!("Failed to read TAR header for entry {} in {:?}", idx, path)
+                format!(
+                    "Failed to read TAR header for entry {} in {:?}",
+                    raw_idx, path
+                )
             })?;
             let header = entry.header();
             let entry_type = header.entry_type();
 
             let raw_path = entry.path_bytes().iter().copied().collect::<Vec<u8>>();
             let name = String::from_utf8(raw_path)
-                .map_err(|_| anyhow::anyhow!("Non-UTF-8 TAR entry name at index {}", idx))?;
+                .map_err(|_| anyhow::anyhow!("Non-UTF-8 TAR entry name at index {}", raw_idx))?;
+
+            let is_dir = entry_type.is_dir();
+            if is_benign_root_dir_entry(&name, is_dir) {
+                continue;
+            }
+
+            let idx = entry_idx;
+            entry_idx += 1;
 
             let size = header
                 .size()
                 .with_context(|| format!("Invalid size in TAR entry '{}' (index {})", name, idx))?;
             let raw_mode = header.mode().unwrap_or(0);
             let (external_attributes, mode) = normalize_tar_mode(entry_type, raw_mode);
-            let is_dir = entry_type.is_dir();
             let is_symlink = entry_type.is_symlink();
             let symlink_target = if is_symlink {
                 entry
@@ -256,13 +289,25 @@ impl TarExtractor {
             .entries()
             .with_context(|| format!("Failed to read TAR entries from {:?}", path))?;
 
-        for (idx, item) in iter.enumerate() {
+        let mut entry_idx = 0usize;
+        for (raw_idx, item) in iter.enumerate() {
             let mut entry = item.with_context(|| {
-                format!("Failed to read TAR header for entry {} in {:?}", idx, path)
+                format!(
+                    "Failed to read TAR header for entry {} in {:?}",
+                    raw_idx, path
+                )
             })?;
+            let is_dir = entry.header().entry_type().is_dir();
             let raw_path = entry.path_bytes().iter().copied().collect::<Vec<u8>>();
             let name = String::from_utf8(raw_path)
-                .map_err(|_| anyhow::anyhow!("Non-UTF-8 TAR entry name at index {}", idx))?;
+                .map_err(|_| anyhow::anyhow!("Non-UTF-8 TAR entry name at index {}", raw_idx))?;
+
+            if is_benign_root_dir_entry(&name, is_dir) {
+                continue;
+            }
+
+            let idx = entry_idx;
+            entry_idx += 1;
 
             match decide(idx, &name)? {
                 TarEntryDecision::Extract(mut sink) => {
@@ -426,5 +471,26 @@ mod tests {
             .unwrap();
             assert_eq!(stopped, TarPassOutcome::Stopped);
         }
+    }
+
+    #[test]
+    fn test_is_benign_root_dir_entry() {
+        assert!(is_benign_root_dir_entry(".", true));
+        assert!(is_benign_root_dir_entry("./", true));
+        assert!(is_benign_root_dir_entry(".//", true));
+        assert!(is_benign_root_dir_entry("././", true));
+        assert!(is_benign_root_dir_entry(".\\", true));
+
+        assert!(!is_benign_root_dir_entry(".", false));
+        assert!(!is_benign_root_dir_entry("./", false));
+        assert!(!is_benign_root_dir_entry("", true));
+        assert!(!is_benign_root_dir_entry("/", true));
+        assert!(!is_benign_root_dir_entry("/.", true));
+        assert!(!is_benign_root_dir_entry("/./", true));
+        assert!(!is_benign_root_dir_entry("..", true));
+        assert!(!is_benign_root_dir_entry("../", true));
+        assert!(!is_benign_root_dir_entry("./../", true));
+        assert!(!is_benign_root_dir_entry("./foo", true));
+        assert!(!is_benign_root_dir_entry("./foo/", true));
     }
 }

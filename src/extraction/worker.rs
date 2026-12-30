@@ -34,6 +34,141 @@ pub fn clamp_io_buffer_bytes(bytes: usize) -> usize {
     bytes.clamp(MIN_IO_BUFFER_BYTES, MAX_IO_BUFFER_BYTES)
 }
 
+/// Parses `MemAvailable:` (in kB) from `/proc/meminfo` contents into bytes.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_proc_meminfo_available(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Probes the OS for currently available RAM in bytes, if supported.
+pub fn available_ram_bytes() -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_proc_meminfo_available(&contents)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        None
+    }
+}
+
+/// Cached live probe of available RAM (refreshed at most once every 2 seconds)
+/// so high-frequency small-file extraction does not read `/proc/meminfo` per entry.
+pub fn cached_available_ram_bytes() -> Option<u64> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const TTL: Duration = Duration::from_secs(2);
+    type RamProbeCache = Mutex<Option<(Instant, Option<u64>)>>;
+    static CACHE: OnceLock<RamProbeCache> = OnceLock::new();
+
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some((ts, val)) = *guard {
+        if now.duration_since(ts) < TTL {
+            return val;
+        }
+    }
+    let val = available_ram_bytes();
+    *guard = Some((now, val));
+    val
+}
+
+/// Computes an adaptive I/O buffer size based on the caller-configured baseline,
+/// optional available RAM, and the entry's compressed size.
+///
+/// - Under tight RAM (`< 256 MiB`), caps at `1 MiB`; (`< 512 MiB`), caps at `2 MiB`.
+/// - For large sequential reads when RAM allows (`>= 2 GiB` or unknown), scales up to
+///   `8 MiB` (for entries `>= 64 MiB`) or `16 MiB` (for entries `>= 256 MiB`).
+/// - Always clamps the result to `[MIN_IO_BUFFER_BYTES, MAX_IO_BUFFER_BYTES]`.
+pub fn adaptive_io_buffer_bytes(
+    configured: usize,
+    available_ram_bytes: Option<u64>,
+    entry_compressed_size: u64,
+) -> usize {
+    let mut size = clamp_io_buffer_bytes(configured);
+
+    // Scale up for large sequential entries if we are at or above the default baseline.
+    if size >= DEFAULT_IO_BUFFER_BYTES {
+        let ram_allows_large = available_ram_bytes.is_none_or(|r| r >= 2 * 1024 * 1024 * 1024);
+        if ram_allows_large {
+            if entry_compressed_size >= 256 * 1024 * 1024 {
+                size = size.max(16 * 1024 * 1024);
+            } else if entry_compressed_size >= 64 * 1024 * 1024 {
+                size = size.max(8 * 1024 * 1024);
+            }
+        }
+    }
+
+    // Scale down under tight RAM pressure.
+    if let Some(avail) = available_ram_bytes {
+        if avail < 256 * 1024 * 1024 {
+            size = size.min(1024 * 1024);
+        } else if avail < 512 * 1024 * 1024 {
+            size = size.min(2 * 1024 * 1024);
+        }
+    }
+
+    clamp_io_buffer_bytes(size)
+}
+
+/// Reusable scratch buffer pair for streaming decompression across entries.
+/// Avoids reallocating and zero-filling multi-megabyte buffers on every file.
+pub struct IoBufferPool {
+    pub in_buf: Vec<u8>,
+    pub out_buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl IoBufferPool {
+    pub fn new(initial_bytes: usize) -> Self {
+        Self::new_capped(initial_bytes, MAX_IO_BUFFER_BYTES)
+    }
+
+    /// Creates a pool whose buffers never grow beyond `max_bytes` (clamped to safe bounds).
+    pub fn new_capped(initial_bytes: usize, max_bytes: usize) -> Self {
+        let cap = clamp_io_buffer_bytes(max_bytes);
+        let sz = clamp_io_buffer_bytes(initial_bytes).min(cap);
+        Self {
+            in_buf: vec![0u8; sz],
+            out_buf: vec![0u8; sz],
+            max_bytes: cap,
+        }
+    }
+
+    /// Ensures both buffers have length `>= target_bytes` (clamped to safe bounds and `max_bytes`).
+    pub fn ensure_size(&mut self, target_bytes: usize) {
+        let sz = clamp_io_buffer_bytes(target_bytes).min(self.max_bytes);
+        if self.in_buf.len() < sz {
+            self.in_buf.resize(sz, 0);
+        }
+        if self.out_buf.len() < sz {
+            self.out_buf.resize(sz, 0);
+        }
+    }
+
+    /// Returns mutable slices of length `clamped_size` (capped at `max_bytes`) for a single entry.
+    pub fn slices_mut(&mut self, requested_bytes: usize) -> (&mut [u8], &mut [u8]) {
+        let sz = clamp_io_buffer_bytes(requested_bytes).min(self.max_bytes);
+        self.ensure_size(sz);
+        (&mut self.in_buf[..sz], &mut self.out_buf[..sz])
+    }
+}
+
+impl Default for IoBufferPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_IO_BUFFER_BYTES)
+    }
+}
+
 pub struct PunchRequest {
     start: u64,
     end: u64,
@@ -1074,8 +1209,39 @@ impl EntryWorker {
         stream_ctx: Option<&mut StreamReclaimContext<'_>>,
         fsync_before_rename: bool,
     ) -> Result<(WorkerResult, Option<String>), ExtractionError> {
+        Self::extract_entry_with_password_and_buffers(
+            archive_file,
+            entry,
+            dest_root,
+            collision_policy,
+            enable_sparse,
+            max_compression_ratio,
+            password,
+            stream_ctx,
+            fsync_before_rename,
+            None,
+            false,
+        )
+    }
+
+    /// Like [`Self::extract_entry_with_password`], but reuses caller-owned decompression
+    /// scratch buffers across entries and optionally computes BLAKE3 in a single pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_entry_with_password_and_buffers(
+        archive_file: &mut File,
+        entry: &ZipEntryMetadata,
+        dest_root: &Path,
+        collision_policy: CollisionPolicy,
+        enable_sparse: bool,
+        max_compression_ratio: f64,
+        password: Option<&[u8]>,
+        stream_ctx: Option<&mut StreamReclaimContext<'_>>,
+        fsync_before_rename: bool,
+        buffer_pool: Option<&mut IoBufferPool>,
+        compute_blake3: bool,
+    ) -> Result<(WorkerResult, Option<String>), ExtractionError> {
         if !entry.is_encrypted() {
-            let res = Self::extract_entry_with_options(
+            let (res, b3) = Self::extract_entry_with_options_and_buffers(
                 archive_file,
                 entry,
                 dest_root,
@@ -1083,13 +1249,15 @@ impl EntryWorker {
                 enable_sparse,
                 max_compression_ratio,
                 stream_ctx,
+                buffer_pool,
+                compute_blake3,
             )?;
             if fsync_before_rename {
                 if let WorkerResult::Extracted { ref path, .. } = res {
                     fsync_path_and_parent(path, &entry.name)?;
                 }
             }
-            return Ok((res, None));
+            return Ok((res, b3));
         }
 
         let Some(pw) = password else {
@@ -1185,14 +1353,14 @@ impl EntryWorker {
             let target_bytes =
                 Self::read_encrypted_entry_bytes(archive_file, entry, enc_info, actual_method, pw)?;
             let created = create_safe_symlink(dest_root, entry, resolved_target, &target_bytes)?;
-            let b3 = blake3::hash(&target_bytes).to_hex().to_string();
+            let b3 = compute_blake3.then(|| blake3::hash(&target_bytes).to_hex().to_string());
             return Ok((
                 WorkerResult::Extracted {
                     path: created,
                     uncompressed_bytes: entry.uncompressed_size,
                     sparse_bytes_saved: 0,
                 },
-                Some(b3),
+                b3,
             ));
         }
 
@@ -1217,10 +1385,16 @@ impl EntryWorker {
         };
 
         // 9. Validate password / open decryptor BEFORE creating any temp file when possible
-        let io_buf_size = stream_ctx
+        let configured_buf = stream_ctx
             .as_deref()
-            .map(|c| clamp_io_buffer_bytes(c.io_buffer_bytes))
+            .map(|c| c.io_buffer_bytes)
+            .or_else(|| buffer_pool.as_ref().map(|p| p.in_buf.len()))
             .unwrap_or(DEFAULT_IO_BUFFER_BYTES);
+        let io_buf_size = adaptive_io_buffer_bytes(
+            configured_buf,
+            cached_available_ram_bytes(),
+            entry.compressed_size,
+        );
         archive_file
             .seek(SeekFrom::Start(entry.data_offset))
             .map_err(|e| ExtractionError::Io {
@@ -1254,6 +1428,8 @@ impl EntryWorker {
             temp_file,
             enable_sparse,
             io_buf_size,
+            buffer_pool,
+            compute_blake3,
         );
 
         match extraction_res {
@@ -1289,7 +1465,7 @@ impl EntryWorker {
                         uncompressed_bytes: bytes_written,
                         sparse_bytes_saved: sparse_saved,
                     },
-                    Some(blake3_hex),
+                    blake3_hex,
                 ))
             }
             Err(err) => {
@@ -1308,8 +1484,34 @@ impl EntryWorker {
         collision_policy: CollisionPolicy,
         enable_sparse: bool,
         max_compression_ratio: f64,
-        mut stream_ctx: Option<&mut StreamReclaimContext<'_>>,
+        stream_ctx: Option<&mut StreamReclaimContext<'_>>,
     ) -> Result<WorkerResult, ExtractionError> {
+        let (res, _) = Self::extract_entry_with_options_and_buffers(
+            archive_file,
+            entry,
+            dest_root,
+            collision_policy,
+            enable_sparse,
+            max_compression_ratio,
+            stream_ctx,
+            None,
+            false,
+        )?;
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_entry_with_options_and_buffers(
+        archive_file: &mut File,
+        entry: &ZipEntryMetadata,
+        dest_root: &Path,
+        collision_policy: CollisionPolicy,
+        enable_sparse: bool,
+        max_compression_ratio: f64,
+        mut stream_ctx: Option<&mut StreamReclaimContext<'_>>,
+        buffer_pool: Option<&mut IoBufferPool>,
+        compute_blake3: bool,
+    ) -> Result<(WorkerResult, Option<String>), ExtractionError> {
         // 0. Reject encrypted entries before touching disk or punching anything
         if entry.is_encrypted() {
             return Err(ExtractionError::EncryptedEntry {
@@ -1351,7 +1553,7 @@ impl EntryWorker {
                 source: e,
             })?;
             let _ = apply_safe_permissions(&target_path, entry.external_attributes, true);
-            return Ok(WorkerResult::Directory { path: target_path });
+            return Ok((WorkerResult::Directory { path: target_path }, None));
         }
 
         // 4. Handle symlink entries
@@ -1365,7 +1567,7 @@ impl EntryWorker {
 
             let resolved_target = match collision_policy.resolve_collision(&target_path) {
                 Ok(Some(path)) => path,
-                Ok(None) => return Ok(WorkerResult::Skipped { path: target_path }),
+                Ok(None) => return Ok((WorkerResult::Skipped { path: target_path }, None)),
                 Err(_) => {
                     return Err(ExtractionError::DestinationCollision {
                         entry: entry.name.clone(),
@@ -1383,6 +1585,7 @@ impl EntryWorker {
             }
 
             let target_bytes = Self::read_entry_bytes(archive_file, entry)?;
+            let b3 = compute_blake3.then(|| blake3::hash(&target_bytes).to_hex().to_string());
             let target_str = String::from_utf8(target_bytes).map_err(|_| {
                 ExtractionError::Archive(format!(
                     "Symlink target for entry '{}' is not valid UTF-8",
@@ -1425,11 +1628,14 @@ impl EntryWorker {
                     }
                 })?;
 
-                return Ok(WorkerResult::Extracted {
-                    path: resolved_target,
-                    uncompressed_bytes: entry.uncompressed_size,
-                    sparse_bytes_saved: 0,
-                });
+                return Ok((
+                    WorkerResult::Extracted {
+                        path: resolved_target,
+                        uncompressed_bytes: entry.uncompressed_size,
+                        sparse_bytes_saved: 0,
+                    },
+                    b3,
+                ));
             }
 
             #[cfg(not(unix))]
@@ -1468,7 +1674,7 @@ impl EntryWorker {
         // 7. Collision policy check
         let resolved_target = match collision_policy.resolve_collision(&target_path) {
             Ok(Some(path)) => path,
-            Ok(None) => return Ok(WorkerResult::Skipped { path: target_path }),
+            Ok(None) => return Ok((WorkerResult::Skipped { path: target_path }, None)),
             Err(_) => {
                 return Err(ExtractionError::DestinationCollision {
                     entry: entry.name.clone(),
@@ -1506,11 +1712,18 @@ impl EntryWorker {
             ctx.next_punch_cursor = entry.data_offset;
             ctx.punched_this_entry = 0;
         }
-        let extraction_res =
-            Self::stream_decompress(archive_file, entry, temp_file, enable_sparse, stream_ctx);
+        let extraction_res = Self::stream_decompress(
+            archive_file,
+            entry,
+            temp_file,
+            enable_sparse,
+            stream_ctx,
+            buffer_pool,
+            compute_blake3,
+        );
 
         match extraction_res {
-            Ok((bytes_written, sparse_saved)) => {
+            Ok((bytes_written, sparse_saved, b3)) => {
                 // Apply safe sanitized permissions before atomic rename
                 let _ = apply_safe_permissions(&temp_path, entry.external_attributes, false);
 
@@ -1523,11 +1736,14 @@ impl EntryWorker {
                     }
                 })?;
 
-                Ok(WorkerResult::Extracted {
-                    path: resolved_target,
-                    uncompressed_bytes: bytes_written,
-                    sparse_bytes_saved: sparse_saved,
-                })
+                Ok((
+                    WorkerResult::Extracted {
+                        path: resolved_target,
+                        uncompressed_bytes: bytes_written,
+                        sparse_bytes_saved: sparse_saved,
+                    },
+                    b3,
+                ))
             }
             Err(err) => {
                 // Cleanup temp file on failure
@@ -1722,9 +1938,12 @@ impl EntryWorker {
         temp_file: File,
         enable_sparse: bool,
         mut stream_ctx: Option<&mut StreamReclaimContext<'_>>,
-    ) -> Result<(u64, u64), ExtractionError> {
+        buffer_pool: Option<&mut IoBufferPool>,
+        compute_blake3: bool,
+    ) -> Result<(u64, u64, Option<String>), ExtractionError> {
         let mut sparse_writer = SparseWriter::new(temp_file, enable_sparse);
         let mut hasher = Hasher::new();
+        let mut b3_hasher = compute_blake3.then(blake3::Hasher::new);
         let mut total_uncompressed_bytes = 0u64;
         let entry_end = entry.checked_data_end_offset().ok_or_else(|| {
             ExtractionError::Archive(format!("Entry '{}' data range overflows u64", entry.name))
@@ -1741,18 +1960,30 @@ impl EntryWorker {
                 source: e,
             })?;
 
-        let io_buf_size = stream_ctx
+        let configured_buf = stream_ctx
             .as_deref()
-            .map(|c| clamp_io_buffer_bytes(c.io_buffer_bytes))
+            .map(|c| c.io_buffer_bytes)
+            .or_else(|| buffer_pool.as_ref().map(|p| p.in_buf.len()))
             .unwrap_or(DEFAULT_IO_BUFFER_BYTES);
+        let io_buf_size = adaptive_io_buffer_bytes(
+            configured_buf,
+            cached_available_ram_bytes(),
+            entry.compressed_size,
+        );
 
         let mut decoder = create_decoder(entry.compression_method, &entry.name)?;
 
-        // Unified streaming loop with caller-owned buffers:
+        // Unified streaming loop with caller-owned (optionally pooled) buffers:
         // unread bytes remain strictly inside `in_buf[in_pos..in_len]` and are NEVER
         // counted in `confirmed_consumed`, so mid-entry hole punching is safe for ALL codecs.
-        let mut in_buf = vec![0u8; io_buf_size];
-        let mut out_buf = vec![0u8; io_buf_size];
+        let mut local_pool;
+        let (in_buf, out_buf) = match buffer_pool {
+            Some(pool) => pool.slices_mut(io_buf_size),
+            None => {
+                local_pool = IoBufferPool::new(io_buf_size);
+                local_pool.slices_mut(io_buf_size)
+            }
+        };
         let mut in_pos = 0usize;
         let mut in_len = 0usize;
         let mut remaining_in_archive = entry.compressed_size;
@@ -1787,7 +2018,7 @@ impl EntryWorker {
                 break;
             }
 
-            let step = decoder.decode(&in_buf[in_pos..in_len], out_buf.as_mut_slice(), eof)?;
+            let step = decoder.decode(&in_buf[in_pos..in_len], out_buf, eof)?;
             in_pos += step.consumed;
 
             if step.produced > 0 {
@@ -1807,6 +2038,9 @@ impl EntryWorker {
                 }
 
                 hasher.update(&out_buf[..step.produced]);
+                if let Some(ref mut b3) = b3_hasher {
+                    b3.update(&out_buf[..step.produced]);
+                }
                 sparse_writer
                     .write_chunk(&out_buf[..step.produced])
                     .map_err(|e| ExtractionError::Io {
@@ -1912,9 +2146,11 @@ impl EntryWorker {
                     source: e,
                 })?;
 
-        Ok((total_uncompressed_bytes, sparse_saved))
+        let blake3_hex = b3_hasher.map(|h| h.finalize().to_hex().to_string());
+        Ok((total_uncompressed_bytes, sparse_saved, blake3_hex))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream_decompress_encrypted<R: Read>(
         mut decryptor: ZipDecryptor<R>,
         actual_method: CompressionMethod,
@@ -1922,22 +2158,30 @@ impl EntryWorker {
         temp_file: File,
         enable_sparse: bool,
         io_buf_size: usize,
-    ) -> Result<(u64, u64, String), ExtractionError> {
+        buffer_pool: Option<&mut IoBufferPool>,
+        compute_blake3: bool,
+    ) -> Result<(u64, u64, Option<String>), ExtractionError> {
         let mut sparse_writer = SparseWriter::new(temp_file, enable_sparse);
         let mut crc_hasher = entry.has_crc32.then(Hasher::new);
-        let mut b3_hasher = blake3::Hasher::new();
+        let mut b3_hasher = compute_blake3.then(blake3::Hasher::new);
         let mut total_uncompressed_bytes = 0u64;
 
         let mut decoder = create_decoder(actual_method, &entry.name)?;
-        let mut in_buf = vec![0u8; io_buf_size];
-        let mut out_buf = vec![0u8; io_buf_size];
+        let mut local_pool;
+        let (in_buf, out_buf) = match buffer_pool {
+            Some(pool) => pool.slices_mut(io_buf_size),
+            None => {
+                local_pool = IoBufferPool::new(io_buf_size);
+                local_pool.slices_mut(io_buf_size)
+            }
+        };
         let mut in_pos = 0usize;
         let mut in_len = 0usize;
         let mut eof = false;
 
         loop {
             if in_pos == in_len && !eof {
-                let n = decryptor.read(&mut in_buf).map_err(|e| {
+                let n = decryptor.read(in_buf).map_err(|e| {
                     ExtractionError::Archive(format!(
                         "Decryption failed for entry '{}': {}",
                         entry.name, e
@@ -1955,7 +2199,7 @@ impl EntryWorker {
                 break;
             }
 
-            let step = decoder.decode(&in_buf[in_pos..in_len], out_buf.as_mut_slice(), eof)?;
+            let step = decoder.decode(&in_buf[in_pos..in_len], out_buf, eof)?;
             in_pos += step.consumed;
 
             if step.produced > 0 {
@@ -1977,7 +2221,9 @@ impl EntryWorker {
                 if let Some(ref mut h) = crc_hasher {
                     h.update(&out_buf[..step.produced]);
                 }
-                b3_hasher.update(&out_buf[..step.produced]);
+                if let Some(ref mut b3) = b3_hasher {
+                    b3.update(&out_buf[..step.produced]);
+                }
                 sparse_writer
                     .write_chunk(&out_buf[..step.produced])
                     .map_err(|e| ExtractionError::Io {
@@ -2084,7 +2330,7 @@ impl EntryWorker {
         Ok((
             total_uncompressed_bytes,
             sparse_saved,
-            b3_hasher.finalize().to_hex().to_string(),
+            b3_hasher.map(|h| h.finalize().to_hex().to_string()),
         ))
     }
 
@@ -2584,5 +2830,99 @@ mod tests {
         let fin_ov = handle.finalize().unwrap();
         assert_eq!(fin_ov.path, existing);
         assert_eq!(std::fs::read(&existing).unwrap(), b"new");
+    }
+
+    #[test]
+    fn test_adaptive_io_buffer_bytes_and_pool_reuse() {
+        // Default scales up for large sequential entries when RAM is generous
+        assert_eq!(
+            adaptive_io_buffer_bytes(
+                DEFAULT_IO_BUFFER_BYTES,
+                Some(8 * 1024 * 1024 * 1024),
+                128 * 1024 * 1024
+            ),
+            8 * 1024 * 1024
+        );
+        assert_eq!(
+            adaptive_io_buffer_bytes(
+                DEFAULT_IO_BUFFER_BYTES,
+                Some(8 * 1024 * 1024 * 1024),
+                512 * 1024 * 1024
+            ),
+            16 * 1024 * 1024
+        );
+        // Tight RAM caps buffer size down
+        assert_eq!(
+            adaptive_io_buffer_bytes(
+                DEFAULT_IO_BUFFER_BYTES,
+                Some(128 * 1024 * 1024),
+                512 * 1024 * 1024
+            ),
+            1024 * 1024
+        );
+        assert_eq!(
+            adaptive_io_buffer_bytes(
+                DEFAULT_IO_BUFFER_BYTES,
+                Some(384 * 1024 * 1024),
+                512 * 1024 * 1024
+            ),
+            2 * 1024 * 1024
+        );
+        // Explicit tiny value stays clamped above MIN_IO_BUFFER_BYTES
+        assert_eq!(
+            adaptive_io_buffer_bytes(1024, Some(8 * 1024 * 1024 * 1024), 1024),
+            MIN_IO_BUFFER_BYTES
+        );
+
+        // IoBufferPool grows on demand and reuses allocation without shrinking
+        let mut pool = IoBufferPool::new(MIN_IO_BUFFER_BYTES);
+        let (in_s, out_s) = pool.slices_mut(MIN_IO_BUFFER_BYTES);
+        assert_eq!(in_s.len(), MIN_IO_BUFFER_BYTES);
+        assert_eq!(out_s.len(), MIN_IO_BUFFER_BYTES);
+        let (in_s2, out_s2) = pool.slices_mut(256 * 1024);
+        assert_eq!(in_s2.len(), 256 * 1024);
+        assert_eq!(out_s2.len(), 256 * 1024);
+        assert!(pool.in_buf.len() >= 256 * 1024);
+        let (in_s3, _) = pool.slices_mut(MIN_IO_BUFFER_BYTES);
+        assert_eq!(in_s3.len(), MIN_IO_BUFFER_BYTES);
+        assert!(pool.in_buf.len() >= 256 * 1024);
+
+        // Capped pool never grows beyond its configured ceiling
+        let mut capped = IoBufferPool::new_capped(MIN_IO_BUFFER_BYTES, 256 * 1024);
+        let (cin, cout) = capped.slices_mut(16 * 1024 * 1024);
+        assert_eq!(cin.len(), 256 * 1024);
+        assert_eq!(cout.len(), 256 * 1024);
+        assert_eq!(capped.in_buf.len(), 256 * 1024);
+    }
+
+    #[test]
+    fn test_parse_proc_meminfo_and_available_ram_probe() {
+        let sample = "\
+MemTotal:       16384000 kB
+MemFree:         2048000 kB
+MemAvailable:    8192000 kB
+Buffers:          512000 kB
+";
+        assert_eq!(
+            parse_proc_meminfo_available(sample),
+            Some(8_192_000u64 * 1024)
+        );
+        assert_eq!(parse_proc_meminfo_available("MemTotal: 1024 kB\n"), None);
+        assert_eq!(
+            parse_proc_meminfo_available("MemAvailable: nope kB\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_meminfo_available(&format!("MemAvailable: {} kB\n", u64::MAX)),
+            None
+        );
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let live = available_ram_bytes();
+            assert!(live.is_some_and(|v| v > 0));
+            let cached = cached_available_ram_bytes();
+            assert!(cached.is_some_and(|v| v > 0));
+        }
     }
 }

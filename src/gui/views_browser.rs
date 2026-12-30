@@ -126,6 +126,7 @@ pub fn folder_descendant_files(
 }
 
 /// Returns `(checked, indeterminate)` for a browser row given the selected file path set.
+/// Streams over `entries` without allocating a temporary `Vec<String>` per visible row.
 pub fn row_selection_state(
     row: &DisplayRow,
     entries: &[ArchiveEntryMetadata],
@@ -134,12 +135,39 @@ pub fn row_selection_state(
     if !row.is_dir {
         return (selected.contains(&row.path), false);
     }
-    let files = folder_descendant_files(entries, &row.path);
-    if files.is_empty() {
-        return (selected.contains(&row.path), false);
+    if selected.is_empty() {
+        return (false, false);
     }
-    let hit = files.iter().filter(|f| selected.contains(*f)).count();
-    (hit == files.len(), hit > 0 && hit < files.len())
+    let mut total = 0usize;
+    let mut hit = 0usize;
+    for e in entries {
+        if e.is_dir {
+            continue;
+        }
+        let matches = if row.path.is_empty() {
+            true
+        } else if row.path.ends_with('/') {
+            e.name.starts_with(row.path.as_str())
+        } else {
+            e.name.len() > row.path.len()
+                && e.name.starts_with(row.path.as_str())
+                && e.name.as_bytes()[row.path.len()] == b'/'
+        };
+        if matches {
+            total += 1;
+            if selected.contains(&e.name) {
+                hit += 1;
+            }
+            if hit > 0 && hit < total {
+                return (false, true);
+            }
+        }
+    }
+    if total == 0 {
+        (selected.contains(&row.path), false)
+    } else {
+        (hit == total, hit > 0 && hit < total)
+    }
 }
 
 /// Toggles selection for a single file or recursively for a folder row.
@@ -1905,5 +1933,67 @@ mod tests {
         assert_eq!(search_rows.len(), 1);
         assert_eq!(search_rows[0].path, "assets/data.bin");
         assert_eq!(search_rows[0].codec, "RAR5-m5");
+    }
+
+    #[test]
+    fn test_row_selection_state_root_and_mixed() {
+        let entries = vec![
+            make_entry(0, "a.txt", false, 10, 10, CompressionMethod::Stored),
+            make_entry(1, "sub/b.txt", false, 20, 20, CompressionMethod::Stored),
+            make_entry(2, "sub/c.txt", false, 30, 30, CompressionMethod::Stored),
+        ];
+        let dir_row = |path: &str| DisplayRow {
+            path: path.to_string(),
+            display_name: path.to_string(),
+            is_dir: true,
+            depth: 0,
+            size: 0,
+            packed: 0,
+            codec: String::new(),
+            is_expanded: false,
+        };
+
+        // Empty selection
+        let mut sel = HashSet::new();
+        assert_eq!(
+            row_selection_state(&dir_row(""), &entries, &sel),
+            (false, false)
+        );
+
+        // Root empty path matches all entries (must agree with folder_descendant_files)
+        sel.insert("a.txt".to_string());
+        assert_eq!(
+            row_selection_state(&dir_row(""), &entries, &sel),
+            (false, true)
+        );
+        sel.insert("sub/b.txt".to_string());
+        sel.insert("sub/c.txt".to_string());
+        assert_eq!(
+            row_selection_state(&dir_row(""), &entries, &sel),
+            (true, false)
+        );
+
+        // Subdir with and without trailing slash
+        assert_eq!(
+            row_selection_state(&dir_row("sub"), &entries, &sel),
+            (true, false)
+        );
+        assert_eq!(
+            row_selection_state(&dir_row("sub/"), &entries, &sel),
+            (true, false)
+        );
+
+        // Mixed selection in both orders
+        sel.remove("sub/c.txt");
+        assert_eq!(
+            row_selection_state(&dir_row("sub"), &entries, &sel),
+            (false, true)
+        );
+        sel.remove("sub/b.txt");
+        sel.insert("sub/c.txt".to_string());
+        assert_eq!(
+            row_selection_state(&dir_row("sub"), &entries, &sel),
+            (false, true)
+        );
     }
 }

@@ -205,8 +205,14 @@ impl StateTracker {
             }
         }
 
-        // If no entries have been reclaimed yet, the archive must match the exact initial hash.
-        if self.manifest.reclaimed_count() == 0 {
+        // If no entries have been reclaimed or partially hole-punched yet,
+        // the archive must match the exact initial hash.
+        let has_any_punch = self
+            .manifest
+            .entries
+            .values()
+            .any(|e| e.last_punched_offset.is_some());
+        if self.manifest.reclaimed_count() == 0 && !has_any_punch {
             let current_identity = if is_multi_volume_rar {
                 compute_multivolume_identity(&self.manifest.archive.volumes).with_context(|| {
                     format!(
@@ -317,6 +323,7 @@ impl StateTracker {
         if let Some(record) = self.manifest.entries.get_mut(name) {
             record.state = EntryState::Extracting;
             self.touch();
+            self.manifest_needs_save = true;
         }
     }
 

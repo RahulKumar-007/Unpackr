@@ -1,7 +1,10 @@
 pub mod collision;
 pub mod decoder;
 pub mod engine;
+#[cfg(feature = "rar")]
+mod engine_rar;
 pub mod error;
+mod preflight;
 pub mod sparse_writer;
 pub mod worker;
 

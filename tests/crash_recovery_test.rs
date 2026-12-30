@@ -359,3 +359,320 @@ fn test_cli_cancel_command() {
     let manifest_path = dest_dir.path().join(".unpackr");
     assert!(!manifest_path.exists());
 }
+
+#[cfg(feature = "rar")]
+mod rar_crash_recovery_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn rar_binary_available() -> bool {
+        Command::new("rar")
+            .arg("-?")
+            .output()
+            .map(|_| true)
+            .unwrap_or(false)
+    }
+
+    fn deterministic_payload(seed: u8, len: usize) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(len);
+        let mut state: u32 = 0x9E37_79B9 ^ (seed as u32 * 0x0101_0101);
+        while buf.len() < len {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let chunk = [
+                (state & 0xff) as u8,
+                ((state >> 8) & 0xff) as u8,
+                ((state >> 16) & 0xff) as u8,
+                ((state >> 24) & 0xff) as u8,
+                seed,
+                seed.wrapping_mul(37),
+                (buf.len() & 0xff) as u8,
+                ((buf.len() >> 8) & 0xff) as u8,
+            ];
+            let take = chunk.len().min(len - buf.len());
+            buf.extend_from_slice(&chunk[..take]);
+        }
+        buf
+    }
+
+    fn create_rar5_archive(
+        archive_path: &Path,
+        src_dir: &Path,
+        solid: bool,
+        file_count: usize,
+        file_size: usize,
+    ) -> Vec<(String, Vec<u8>)> {
+        let mut expected = Vec::with_capacity(file_count);
+        let mut inputs = Vec::with_capacity(file_count);
+        for i in 0..file_count {
+            let name = format!("rar_entry_{:02}.bin", i);
+            let data = deterministic_payload(i as u8 + 1, file_size);
+            let path = src_dir.join(&name);
+            fs::write(&path, &data).unwrap();
+            expected.push((name, data));
+            inputs.push(path);
+        }
+
+        let solid_flag = if solid { "-s" } else { "-s-" };
+        let mut cmd = Command::new("rar");
+        cmd.args([
+            "a",
+            "-idq",
+            "-ma5",
+            "-m3",
+            solid_flag,
+            "-ep1",
+            archive_path.to_str().unwrap(),
+        ]);
+        for input in &inputs {
+            cmd.arg(input);
+        }
+        let out = cmd.output().expect("Failed to execute `rar` CLI");
+        assert!(
+            out.status.success(),
+            "`rar` failed creating archive: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        expected
+    }
+
+    fn wait_for_mid_entry_and_kill(
+        child: &mut std::process::Child,
+        manifest_path: &Path,
+        require_reclaimed_entry: bool,
+    ) -> serde_json::Value {
+        let start = std::time::Instant::now();
+        let timeout = Duration::from_secs(15);
+
+        let mut saw_manifest = false;
+        let mut condition_met = false;
+
+        while start.elapsed() < timeout {
+            if let Ok(content) = fs::read_to_string(manifest_path) {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
+                    saw_manifest = true;
+                    if let Some(entries) = parsed["entries"].as_object() {
+                        let has_reclaimed = entries
+                            .values()
+                            .any(|e| e.get("state").and_then(|s| s.as_str()) == Some("Reclaimed"));
+                        let has_progress = entries
+                            .values()
+                            .any(|e| e.get("state").and_then(|s| s.as_str()) != Some("Pending"));
+
+                        if (require_reclaimed_entry && has_reclaimed)
+                            || (!require_reclaimed_entry && has_progress)
+                        {
+                            condition_met = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!(
+                    "Child process exited prematurely with status {} before mid-entry condition was met (saw_manifest={}, require_reclaimed_entry={})",
+                    status, saw_manifest, require_reclaimed_entry
+                );
+            }
+
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(
+            saw_manifest,
+            "Manifest was not created in time by child process"
+        );
+        assert!(
+            condition_met,
+            "Timed out waiting for mid-entry condition (require_reclaimed_entry={})",
+            require_reclaimed_entry
+        );
+
+        let still_running = child.try_wait().expect("try_wait failed").is_none();
+
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+
+        assert!(
+            still_running,
+            "Child process had already finished before SIGKILL was delivered"
+        );
+
+        let manifest_content = fs::read_to_string(manifest_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&manifest_content)
+            .expect("Manifest must be valid JSON even after SIGKILL");
+        assert_eq!(parsed["version"], 1);
+        parsed
+    }
+
+    #[test]
+    fn test_sigkill_mid_entry_recovery_rar5_reclaimed() {
+        if !rar_binary_available() {
+            eprintln!("Skipping RAR5 reclaimed SIGKILL test: `rar` binary not found");
+            return;
+        }
+
+        let work_dir = tempdir().unwrap();
+        let src_dir = work_dir.path().join("src");
+        let dest_dir = work_dir.path().join("dest");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let archive_path = work_dir.path().join("nonsolid.rar");
+        let expected = create_rar5_archive(&archive_path, &src_dir, false, 6, 4 * 1024 * 1024);
+
+        let bin_path = env!("CARGO_BIN_EXE_unpackr");
+        let mut child = Command::new(bin_path)
+            .args([
+                "extract",
+                archive_path.to_str().unwrap(),
+                dest_dir.to_str().unwrap(),
+                "--reclaim-archive",
+                "--yes",
+            ])
+            .spawn()
+            .expect("Failed to spawn unpackr child process");
+
+        let manifest_path = dest_dir.join(".unpackr/manifest.json");
+        let parsed = wait_for_mid_entry_and_kill(&mut child, &manifest_path, true);
+        let has_persisted_reclaim = parsed["entries"].as_object().is_some_and(|entries| {
+            entries
+                .values()
+                .any(|e| e.get("state").and_then(|s| s.as_str()) == Some("Reclaimed"))
+        });
+        assert!(
+            has_persisted_reclaim,
+            "Expected at least one reclaimed entry in manifest after SIGKILL"
+        );
+
+        let resume_output = Command::new(bin_path)
+            .args([
+                "resume",
+                dest_dir.to_str().unwrap(),
+                "--reclaim-archive",
+                "--yes",
+            ])
+            .output()
+            .expect("Failed to execute unpackr resume");
+        assert!(
+            resume_output.status.success(),
+            "Resume failed on non-solid reclaimed RAR5: {}",
+            String::from_utf8_lossy(&resume_output.stderr)
+        );
+
+        for (name, data) in &expected {
+            let fpath = dest_dir.join(name);
+            let actual = fs::read(&fpath)
+                .unwrap_or_else(|e| panic!("Missing extracted file {:?}: {}", fpath, e));
+            assert_eq!(
+                actual.len(),
+                data.len(),
+                "Size mismatch for {} after RAR5 reclaimed resume",
+                name
+            );
+            assert_eq!(
+                actual, *data,
+                "Content mismatch for {} after RAR5 reclaimed resume",
+                name
+            );
+        }
+
+        let verify_output = Command::new(bin_path)
+            .args(["verify", dest_dir.to_str().unwrap()])
+            .output()
+            .expect("Failed to execute unpackr verify");
+        assert!(
+            verify_output.status.success(),
+            "verify failed: {}",
+            String::from_utf8_lossy(&verify_output.stderr)
+        );
+        let verify_str = String::from_utf8_lossy(&verify_output.stdout);
+        assert!(
+            verify_str.contains("Integrity Status:     PASS"),
+            "Unexpected verify output: {}",
+            verify_str
+        );
+    }
+
+    #[test]
+    fn test_sigkill_mid_entry_recovery_rar5_solid() {
+        if !rar_binary_available() {
+            eprintln!("Skipping RAR5 solid SIGKILL test: `rar` binary not found");
+            return;
+        }
+
+        let work_dir = tempdir().unwrap();
+        let src_dir = work_dir.path().join("src");
+        let dest_dir = work_dir.path().join("dest");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let archive_path = work_dir.path().join("solid.rar");
+        let expected = create_rar5_archive(&archive_path, &src_dir, true, 6, 4 * 1024 * 1024);
+
+        let bin_path = env!("CARGO_BIN_EXE_unpackr");
+        let mut child = Command::new(bin_path)
+            .args([
+                "extract",
+                archive_path.to_str().unwrap(),
+                dest_dir.to_str().unwrap(),
+            ])
+            .spawn()
+            .expect("Failed to spawn unpackr child process");
+
+        let manifest_path = dest_dir.join(".unpackr/manifest.json");
+        let _parsed = wait_for_mid_entry_and_kill(&mut child, &manifest_path, false);
+
+        let resume_output = Command::new(bin_path)
+            .args(["resume", dest_dir.to_str().unwrap()])
+            .output()
+            .expect("Failed to execute unpackr resume");
+        assert!(
+            resume_output.status.success(),
+            "Resume failed on solid RAR5: {}",
+            String::from_utf8_lossy(&resume_output.stderr)
+        );
+
+        for (name, data) in &expected {
+            let fpath = dest_dir.join(name);
+            let actual = fs::read(&fpath)
+                .unwrap_or_else(|e| panic!("Missing extracted file {:?}: {}", fpath, e));
+            assert_eq!(
+                actual.len(),
+                data.len(),
+                "Size mismatch for {} after RAR5 solid resume",
+                name
+            );
+            assert_eq!(
+                actual, *data,
+                "Content mismatch for {} after RAR5 solid resume",
+                name
+            );
+        }
+
+        let verify_output = Command::new(bin_path)
+            .args(["verify", dest_dir.to_str().unwrap()])
+            .output()
+            .expect("Failed to execute unpackr verify");
+        assert!(
+            verify_output.status.success(),
+            "verify failed: {}",
+            String::from_utf8_lossy(&verify_output.stderr)
+        );
+        let verify_str = String::from_utf8_lossy(&verify_output.stdout);
+        assert!(
+            verify_str.contains("Integrity Status:     PASS"),
+            "Unexpected verify output: {}",
+            verify_str
+        );
+    }
+}

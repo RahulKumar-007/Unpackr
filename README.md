@@ -93,7 +93,9 @@ Built with **pure Rust** (`MIT OR Apache-2.0`, zero C/C++ toolchain, no propriet
 | **Desktop App** | Clean Finder-style GUI with **System / Light / Dark** themes, drag-and-drop ZIP/RAR/TAR/7Z loading, masked **in-memory password modal**, **tail-truncate selector**, **selective file checkboxes**, keyboard shortcuts (`Ctrl+O`, `Ctrl+F`, `Space`, `Ctrl+,`), a **40×6 live archive map**, **Pause / Stop safely**, and one-click **Resume**. |
 | **Crash-Safe Resume & Sleep Guard** | Recovery manifest tracks every entry's state (including `reclaim_mode` and tail-truncation offset) so you can pause, stop, or resume cleanly; OS sleep is inhibited during active extractions (`--allow-sleep` opts out). |
 | **Security Hardening** | Blocks Zip/RAR/TAR/7Z Slip traversal, escaping symlinks, Unix device nodes, decompression bombs, and strips SUID/SGID/world-writable bits; atomic rename writes. |
-| **Fast Streaming CLI** | Low memory footprint, live progress bar, `--progress-json` streaming events, and shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`). |
+| **Fast Streaming CLI** | Low memory footprint, **parallel standard extraction** (sequential in reclaim mode), capped adaptive buffer pooling, optional `--fast-verify` mode, live progress bar, `--progress-json` streaming events, and shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`). |
+| **Responsive & Tuned** | Background-threaded GUI inspection, planning, and Quick Check (stays fluid on 10k+ entry archives); LTO-tuned, stripped release builds (`cargo build --release`). |
+| **Hardened & Stress-Tested** | Modularized parsers/engines (`rar4_scan`, `rar5_scan`, `engine_rar`, `preflight`), `proptest` fuzzing (18,500+ adversarial inputs), and automated `SIGKILL` recovery cycles across ZIP `TailTruncate`, non-solid reclaimed RAR5, and solid RAR5. |
 
 ---
 
@@ -117,8 +119,9 @@ unpackr check archive.tar.zst ./output --report reports/check.json
 unpackr inspect archive.rar
 unpackr plan archive.7z ./output --report reports/plan.txt
 
-# 3. Extract safely (dry-run first, or add --reclaim-archive to free space as you go)
+# 3. Extract safely (dry-run first, --fast-verify skips BLAKE3/batched fsync in standard mode, or --reclaim-archive)
 unpackr extract archive.zip ./output --dry-run
+unpackr extract archive.zip ./output --fast-verify
 unpackr extract archive.zip ./output --reclaim-archive --reclaim-mode tail-truncate
 
 # 4. Encrypted or selective extraction (password kept in memory only)

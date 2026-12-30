@@ -416,6 +416,10 @@ pub enum Commands {
         #[arg(long)]
         dry_run: bool,
 
+        /// Skip single-pass BLAKE3 hashing and batched parent-directory fsync in read-only standard mode (CRC-32 and size checks remain active)
+        #[arg(long)]
+        fast_verify: bool,
+
         /// Allow the OS to sleep during long extractions (by default sleep is inhibited while extracting)
         #[arg(long)]
         allow_sleep: bool,
@@ -770,6 +774,7 @@ mod tests {
             "--exclude",
             "secret/*",
             "--dry-run",
+            "--fast-verify",
         ])
         .unwrap();
         match cli.command {
@@ -778,12 +783,14 @@ mod tests {
                 include,
                 exclude,
                 dry_run,
+                fast_verify,
                 ..
             }) => {
                 assert_eq!(reclaim_mode, CliReclaimMode::TailTruncate);
                 assert_eq!(include, vec!["*.txt"]);
                 assert_eq!(exclude, vec!["secret/*"]);
                 assert!(dry_run);
+                assert!(fast_verify);
             }
             _ => panic!("expected Extract command"),
         }

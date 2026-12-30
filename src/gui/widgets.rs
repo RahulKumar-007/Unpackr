@@ -726,7 +726,13 @@ fn classify_cell(
     }
 
     let mut reclaimed_overlap = 0u64;
-    for &(rs, re) in reclaimed_ranges {
+    // Use binary search over sorted non-overlapping ranges so massive archives with many
+    // reclaimed intervals stay O(log N) per cell instead of O(N).
+    let start_idx = reclaimed_ranges.partition_point(|&(_, re)| re <= c_start);
+    for &(rs, re) in &reclaimed_ranges[start_idx..] {
+        if rs >= c_end {
+            break;
+        }
         let os = c_start.max(rs);
         let oe = c_end.min(re);
         if oe > os {

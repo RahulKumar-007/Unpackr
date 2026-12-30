@@ -88,6 +88,7 @@ fn run(cli: Cli) -> Result<()> {
             include,
             exclude,
             dry_run,
+            fast_verify,
             allow_sleep,
             delete_archive_after_verify,
             yes,
@@ -146,6 +147,7 @@ fn run(cli: Cli) -> Result<()> {
                 include_patterns: include,
                 exclude_patterns: exclude,
                 dry_run,
+                fast_verify,
             };
 
             let mut renderer = unpackr::cli::progress::ProgressRenderer::new(

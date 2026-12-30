@@ -268,6 +268,25 @@ mod gui_impl {
         BenchmarkDone(Result<BenchmarkReport, String>),
     }
 
+    enum BgMetaMsg {
+        Inspect {
+            generation: u64,
+            path: PathBuf,
+            password: Option<String>,
+            result: Result<ArchiveInspection, String>,
+        },
+        Plan {
+            generation: u64,
+            result: Box<Result<ExtractionPlan, String>>,
+        },
+        QuickCheck {
+            generation: u64,
+            path: PathBuf,
+            password: Option<String>,
+            result: Result<crate::cli::plan::QuickCheckResult, String>,
+        },
+    }
+
     pub struct UnpackrApp {
         settings: UiSettings,
         applied_dark: Option<bool>,
@@ -326,6 +345,15 @@ mod gui_impl {
 
         // Live extraction worker (mpsc channel; never blocks UI thread)
         worker_rx: Option<Receiver<WorkerMsg>>,
+        // Background metadata worker (inspect / plan / quick-check; never stalls UI frame loop)
+        bg_meta_tx: std::sync::mpsc::Sender<BgMetaMsg>,
+        bg_meta_rx: Receiver<BgMetaMsg>,
+        inspect_gen: u64,
+        inspect_in_flight: bool,
+        plan_gen: u64,
+        plan_in_flight: bool,
+        quick_check_gen: u64,
+        quick_check_in_flight: bool,
         active_task: Option<ActiveTask>,
         cancel_token: Option<Arc<AtomicBool>>,
         pause_token: Option<Arc<AtomicBool>>,
@@ -362,6 +390,7 @@ mod gui_impl {
                 .map(NavTarget::Location)
                 .unwrap_or(NavTarget::Archives);
 
+            let (bg_meta_tx, bg_meta_rx) = std::sync::mpsc::channel();
             let mut app = Self {
                 settings,
                 applied_dark: Some(initial_theme.is_dark),
@@ -406,6 +435,14 @@ mod gui_impl {
                 cached_rows_key: None,
                 cached_rows: Vec::new(),
                 worker_rx: None,
+                bg_meta_tx,
+                bg_meta_rx,
+                inspect_gen: 0,
+                inspect_in_flight: false,
+                plan_gen: 0,
+                plan_in_flight: false,
+                quick_check_gen: 0,
+                quick_check_in_flight: false,
                 active_task: None,
                 cancel_token: None,
                 pause_token: None,
@@ -585,46 +622,32 @@ mod gui_impl {
             self.recent_archives.truncate(10);
             save_recent_archives(&self.recent_archives);
 
-            let pw_bytes = password.as_deref().map(|s| s.as_bytes());
-            match ArchiveInspector::inspect_with_password(&path, pw_bytes) {
-                Ok(insp) => {
-                    self.session_password = password;
-                    self.password_modal = None;
-                    self.password_input.clear();
-                    self.password_error = None;
-                    self.inspection = Some(insp);
-                    self.inspection_error = None;
-                    self.recompute_plan();
-                    self.check_existing_manifest();
-                    self.navigate_to(NavTarget::ArchiveFolder(String::new()));
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    if is_password_error(&msg) {
-                        let note = if password.is_some() {
-                            Some(
-                                "Incorrect password or encrypted headers. Please try again."
-                                    .to_string(),
-                            )
-                        } else {
-                            None
-                        };
-                        self.session_password = None;
-                        self.inspection = None;
-                        self.plan = None;
-                        self.inspection_error = Some(msg);
-                        self.prompt_password(PasswordPurpose::Inspect(path), note);
-                        self.navigate_to(NavTarget::ArchiveFolder(String::new()));
-                    } else {
-                        self.clear_passwords();
-                        self.inspection = None;
-                        self.plan = None;
-                        self.inspection_error = Some(msg.clone());
-                        self.set_toast(format!("Failed to inspect archive: {}", msg), true);
-                        self.navigate_to(NavTarget::ArchiveFolder(String::new()));
-                    }
-                }
-            }
+            self.inspect_gen = self.inspect_gen.wrapping_add(1);
+            let gen = self.inspect_gen;
+            self.inspect_in_flight = true;
+            self.inspection = None;
+            self.inspection_error = None;
+            self.plan = None;
+            self.plan_gen = self.plan_gen.wrapping_add(1);
+            self.plan_in_flight = false;
+            self.navigate_to(NavTarget::ArchiveFolder(String::new()));
+
+            let tx = self.bg_meta_tx.clone();
+            let path_bg = path.clone();
+            let pw_bg = password.clone();
+            let _ = std::thread::Builder::new()
+                .name("unpackr-inspect".to_string())
+                .spawn(move || {
+                    let pw_bytes = pw_bg.as_deref().map(|s| s.as_bytes());
+                    let result = ArchiveInspector::inspect_with_password(&path_bg, pw_bytes)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(BgMetaMsg::Inspect {
+                        generation: gen,
+                        path: path_bg,
+                        password: pw_bg,
+                        result,
+                    });
+                });
         }
 
         fn pick_archive_dialog(&mut self) {
@@ -646,30 +669,26 @@ mod gui_impl {
                 .parent()
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let pw_bytes = password.as_deref().map(|s| s.as_bytes());
-            match compute_quick_check_with_password(&path, &dest, Some(0), pw_bytes) {
-                Ok(res) => {
-                    self.password_modal = None;
-                    self.password_input.clear();
-                    self.password_error = None;
-                    self.quick_check_result = Some(res);
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    if is_password_error(&msg) {
-                        let note = if password.is_some() {
-                            Some("Incorrect password. Please try again.".to_string())
-                        } else {
-                            None
-                        };
-                        self.prompt_password(PasswordPurpose::QuickCheck(path), note);
-                    } else {
-                        self.password_input.clear();
-                        self.password_error = None;
-                        self.set_toast(format!("Quick check failed: {}", msg), true);
-                    }
-                }
-            }
+            self.quick_check_gen = self.quick_check_gen.wrapping_add(1);
+            let gen = self.quick_check_gen;
+            self.quick_check_in_flight = true;
+            let tx = self.bg_meta_tx.clone();
+            let path_bg = path.clone();
+            let pw_bg = password.clone();
+            let _ = std::thread::Builder::new()
+                .name("unpackr-quickcheck".to_string())
+                .spawn(move || {
+                    let pw_bytes = pw_bg.as_deref().map(|s| s.as_bytes());
+                    let result =
+                        compute_quick_check_with_password(&path_bg, &dest, Some(0), pw_bytes)
+                            .map_err(|e| e.to_string());
+                    let _ = tx.send(BgMetaMsg::QuickCheck {
+                        generation: gen,
+                        path: path_bg,
+                        password: pw_bg,
+                        result,
+                    });
+                });
         }
 
         fn quick_check_dialog(&mut self) {
@@ -702,12 +721,16 @@ mod gui_impl {
         }
 
         fn recompute_plan(&mut self) {
+            self.plan_gen = self.plan_gen.wrapping_add(1);
+            let gen = self.plan_gen;
             let Some(ref arch) = self.archive_path else {
                 self.plan = None;
+                self.plan_in_flight = false;
                 return;
             };
             if self.inspection.is_none() {
                 self.plan = None;
+                self.plan_in_flight = false;
                 return;
             }
             let dest = if self.dest_path.trim().is_empty() {
@@ -718,8 +741,127 @@ mod gui_impl {
             let min_free = Self::parse_optional_size(&self.settings.min_free_space)
                 .ok()
                 .flatten();
-            let pw_bytes = self.session_password.as_deref().map(|s| s.as_bytes());
-            self.plan = compute_extraction_plan_with_password(arch, &dest, min_free, pw_bytes).ok();
+            let arch_bg = arch.clone();
+            let pw_bg = self.session_password.clone();
+            let tx = self.bg_meta_tx.clone();
+            self.plan_in_flight = true;
+            let _ = std::thread::Builder::new()
+                .name("unpackr-plan".to_string())
+                .spawn(move || {
+                    let pw_bytes = pw_bg.as_deref().map(|s| s.as_bytes());
+                    let result =
+                        compute_extraction_plan_with_password(&arch_bg, &dest, min_free, pw_bytes)
+                            .map_err(|e| e.to_string());
+                    let _ = tx.send(BgMetaMsg::Plan {
+                        generation: gen,
+                        result: Box::new(result),
+                    });
+                });
+        }
+
+        fn poll_bg_meta(&mut self, ctx: &egui::Context) {
+            let mut msgs = Vec::new();
+            while let Ok(msg) = self.bg_meta_rx.try_recv() {
+                msgs.push(msg);
+            }
+            for msg in msgs {
+                match msg {
+                    BgMetaMsg::Inspect {
+                        generation,
+                        path,
+                        password,
+                        result,
+                    } => {
+                        if generation != self.inspect_gen {
+                            continue;
+                        }
+                        self.inspect_in_flight = false;
+                        match result {
+                            Ok(insp) => {
+                                self.session_password = password;
+                                self.password_modal = None;
+                                self.password_input.clear();
+                                self.password_error = None;
+                                self.inspection = Some(insp);
+                                self.inspection_error = None;
+                                self.recompute_plan();
+                                self.check_existing_manifest();
+                            }
+                            Err(msg) => {
+                                if is_password_error(&msg) {
+                                    let note = if password.is_some() {
+                                        Some(
+                                            "Incorrect password or encrypted headers. Please try again."
+                                                .to_string(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    self.session_password = None;
+                                    self.inspection = None;
+                                    self.plan = None;
+                                    self.inspection_error = Some(msg);
+                                    self.prompt_password(PasswordPurpose::Inspect(path), note);
+                                } else {
+                                    self.clear_passwords();
+                                    self.inspection = None;
+                                    self.plan = None;
+                                    self.inspection_error = Some(msg.clone());
+                                    self.set_toast(
+                                        format!("Failed to inspect archive: {}", msg),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    BgMetaMsg::Plan { generation, result } => {
+                        if generation != self.plan_gen {
+                            continue;
+                        }
+                        self.plan_in_flight = false;
+                        if let Ok(plan) = *result {
+                            self.plan = Some(plan);
+                        }
+                    }
+                    BgMetaMsg::QuickCheck {
+                        generation,
+                        path,
+                        password,
+                        result,
+                    } => {
+                        if generation != self.quick_check_gen {
+                            continue;
+                        }
+                        self.quick_check_in_flight = false;
+                        match result {
+                            Ok(res) => {
+                                self.password_modal = None;
+                                self.password_input.clear();
+                                self.password_error = None;
+                                self.quick_check_result = Some(res);
+                            }
+                            Err(msg) => {
+                                if is_password_error(&msg) {
+                                    let note = if password.is_some() {
+                                        Some("Incorrect password. Please try again.".to_string())
+                                    } else {
+                                        None
+                                    };
+                                    self.prompt_password(PasswordPurpose::QuickCheck(path), note);
+                                } else {
+                                    self.password_input.clear();
+                                    self.password_error = None;
+                                    self.set_toast(format!("Quick check failed: {}", msg), true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if self.inspect_in_flight || self.plan_in_flight || self.quick_check_in_flight {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
         }
 
         fn check_existing_manifest(&mut self) {
@@ -916,6 +1058,7 @@ mod gui_impl {
                 include_patterns,
                 exclude_patterns: Vec::new(),
                 dry_run: false,
+                fast_verify: false,
             };
 
             self.last_extract_purpose = Some(PasswordPurpose::Extract);
@@ -1469,6 +1612,7 @@ mod gui_impl {
             }
 
             self.poll_worker(ctx);
+            self.poll_bg_meta(ctx);
             self.handle_shortcuts(ctx);
             self.handle_drag_and_drop(ctx);
 
@@ -2604,6 +2748,18 @@ mod gui_impl {
                                 if let Some(folder) = b_act.open_folder {
                                     self.navigate_to(NavTarget::ArchiveFolder(folder));
                                 }
+                            } else if self.inspect_in_flight {
+                                widgets::card_frame(&t).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.add_space(SP_8);
+                                        ui.label(
+                                            RichText::new("Inspecting archive…")
+                                                .font(Theme::ui_semibold(FS_14))
+                                                .color(t.text),
+                                        );
+                                    });
+                                });
                             } else if let Some(ref err) = self.inspection_error {
                                 widgets::card_frame(&t).show(ui, |ui| {
                                     ui.label(RichText::new("Failed to open archive").font(Theme::ui_semibold(FS_14)).color(t.red));
@@ -3080,6 +3236,10 @@ mod gui_impl {
                     save_settings(&self.settings);
                     self.recompute_plan();
                 }
+            }
+
+            if self.inspect_in_flight || self.plan_in_flight || self.quick_check_in_flight {
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
     }

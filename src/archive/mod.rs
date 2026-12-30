@@ -3,6 +3,10 @@ pub mod format;
 pub mod identity;
 #[cfg(feature = "rar")]
 pub mod rar;
+#[cfg(feature = "rar")]
+mod rar4_scan;
+#[cfg(feature = "rar")]
+mod rar5_scan;
 #[cfg(feature = "sevenz")]
 pub mod sevenz;
 #[cfg(feature = "tar")]
