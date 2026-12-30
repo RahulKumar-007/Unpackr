@@ -11,9 +11,12 @@
 //!    - ZIP `TailTruncate` killed strictly after `tail_truncated_offset != null` (2 cycles)
 
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Component, Path};
+use std::path::Component;
+#[cfg(unix)]
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crc32fast::Hasher as Crc32Hasher;
