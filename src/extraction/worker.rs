@@ -683,10 +683,9 @@ impl SafeEntrySinkHandle {
             }
         };
 
-        let _ = apply_safe_permissions(&temp_path, inner.external_attributes, false);
-
-        // Full metadata + data fsync before atomic rename.
-        if let Err(e) = File::open(&temp_path).and_then(|f| f.sync_all()) {
+        // Full metadata + data fsync before applying read-only permissions or renaming.
+        // On Windows, FlushFileBuffers (sync_all) requires write access.
+        if let Err(e) = open_for_sync(&temp_path).and_then(|f| f.sync_all()) {
             let err = ExtractionError::Io {
                 entry: inner.entry_name.clone(),
                 source: e,
@@ -694,6 +693,8 @@ impl SafeEntrySinkHandle {
             inner.cleanup_temp();
             return Err(err);
         }
+
+        let _ = apply_safe_permissions(&temp_path, inner.external_attributes, false);
 
         if let Err(e) = fs::rename(&temp_path, &inner.resolved_target) {
             let err = ExtractionError::Io {
@@ -1139,10 +1140,23 @@ pub enum WorkerResult {
 
 pub struct EntryWorker;
 
+/// Opens a regular file with the access rights required for `File::sync_all()`.
+/// On Windows, `FlushFileBuffers` requires write access and returns `ERROR_ACCESS_DENIED` on read-only handles.
+fn open_for_sync(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        OpenOptions::new().read(true).write(true).open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
 /// Durably syncs a file and (on Unix) its parent directory so crash-safe tail
 /// truncation can never remove source data before the extracted file is durable.
 pub fn fsync_path_and_parent(path: &Path, entry_name: &str) -> Result<(), ExtractionError> {
-    File::open(path)
+    open_for_sync(path)
         .and_then(|f| f.sync_all())
         .map_err(|e| ExtractionError::Io {
             entry: entry_name.to_string(),
@@ -1434,9 +1448,8 @@ impl EntryWorker {
 
         match extraction_res {
             Ok((bytes_written, sparse_saved, blake3_hex)) => {
-                let _ = apply_safe_permissions(&temp_path, entry.external_attributes, false);
                 if fsync_before_rename {
-                    if let Err(e) = File::open(&temp_path).and_then(|f| f.sync_all()) {
+                    if let Err(e) = open_for_sync(&temp_path).and_then(|f| f.sync_all()) {
                         let _ = fs::remove_file(&temp_path);
                         return Err(ExtractionError::Io {
                             entry: entry.name.clone(),
@@ -1444,6 +1457,7 @@ impl EntryWorker {
                         });
                     }
                 }
+                let _ = apply_safe_permissions(&temp_path, entry.external_attributes, false);
                 fs::rename(&temp_path, &resolved_target).map_err(|e| {
                     let _ = fs::remove_file(&temp_path);
                     ExtractionError::Io {
