@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/RahulKumar-007/Unpackr"
 documentation = "https://docs.rs/unpackr"
 readme = "README.md"
-keywords = ["zip", "rar", "rar5", "archive", "extraction", "fallocate", "storage"]
+keywords = ["zip", "rar", "archive", "extraction", "storage"]
 categories = ["command-line-utilities", "compression", "filesystem", "gui"]
 exclude = [
     "tests/test_data/*",
