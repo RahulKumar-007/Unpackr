@@ -783,20 +783,12 @@ fn stress_tar_all_variants_160_entries_and_security() {
     write_source_tree(&src_dir, &entries);
 
     let base_tar = work.path().join("stress.tar");
-    let mut top_level: Vec<String> = fs::read_dir(&src_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-        .collect();
-    top_level.sort();
-    let mut tar_cmd = Command::new("tar");
-    tar_cmd
-        .current_dir(&src_dir)
-        .args(["-cf", base_tar.to_str().unwrap()]);
-    for name in &top_level {
-        tar_cmd.arg(name);
+    let mut tar_buf = Vec::new();
+    for (rel, data) in &entries {
+        append_tar_entry(&mut tar_buf, rel, b'0', "", data);
     }
-    let st = tar_cmd.status().expect("create base tar");
-    assert!(st.success(), "tar failed to create base archive");
+    finish_tar(&mut tar_buf);
+    fs::write(&base_tar, &tar_buf).expect("write base tar");
 
     let mut variants: Vec<(&str, PathBuf)> = vec![("tar", base_tar.clone())];
     for (ext, tool, args) in [
