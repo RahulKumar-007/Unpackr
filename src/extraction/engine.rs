@@ -4062,12 +4062,12 @@ mod tests {
         );
 
         // Verify physical archive size on disk actually shrank dramatically
-        let final_phys = get_physical_allocated_bytes(&zip_path).unwrap();
+        let _final_phys = get_physical_allocated_bytes(&zip_path).unwrap();
         #[cfg(any(windows, target_os = "linux"))]
         assert!(
-            final_phys < initial_phys / 4,
+            _final_phys < initial_phys / 4,
             "expected archive physical bytes ({}) to shrink drastically below initial ({})",
-            final_phys,
+            _final_phys,
             initial_phys
         );
 
@@ -4418,7 +4418,7 @@ mod tests {
         );
         assert!(!solid_stream_dest.exists());
 
-        let initial_phys = get_physical_allocated_bytes(&nonsolid_path).unwrap();
+        let _initial_phys = get_physical_allocated_bytes(&nonsolid_path).unwrap();
         let nonsolid_dest = dir.path().join("dest_nonsolid");
         let rec_summary = ExtractionEngine::extract(
             &nonsolid_path,
@@ -4434,13 +4434,13 @@ mod tests {
         assert!(rec_summary.reclaimed_archive_bytes > 0);
         assert_eq!(std::fs::read(nonsolid_dest.join("a.bin")).unwrap(), data_a);
         assert_eq!(std::fs::read(nonsolid_dest.join("b.txt")).unwrap(), data_b);
-        let after_phys = get_physical_allocated_bytes(&nonsolid_path).unwrap();
+        let _after_phys = get_physical_allocated_bytes(&nonsolid_path).unwrap();
         #[cfg(any(windows, target_os = "linux"))]
         assert!(
-            after_phys < initial_phys,
+            _after_phys < _initial_phys,
             "expected physical bytes ({}) to shrink below initial ({})",
-            after_phys,
-            initial_phys
+            _after_phys,
+            _initial_phys
         );
         // Re-inspecting headers and resuming must succeed without touching already-verified files
         let tracker = StateTracker::load_from_file(&rec_summary.manifest_path).unwrap();
@@ -5468,7 +5468,7 @@ mod tests {
                 "expected stream_reclaim_supported for non-solid RAR5 {}",
                 method
             );
-            let initial_phys = get_physical_allocated_bytes(&arc).unwrap();
+            let _initial_phys = get_physical_allocated_bytes(&arc).unwrap();
             let dest = dir.path().join(format!("out_{}", &method[1..]));
             let sum = ExtractionEngine::extract(
                 &arc,
@@ -5485,14 +5485,14 @@ mod tests {
             assert_eq!(sum.extracted_files, 1);
             assert!(sum.reclaimed_archive_bytes > 0);
             assert_eq!(std::fs::read(dest.join("big.bin")).unwrap(), payload);
-            let after_phys = get_physical_allocated_bytes(&arc).unwrap();
+            let _after_phys = get_physical_allocated_bytes(&arc).unwrap();
             #[cfg(any(windows, target_os = "linux"))]
             assert!(
-                after_phys < initial_phys / 2,
+                _after_phys < _initial_phys / 2,
                 "RAR5 {} physical bytes ({}) should shrink well below initial ({})",
                 method,
-                after_phys,
-                initial_phys
+                _after_phys,
+                _initial_phys
             );
             let m = ExtractionManifest::load(&sum.manifest_path).unwrap();
             assert_eq!(m.entries["big.bin"].state, EntryState::Reclaimed);

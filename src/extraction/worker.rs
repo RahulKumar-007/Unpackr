@@ -1353,7 +1353,10 @@ impl EntryWorker {
             let target_bytes =
                 Self::read_encrypted_entry_bytes(archive_file, entry, enc_info, actual_method, pw)?;
             let created = create_safe_symlink(dest_root, entry, resolved_target, &target_bytes)?;
+            #[cfg(unix)]
             let b3 = compute_blake3.then(|| blake3::hash(&target_bytes).to_hex().to_string());
+            #[cfg(not(unix))]
+            let _ = compute_blake3;
             return Ok((
                 WorkerResult::Extracted {
                     path: created,
@@ -1585,7 +1588,10 @@ impl EntryWorker {
             }
 
             let target_bytes = Self::read_entry_bytes(archive_file, entry)?;
+            #[cfg(unix)]
             let b3 = compute_blake3.then(|| blake3::hash(&target_bytes).to_hex().to_string());
+            #[cfg(not(unix))]
+            let _ = compute_blake3;
             let target_str = String::from_utf8(target_bytes).map_err(|_| {
                 ExtractionError::Archive(format!(
                     "Symlink target for entry '{}' is not valid UTF-8",
