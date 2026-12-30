@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- **New Pure-Rust Archive Formats**: Added read & streaming extraction for **TAR** (`.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.tar.zst` via `tar` + `lzma-rust2` + existing codecs), **7-Zip** (`.7z`, solid/non-solid, `-p`/`-mhe=on` via `sevenz-rust2`), and **Encrypted ZIP** (ZipCrypto & WinZip AES AE-1/AE-2 using existing RustCrypto majors with zero duplicate dependencies).
+- **Crash-Safe ZIP Tail Truncation (`--reclaim-mode tail-truncate`)**: Progressively shrinks eligible unencrypted ZIPs backward from the end down to `0` bytes (ideal for FAT32/exFAT/non-sparse filesystems), with atomic manifest persistence before CD truncation and EOCD-less resume.
+- **RAR5 Mid-Entry `--stream-reclaim`**: Block-granular streaming hole punching for non-solid, single-volume, unencrypted RAR5 archives via serial `rars::codec::rar50::Unpack50Decoder` with `CountingRead` and `blake2s_simd` verification.
+- **macOS & Linux Platform Reclamation / Sleep Guards**: Implemented macOS `F_PUNCHHOLE` hole punching, APFS sparse probing, macOS `caffeinate` / Linux `systemd-inhibit` `SleepGuard` (leak-tested, exits cleanly on `SIGKILL`), and added `macos-latest` to CI.
+- **Safer Password Input & Selective Extraction**: Added `--password-stdin` and `-P`/`--prompt-password` in CLI, a masked in-memory **password modal** in GUI, repeatable `--include`/`--exclude` glob filters in CLI, and recursive **selective file checkboxes** in GUI (disabling reclaim/delete safely when filtering).
+- **CLI & GUI QoL**: Added `--dry-run`, `--report <PATH>` (JSON/text on `check`, `plan`, `verify`), copyable Quick Check CLI command, Shift+drop Quick Check, default destination subdir, auto-open folder, OS notifications, extended GUI Settings (`io_buffer_mb`, `stream_interval_mb`, `max_ratio`, `collision_policy`), and multi-format Benchmark picker.
+- **Performance & Release Tuning**: Added `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `opt-level = 3`, `strip = "symbols"`), bounded **parallel standard extraction** (sequential in reclaim mode), capped adaptive `IoBufferPool` with Linux `/proc/meminfo` probing, optional `--fast-verify` / batched parent-dir `fsync`, single-pass BLAKE3 gating, and background-threaded GUI inspection/planning/Quick Check.
+- **Property/Fuzz & Stress Suites**: Added `tests/property_test.rs`, `tests/v030_features_test.rs`, `tests/stress_v030_{reclaim_formats,perf_parallel,fuzz_crash}.rs` (18,500+ adversarial fuzz inputs + 7 repeated `SIGKILL` recovery cycles), and RAR5 `SIGKILL` tests in `tests/crash_recovery_test.rs`.
+
+### Changed
+- **Modular Core**: Split RAR header scanners into `src/archive/{rar4_scan,rar5_scan}.rs` and extraction logic into `src/extraction/{engine_rar,preflight}.rs`.
+- **Static Musl CLI & Older glibc Compatibility**: Enabled full format features (`bench,rar,zstd,bzip2,deflate64,tar,sevenz,zip-aes`) with `musl-gcc` on the static Linux CLI build, pinned GNU Linux release builds to `ubuntu-22.04` (glibc 2.35 compat), unified `zstd` to `0.14`, declared `rust-version = "1.89"`, and zeroized `SevenZSession` password buffers on drop.
+
+### Fixed
+- **TAR Root `./` Entry**: Fixed extraction failure on tarballs created with `tar -cf out.tar .` by skipping benign `.`/`./` directory entries in `TarInspector` and `TarExtractor` while keeping `src/security/path.rs` strict.
+- **Partially Punched RAR5 Resume**: Fixed `verify_archive_identity_with_password` so entries in `Extracting` state with `last_punched_offset.is_some()` enter structural validation instead of failing with a false tamper error.
+- **RAR5 Extra-Area Bounds**: Bounded `read_vint_slice` in `rar5_extra_has_encryption` to `&extra[..rec_end]`.
+- **Parallel Extraction & GUI Edge Cases**: Fixed duplicate-name race (falls back sequentially), capped parallel worker buffer pools, fixed `set_entry_extracting` dirty flag for early-cancel persistence, and fixed root-folder `row_selection_state` and macOS `osascript` newline escaping.
+
 ## [0.2.1] - 2026-12-29
 
 ### Fixed

@@ -45,6 +45,17 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.0" date="2026-12-30">
+      <description>
+        <p>TAR, 7-Zip, encrypted ZIP, tail truncation, RAR5 stream-reclaim, parallel extraction, and stress testing:</p>
+        <ul>
+          <li>Added pure-Rust TAR*, 7Z, and encrypted ZIP (ZipCrypto/WinZip AES) support</li>
+          <li>Added crash-safe ZIP tail truncation, RAR5 mid-entry stream-reclaim, and macOS F_PUNCHHOLE</li>
+          <li>Added GUI password modal, selective extraction, --password-stdin/-P, --dry-run, --report, and --fast-verify</li>
+          <li>Added parallel standard extraction, background GUI metadata loading, LTO release tuning, and ubuntu-22.04/musl release improvements</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-29">
       <description>
         <p>GUI layout, resizing, and button polish:</p>

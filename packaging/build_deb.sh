@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${VERSION:-0.2.1}"
+VERSION="${VERSION:-0.3.0}"
 ARCH="${ARCH:-amd64}"
 PKG_NAME="unpackr_${VERSION}_${ARCH}"
 STAGE_DIR="/tmp/${PKG_NAME}"
